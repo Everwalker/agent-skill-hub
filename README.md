@@ -154,3 +154,30 @@ behavior and actual host discovery before enabling account-wide distribution.
 
 References: [OpenViking Skills API](https://docs.openviking.ai/en/api/04-skills),
 [OpenViking sessions and memory](https://docs.openviking.ai/en/concepts/08-session).
+
+## v0.6 private automatic learning
+
+Run auto_learn.py in a dedicated private registry using an explicit UTC
+watermark. It lists Experience metadata and reads only eligible Markdown files
+modified from that watermark onward. Start with a new watermark for deployment;
+there is no historical backfill. Older evidence updated by a new session may
+become eligible. The worker uses the local oMLX Inkling route only. Existing
+OpenViking Experience extraction continues to use its original server settings.
+
+It selects an existing managed private skill or a new learned-* name, builds
+and audits fictional tests in separate prompts without the new candidate,
+then compares baseline, prior version and candidate. These are independent
+prompts, not independent models or a substitute for ground truth. An
+unsupported, unsafe, ambiguous or tied result is not published. Previous
+evaluated cases remain in the suite on updates; private packages can publish
+only after the gate passes. Only retained skills and synthetic cases go into
+the local registry. Source text is not committed or written to logs. No
+account-wide share or Git remote push is performed.
+
+    python3 auto_learn.py --since YYYY-MM-DDTHH:MM:SSZ       --endpoint http://127.0.0.1:10100/v1/chat/completions       --model omlx/Inkling-2-Mini --interval 300 --publish-private
+
+Set the OpenViking reader identity explicitly if the server returns canonical
+URIs. Use --only for an exact synthetic acceptance source, and omit
+--publish-private to avoid remote writes. File discovery is paginated and
+fails closed beyond 2,000 metadata entries. A first automatic promotion does
+not establish long-term accuracy on normal sessions.
