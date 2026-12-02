@@ -82,3 +82,75 @@ Git 标签和包 SHA-256 用于发布来源校验。使用 OpenViking 的现有 
 
 此模式仅在已配置的本机宿主中生效。启动上下文由运行时判定，明确不属于已知独立会话的
 工作目录不会自动归入私人库。使用客户端正常的 Hook/MCP 信任机制，安装不会跳过权限。
+
+## v0.5 OpenViking worker and runtime
+
+Git remains authoritative. The v0.4 private daily adapter is unchanged; the v0.5 worker
+is a separate deployment, not an upgrade that grants write permissions to existing agents.
+
+    Native agent capture → OpenViking Agent Evolution → Experience
+       → bounded curator intake → SQLite candidate → independent held-out replay
+       → versioned Git release → OpenViking Skill → native agent search/read
+
+1. Enable Experience extraction in the **existing** OpenViking agent integrations
+   where authorized. Skill Hub does not install hooks over the existing capture,
+   pull raw session histories, enable capture, or transfer a whole memory store.
+   Confirm that extraction creates Experience files before pointing the worker at them.
+2. Use a dedicated clean Git checkout on main, with a Git committer identity and a committed
+   held-out suite for each routed skill. Configure a local OpenAI-compatible model
+   endpoint for the curator and another model/configuration for blind replay.
+   No model or network service is bundled. Skill Hub sends only the exact routed
+   Experience to the curator; select and configure the model endpoint according to
+   your data policy. A loopback relay can still forward data outside the machine.
+3. Set SKILLHUB_OV_URL to the OpenViking origin, SKILLHUB_OV_READER_KEY and
+   optionally SKILLHUB_OV_READER_USER for the Experience reader. Set
+   SKILLHUB_OV_PUBLISHER_KEY and optionally SKILLHUB_OV_PUBLISHER_USER only
+   in the publisher worker. SKILLHUB_OV_ACCOUNT sets the account header when required.
+   Keep credentials out of Git and agent configurations. Use dedicated server-side
+   principals with least privilege; client separation is not a replacement for ACLs.
+4. Copy tooling/openviking-policy.example.json to a private configuration file.
+   Routes identify exact Experience documents under the current user's experience
+   root, not session logs. Share only procedures appropriate for the entire account.
+   Dry run validates curation without writing. A supervised recurring command:
+
+       python3 skillctl ov-worker /path/to/private-policy.json \
+         --curator-endpoint http://127.0.0.1:8001/v1/chat/completions --curator-model CURATOR \
+         --endpoint http://127.0.0.1:8002/v1/chat/completions --model EVALUATOR \
+         --apply --interval 120
+
+   Use a service manager and restart on abnormal exit. To stop, terminate the worker.
+   To retry a failed publish without generating a new candidate, rerun the worker or
+   use ov-release against the immutable tag. Worker output reports curation, replay,
+   and publication separately. A private-only route may use one bounded semantic
+   query instead of an exact URI to discover new Experience automatically. Set the
+   reader user explicitly for matching canonical URIs. Account-wide routes require
+   an exact, deliberately selected Experience document; they never mine the whole vault.
+5. In receiving agents, use their OpenViking integration to discover and read the
+   exact shared Skill. The native plugin is the primary runtime path; native Git sync
+   remains a fallback for a host without the plugin. Shared/private scopes must be
+   consistent; do not add duplicate native/remote names. Hermes needs its own connected
+   OpenViking runtime or the existing Hermes sync command; Git installation is not proof
+   that a native agent loaded or used the skill.
+
+The worker processes only the enabled skill's queue; it cannot publish project scopes.
+Distribution is per-route opt-in and only uses an independently evaluated Git release.
+Failed replay leaves the previous Git and OpenViking versions unchanged. First remote
+publication refuses name collisions. Updates require the exact prior verified Git version;
+the worker carries this version in a local receipt. Unmanaged files, unexpected scope,
+shadowing or drift block mutation. Use **one administrative writer** per target
+skill: OpenViking's update API replaces the full package and is not compare-and-swap.
+Only text-only SKILL.md packages are currently eligible for remote release.
+
+For rollback, first pause the route (otherwise the worker can deploy the latest Git
+version again), then use:
+
+    python3 skillctl ov-release SKILL --scope shared --tag skill-SKILL-OLD \
+      --expect-previous skill-SKILL-CURRENT --apply
+
+Omit --apply to preview. Skills and scores are tracked in Git/local queue state.
+This worker does not enable GitHub workflow permissions, publish release tags to
+GitHub automatically, or collect production reuse telemetry. Validate real model
+behavior and actual host discovery before enabling account-wide distribution.
+
+References: [OpenViking Skills API](https://docs.openviking.ai/en/api/04-skills),
+[OpenViking sessions and memory](https://docs.openviking.ai/en/concepts/08-session).

@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "routes": [
+    {
+      "uri": "viking://~/memories/experiences/verified-example.md",
+      "name": "dev-export-run-report",
+      "scope": "private",
+      "distribute": false,
+      "expect_previous": null
+    }
+  ]
+}

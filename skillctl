@@ -482,6 +482,9 @@ def main():
     p.set_defaults(fn=ingest)
     import hub_v3
     hub_v3.register(sub, sys.modules[__name__])
+    if sys.argv[1:2] and sys.argv[1].startswith("ov-"):
+        import ov_hub
+        ov_hub.register(sub, sys.modules[__name__])
     p = sub.add_parser("propose")
     p.add_argument("name"); p.add_argument("version")
     p.add_argument("--evidence", nargs="+", required=True)
@@ -515,7 +518,7 @@ def main():
         result = args.fn(args)
         if result:
             print(result)
-    except (ValueError, TypeError, KeyError, OSError, subprocess.TimeoutExpired) as exc:
+    except (ValueError, TypeError, KeyError, OSError, subprocess.TimeoutExpired, hub_v3.Offline) as exc:
         print(f"skillctl: {exc}", file=sys.stderr)
         return 1
     return 0
