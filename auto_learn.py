@@ -71,6 +71,13 @@ def fresh(api,since,now=None):
         raise ValueError("private inventory exceeds bounded page budget")
     return sorted(paths.items(),key=lambda item:(item[1],item[0]))
 
+def private_name(h,label):
+    label=h.skill_name(label)
+    result=label if label.startswith("learned-") else "learned-"+label
+    h.skill_name(result)
+    q.must(MANAGED.fullmatch(result),"auto-learning requires a learned- name")
+    return result
+
 def catalog(h):
     out={}
     for p in sorted((h.ROOT/"catalog").glob("learned-*.json"))[:200]:
@@ -113,8 +120,7 @@ def process(h,api,uri,ts,chooser,bench,review,a):
             return {"status":"not reusable"}
         q.must(isinstance(verdict,dict) and set(verdict)==ov.FIELDS|{"name"},
                "curator returned an invalid decision")
-        name=h.skill_name(verdict["name"])
-        q.must(MANAGED.fullmatch(name),"auto-learning requires a learned- name")
+        name=private_name(h,verdict["name"])
         old=(h.ROOT/"catalog"/(name+".json")).exists()
         q.must(not old or name in info,"name is not an automatically managed private release")
         rec=dict({k:verdict[k] for k in ov.FIELDS},id="auto-"+hashlib.sha256((key+name).encode()).hexdigest(),

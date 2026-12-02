@@ -18,6 +18,13 @@ class Selection(unittest.TestCase):
         t=a.epoch("2030-01-01T00:00:00Z")
         self.assertEqual(a.fresh(api,t,t+5),[(a.ROOT_URI+"/valid.md",t+1)])
 
+    def test_safe_missing_prefix_is_normalized(self):
+        h=a.registry()
+        self.assertEqual(a.private_name(h,"quartz-audit"),"learned-quartz-audit")
+        self.assertEqual(a.private_name(h,"learned-quartz-audit"),"learned-quartz-audit")
+        with self.assertRaises(ValueError):
+            a.private_name(h,"../other")
+
     def test_reject_incomplete_or_nonobjective_suite(self):
         h=a.registry()
         def sample():
