@@ -25,6 +25,20 @@ class Selection(unittest.TestCase):
         with self.assertRaises(ValueError):
             a.private_name(h,"../other")
 
+    def test_hermes_sync_requires_exact_private_readback(self):
+        h=Mock(PRIVATE="viking://~/skills")
+        h.sync.return_value="install: /fixture"
+        release=SimpleNamespace(scope="private",name="learned-example",tag="skill-learned-example-1.0.0")
+        home="/fixture/default-hermes"
+        result={"status":"verified","tag":release.tag,"uri":"viking://~/skills/learned-example/SKILL.md"}
+        self.assertEqual(a.sync_verified_hermes(h,release,result,home),"install")
+        call=h.sync.call_args.args[0]
+        self.assertEqual((call.agent,call.hermes_home,call.apply,call.replace),("hermes",home,True,True))
+        for wrong in (dict(result,tag="unknown"),dict(result,status="blocked"),dict(result,uri="viking://agent/skills/learned-example/SKILL.md")):
+            with self.assertRaises(ValueError):
+                a.sync_verified_hermes(h,release,wrong,home)
+        self.assertEqual(h.sync.call_count,1)
+
     def test_reject_incomplete_or_nonobjective_suite(self):
         h=a.registry()
         def sample():

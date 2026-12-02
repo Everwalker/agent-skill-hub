@@ -198,7 +198,16 @@ def evaluate(h,key,name,a):
         finish(h,key,state,name)
     return {"skill":name,"status":state}
 
-def publish_managed(h,publisher):
+def sync_verified_hermes(h,release,result,home):
+    q.must(release.scope=="private" and result.get("status") in ("verified","published and verified")
+           and result.get("tag")==release.tag
+           and result.get("uri")==f"{h.PRIVATE}/{release.name}/SKILL.md",
+           "Hermes synchronization requires an exact private OpenViking readback")
+    verdict=h.sync(argparse.Namespace(name=release.name,tag=release.tag,agent="hermes",
+                   hermes_home=home,project=None,apply=True,replace=True))
+    return verdict.split(":",1)[0]
+
+def publish_managed(h,publisher,hermes_home=None):
     results=[]
     for name in catalog(h):
         m=h.read_json(h.ROOT/"catalog"/(name+".json"))
@@ -207,7 +216,13 @@ def publish_managed(h,publisher):
                             expect_previous=None,apply=True,managed=True)
         try:
             result=ov.publish(h,a,publisher)
-            results.append({"skill":name,"publication":result["status"]})
+            status={"skill":name,"publication":result["status"]}
+            if hermes_home is not None:
+                try:
+                    status["hermes_sync"]=sync_verified_hermes(h,a,result,hermes_home)
+                except (ValueError,OSError,KeyError,TypeError):
+                    status["hermes_sync"]="blocked; native copy left unchanged"
+            results.append(status)
         except (ValueError,OSError,KeyError,TypeError):
             results.append({"skill":name,"publication":"blocked; remote left unchanged"})
     return results
@@ -245,6 +260,8 @@ def main():
     p.add_argument("--ov-account")
     p.add_argument("--interval",type=int)
     p.add_argument("--publish-private",action="store_true")
+    p.add_argument("--sync-hermes-home",type=Path,
+                   help="install verified private releases into this one existing Hermes profile")
     p.add_argument("--only",help="limit a verification run to one exact Experience URI")
     a=p.parse_args(); h=registry()
     q.must(a.interval is None or a.interval>=120,"minimum interval is 120 seconds")
@@ -253,6 +270,9 @@ def main():
     else:
         q.must(a.model=="omlx/Inkling-2-Mini" and a.endpoint=="http://127.0.0.1:10100/v1/chat/completions",
                "the local-only learner requires the verified non-Qwen Inkling route")
+    if a.sync_hermes_home is not None:
+        q.must(a.publish_private and a.sync_hermes_home.is_absolute() and a.sync_hermes_home.is_dir(),
+               "Hermes sync requires private publication and an existing absolute profile")
     reader=ov.api_from_env("READER")
     publisher=ov.api_from_env("PUBLISHER") if a.publish_private else None
     since=epoch(a.since)
@@ -287,7 +307,7 @@ def main():
                 if count>=3:
                     break
             if publisher:
-                results.extend(publish_managed(h,publisher))
+                results.extend(publish_managed(h,publisher,a.sync_hermes_home))
         except (ValueError,OSError,KeyError,q.Offline,subprocess.SubprocessError):
             results.append({"status":"cycle unavailable; will retry"})
         output=json.dumps(results,ensure_ascii=False,sort_keys=True)

@@ -55,3 +55,10 @@ python3 skillctl ov-release SKILL --scope private \
 - **按项目试点**：`python3 tooling/bootstrap_project.py PATH` 默认预览，`--apply` 才写入。使用已有独立用例时可搭配 `python3 skillctl drain --help`。
 - **旧版无项目 hooks**：`python3 tooling/install_macos_daily.py` 默认预览。此模式只做内容门槛，不等同于 OpenViking 自动发现和独立回放。
 - **原生技能目录与 Hermes**：`python3 skillctl sync --help` 可按 Git 标签同步。它不替代 OpenViking 的检索、学习和私有发布流程。
+
+### 自动同步到 Hermes 原生目录
+
+在私有发布的常驻命令中加上 `--sync-hermes-home "$HOME/.hermes"`，指定一个现有配置。
+后台仅同步这份运行库中通过评测、且已经从 OpenViking 私有库读回确认的版本。不会反向上传
+Hermes 的本地技能，不会移除已有副本，也不会覆盖同名的未托管技能或手工改过的副本。
+远端发布或 Hermes 写入失败时，后台会在下轮重新核对。先在 Hermes 新会话验证技能可发现。
