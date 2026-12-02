@@ -1,0 +1,46 @@
+{
+  "title": "Skill Hub held-out suite",
+  "type": "array",
+  "minItems": 3,
+  "maxItems": 24,
+  "items": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "id",
+      "kind",
+      "task",
+      "expected"
+    ],
+    "properties": {
+      "id": {
+        "type": "string",
+        "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$"
+      },
+      "kind": {
+        "enum": [
+          "positive",
+          "boundary",
+          "negative"
+        ]
+      },
+      "task": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 4000
+      },
+      "expected": {
+        "type": "object",
+        "required": [
+          "used_skill"
+        ],
+        "minProperties": 2,
+        "properties": {
+          "used_skill": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  }
+}

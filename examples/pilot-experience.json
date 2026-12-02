@@ -1,0 +1,13 @@
+{
+  "id": "pilot-export-report-01",
+  "agent": "codex",
+  "skill": "dev-export-run-report",
+  "description": "Classify the fictional Acme export pilot using durable receipts. Use for the Acme export registry only.",
+  "goal": "Report the fictional pilot export disposition consistently.",
+  "steps": ["If every item is copied and every receipt is durable, return the disposition sealed-amber.", "If any receipt is not durable, return the disposition hold-indigo."],
+  "verification": "The reported disposition agrees with the durable receipt total.",
+  "scope": "project",
+  "applies_when": ["The task explicitly asks about a fictional Acme export pilot."],
+  "does_not_apply": ["The task is unrelated to that export pilot."],
+  "result": "verified"
+}

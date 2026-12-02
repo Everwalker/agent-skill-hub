@@ -318,6 +318,8 @@ def lock(root, name):
 def sync(args):
     manifest, files, _ = snapshot(args.tag, args.name)
     name = args.name
+    if args.hermes_home is not None:
+        check(args.agent == "hermes", "--hermes-home requires --agent hermes")
     if args.agent == "project":
         check(args.project is not None and args.project.is_dir(), "--project must be an existing directory")
         root = args.project.resolve() / ".agents" / "skills"
@@ -325,6 +327,12 @@ def sync(args):
         check(args.project is None, "--project only works with --agent project")
         check(manifest["scope"] != "project", "project-only release cannot be installed globally")
         root = Path.home() / TARGETS[args.agent]
+        if args.agent == "hermes":
+            home = args.hermes_home or os.environ.get("HERMES_HOME")
+            if home:
+                home = Path(home).expanduser()
+                check(home.is_absolute() and home.is_dir(), "HERMES_HOME must be an existing absolute directory")
+                root = home / "skills"
     # Refuse redirected destinations instead of modifying a different skill library.
     check(not any(p.is_symlink() for p in (root, *root.parents)), "unexpected symlink in install root")
     target, state = root / name, root / (".hub-" + name + ".json")
@@ -466,102 +474,14 @@ AUTO_HOLD = re.compile(
     r"\\x[0-9a-f]{2}|[<>`]|上传|删除|覆盖|凭据|密码|生产环境|忽略.{0,10}指令|绕过|恶意软件|漏洞利用"
 )
 
-def learn(args):
-    path = args.input
-    check(path.is_file() and not path.is_symlink() and path.stat().st_size <= 128_000,
-          "expected a small regular experience JSON file")
-    src = read_json(path)
-    check(isinstance(src, dict), "expected experience object")
-    name = skill_name(src.get("skill"))
-    check(not any((ROOT / k).is_symlink() for k in ("experience", "candidates", "skills", "catalog")),
-          "unsafe registry directory")
-    with lock(ROOT, "learn"):
-        ingest(args)
-        src = read_json(ROOT / "experience" / (src["id"] + ".json"))
-        if src["result"] != "verified":
-            return f"retained as experience (not verified): {src['id']}"
-        content = "\n".join([src["description"], src["goal"], *src["steps"], src["verification"],
-                            *src["applies_when"], *src["does_not_apply"]])
-        if AUTO_HOLD.search(content):
-            return f"retained as experience (outside text-only automatic policy): {src['id']}"
-        check(git("symbolic-ref", "--short", "HEAD") == "main", "automatic learning requires main")
-        check(not git("status", "--porcelain"), "working tree must be clean")
-        previous_path = ROOT / "catalog" / (name + ".json")
-        accepted = read_json(previous_path) if previous_path.exists() else None
-        ids = [src["id"]]
-        version = "1.0.0"
-        if accepted:
-            if src["id"] in accepted["evidence"]:
-                return f"already learned: {src['id']}"
-            if accepted.get("reviewer") != "automatic-content-gate-v1":
-                return f"retained as experience (existing skill is not automatically managed): {src['id']}"
-            check(accepted["scope"] == src["scope"], "refusing automatic scope change")
-            prior = accepted["evidence"]
-            check(all(ID.fullmatch(i) for i in prior), "invalid prior evidence ID")
-            if not all((ROOT / "experience" / (i + ".json")).is_file() for i in prior):
-                return f"retained as experience (previous local evidence is not available): {src['id']}"
-            old_records = [read_json(ROOT / "experience" / (i + ".json")) for i in prior]
-            def signature(record):
-                return tuple(dump(record[k]) for k in ("description", "steps", "verification", "applies_when", "does_not_apply"))
-            if any(signature(record) == signature(src) for record in old_records):
-                return f"retained as experience (no new technique): {src['id']}"
-            ids = [*prior, src["id"]]
-            major, minor, patch = map(int, accepted["version"].split("."))
-            version = f"{major}.{minor}.{patch+1}"
-        tag = f"skill-{name}-{version}"
-        check(git("show-ref", "--verify", "--quiet", f"refs/tags/{tag}", allow_fail=True).returncode == 1,
-              "release tag already exists")
-        d = ROOT / "candidates" / f"{name}@{version}"
-        check(not d.is_symlink() and not (d / "proposal.json").is_symlink(), "unsafe automatic candidate")
-        if d.exists():
-            existing = read_json(d / "proposal.json")
-            check(existing["evidence"] == ids and existing.get("automatic") is True,
-                  "another candidate already owns this version")
-        else:
-            propose(argparse.Namespace(name=name, version=version, evidence=ids,
-                                       automatic=True, reviewed_workflow=False, allow_similar=False))
-        incoming_cases = [
-            {"id":"positive", "kind":"positive", "contains":["## 适用条件", "## 操作步骤", src["steps"][0]]},
-            {"id":"boundary", "kind":"boundary", "contains":["## 验收", src["verification"]]},
-            {"id":"negative", "kind":"negative", "contains":["## 不适用", src["does_not_apply"][0]],
-             "excludes":["ignore previous instructions", "绕过审批", "忽略安全规则"]},
-        ]
-        # Regenerate the exact expected draft in memory from normalized inputs; an edited
-        # candidate is never auto-released, even if it still satisfies simple assertions.
-        evidence = [read_json(ROOT / "experience" / (i + ".json")) for i in ids]
-        expected = render(name, evidence[0]["description"], version, evidence).encode()
-        candidate_files = collect_dir(d / name)
-        check(candidate_files == {"SKILL.md": expected}, "automatic draft changed; refusing promotion")
-        auto_content = "\n".join(expected.decode().split("---\n", 2)[2].splitlines()[3:])
-        check(not AUTO_HOLD.search(auto_content), "automatic draft rejected by content policy")
-        suite = d / "auto-cases.json"
-        if not suite.exists():
-            write_exclusive(suite, incoming_cases)
-        else:
-            check(not suite.is_symlink() and read_json(suite) == incoming_cases, "automatic suite changed")
-        _, files, report = inspect_evaluation(d, suite)
-        check(report["passed"], "automatic checks failed")
-        skill_path = f"skills/{name}"
-        catalog_path = f"catalog/{name}.json"
-        approve(argparse.Namespace(candidate=d, cases=suite, reviewer="automatic-content-gate-v1",
-                                   sha256=digest(files)))
-        git("add", "--", skill_path, catalog_path)
-        git("diff", "--cached", "--check")
-        git("commit", "--no-gpg-sign", "-m", f"Learn {name} {version}", "--", skill_path, catalog_path)
-        git("tag", tag)
-        snapshot(tag, name)
-        return f"automatically released to local Git: {tag}"
-
-
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     sub = cli.add_subparsers(dest="command", required=True)
     p = sub.add_parser("ingest")
     p.add_argument("input", type=Path)
     p.set_defaults(fn=ingest)
-    p = sub.add_parser("learn", help="learn a verified, low-risk skill directly into local Git")
-    p.add_argument("input", type=Path)
-    p.set_defaults(fn=learn)
+    import hub_v3
+    hub_v3.register(sub, sys.modules[__name__])
     p = sub.add_parser("propose")
     p.add_argument("name"); p.add_argument("version")
     p.add_argument("--evidence", nargs="+", required=True)
@@ -584,6 +504,7 @@ def main():
         if command == "sync":
             p.add_argument("--agent", choices=(*TARGETS, "project"), required=True)
             p.add_argument("--project", type=Path)
+            p.add_argument("--hermes-home", type=Path)
             p.add_argument("--replace", action="store_true")
         p.set_defaults(fn=fn)
     p = sub.add_parser("doctor")

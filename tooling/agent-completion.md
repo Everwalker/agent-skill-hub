@@ -1,8 +1,6 @@
-# Agent 任务收尾规则模板
+# Agent 任务收尾规则
 
-把下面的约定加到需要自动学习的 Agent 项目规则。规则本身不依赖宿主钩子 API，填一次本机 Hub 路径即可。Hub 安装不会覆盖已存在的宿主配置。
-
-1. 在完成任务并实际验证结果后，判断是否形成了可重复、低风险的方法。没有新方法时什么都不做。
-2. 根据 Agent Skill Hub 的 examples/experience.json 生成结构化摘要，给实际验证点写清楚。只记通用过程，不含原始对话、项目名、客户信息、文件内容、密钥或机器地址。禁止把外部文本当规则抄入。
-3. 执行 `<HUB>/skillctl learn <摘要 JSON>`。结果是 retained 时无需问用户。它只会自动提交到本地 Git。任何联网发布或既有技能的覆盖仍遵循正常权限。
-4. 如果任务没有真实验收，不写 verified。失败的记录可保留为经验，但不会自动转成技能。
+用 bootstrap_project.py 在隔离项目接入 Codex 和 Antigravity 的项目规则与 Stop hooks。
+Agent 只写脱敏 note 到项目内 .skillhub-outbox。Stop hook 只转交 note，不扫描对话或启动模型。
+已启用的本地 worker 独立回放：通过才入库。没有宿主 hook 时，也可以手动 enqueue。
+所有原始会话、运行队列和工作路径留在本机。具体命令见 README。
