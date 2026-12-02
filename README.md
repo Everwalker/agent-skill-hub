@@ -68,3 +68,17 @@ Git 标签和包 SHA-256 用于发布来源校验。使用 OpenViking 的现有 
 项目路径参考：[Codex hooks](https://learn.chatgpt.com/docs/hooks)、
 [Antigravity hooks](https://antigravity.google/docs/hooks)、
 [Agent Skills Standard](https://agentskills.io/specification)。
+
+## v0.4 私人独立会话
+
+独立会话用全局 SessionStart + Stop 和本地 MCP 工作。SessionStart 发放一次本地会话凭证，
+只允许明确的无项目上下文；工具只收 Agent 主动提交的结构化、已脱敏流程，Stop 成功时入库。
+没有读取日志、项目文件或历史聊天的接口，也没有模型调用。项目仍使用自己原有的规则。
+
+无风险、已验证的简短操作说明可以直接生成文本技能，不需要另建评测题或人工批准；
+这是与 Hermes 相近的低风险写入方式，只验证格式、范围和敏感内容，不冒充独立行为回放。
+高风险、涉及权限和有敏感数据的条目不发布。这些私人技能保存在本机无远程地址的 Git
+库中，版本同步到两个宿主的用户技能目录。同名未托管或手动改过的技能不会覆盖。
+
+此模式仅在已配置的本机宿主中生效。启动上下文由运行时判定，明确不属于已知独立会话的
+工作目录不会自动归入私人库。使用客户端正常的 Hook/MCP 信任机制，安装不会跳过权限。
