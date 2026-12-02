@@ -360,7 +360,20 @@ def sync(args):
 
 def ov_json(*parts):
     p = run("ov", *parts, "-o", "json", allow_fail=True)
-    data = json.loads(p.stdout)
+    envelopes = []
+    for stream in (p.stdout, p.stderr):
+        try:
+            values = [json.loads(stream)]
+        except ValueError:
+            values = []
+            for line in stream.splitlines():
+                try:
+                    values.append(json.loads(line))
+                except ValueError:
+                    pass
+        envelopes.extend(x for x in values if isinstance(x, dict) and isinstance(x.get("ok"), bool))
+    check(len(envelopes) == 1, "unknown OpenViking CLI JSON envelope")
+    data = envelopes[0]
     if data.get("ok") is False:
         if data.get("error", {}).get("code") == "NOT_FOUND":
             return None

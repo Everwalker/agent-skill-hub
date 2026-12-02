@@ -115,6 +115,34 @@ class HubTests(unittest.TestCase):
                                                    "--sha256", report["package_sha256"], ok=False))
         self.assertFalse((self.hub / "skills" / self.skill).exists())
 
+    def test_publisher_openviking_read_only_preflight(self):
+        tag = self.release()
+        bindir = self.root / "bin"
+        bindir.mkdir()
+        stub = bindir / "ov"
+        stub.write_text(r"""#!/usr/bin/env python3
+import json, os, sys
+assert sys.argv[1] in ("read", "ls"), sys.argv
+if sys.argv[1] == "ls":
+    print("cmd: ov ls")
+if os.getenv("OV_TEST_MODE") == "DENIED":
+    print(json.dumps({"ok": False, "error": {"code": "PERMISSION_DENIED"}}), file=sys.stderr)
+elif os.getenv("OV_TEST_MODE") == "EXISTS":
+    print(json.dumps({"ok": True, "result": '---\nname: wrong\n---\nOther owner\n'}))
+    sys.exit(0)
+else:
+    print(json.dumps({"ok": False, "error": {"code": "NOT_FOUND"}}), file=sys.stderr)
+sys.exit(1)
+""")
+        stub.chmod(0o755)
+        self.env["PATH"] = str(bindir) + os.pathsep + self.env["PATH"]
+        args = ("publish", self.skill, "--tag", tag)
+        self.assertIn("add (dry run)", self.cli(*args))
+        self.env["OV_TEST_MODE"] = "DENIED"
+        self.assertIn("PERMISSION_DENIED", self.cli(*args, ok=False))
+        self.env["OV_TEST_MODE"] = "EXISTS"
+        self.assertIn("will not overwrite", self.cli(*args, ok=False))
+
     def test_project_scope_no_global_or_ov_promotion(self):
         tag = self.release(addr=self.ingest(scope="project"))
         self.assertIn("project-only", self.cli("sync", self.skill, "--tag", tag, "--agent", "hermes", ok=False))
