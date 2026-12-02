@@ -49,14 +49,14 @@ python3 auto_learn.py --retry-job JOB_ID
 
 ## 私有发布回滚
 
-先暂停自动发布，否则后台可能重新发布 Git 中的最新版。拿到正确的技能名、远端当前版本标签和要恢复的版本标签后，先预览：
+对私有技能，手工发布默认固定到指定版本；后台会同步已回读的同一版本，不会升回最新版。拿到准确标签后，先预览：
 
 ```sh
 python3 skillctl ov-release SKILL --scope private \
   --tag skill-SKILL-OLD --expect-previous skill-SKILL-CURRENT
 ```
 
-确认预览后加 `--apply`。命令会核对远端当前版本、完整发布包并读回结果，不覆盖未知变更。恢复常驻前，先决定本地应继续使用哪个版本。
+确认预览后加 `--apply`；传入 `--hermes-home` 可立即同步固定版。确认要重新跟随最新时，用目标标签、`--unpin --apply`。回读或 Hermes 写入失败会保留此前的成功记录。
 
 ## 兼容入口
 
@@ -71,3 +71,29 @@ python3 skillctl ov-release SKILL --scope private \
 后台仅同步这份运行库中通过评测、且已经从 OpenViking 私有库读回确认的版本。不会反向上传
 Hermes 的本地技能，不会移除已有副本，也不会覆盖同名的未托管技能或手工改过的副本。
 远端发布或 Hermes 写入失败时，后台会在下轮重新核对。先在 Hermes 新会话验证技能可发现。
+
+
+## 私有技能停用与恢复
+
+用 `python3 skillctl ov-retire SKILL --tag skill-SKILL-CURRENT` 预览。明确选择停用后加
+`--apply`，可加 `--hermes-home` 归档未被编辑的 Hermes 托管副本。命令不会碰同名账号共享技能，
+也不会删除 Git 标签。停用写入本地标记，阻止后台重新发布；用 `ov-release --unpin --apply` 显式恢复。
+保留运行库的状态目录，否则不会保留停用标记、回滚固定或同步回执。两个已发布包不会被语义相似度自动合并；
+需先归并内容并验证主技能，再显式停用旧包。[纠错与别名](private-skill-governance.md)
+
+## 真实验收
+
+`python3 evaluation_contracts.py FIXTURE_ROOT CONTRACT.json` 使用固定、只读的验证器核对隔离目录的
+JSON、CSV 或文件摘要（L2），并可核对 Codex/Hermes 原生 JSONL 中的实际技能读取、工具结果和结构化输出（L3）。
+它不会执行技能的命令，也不会把模型自报的 `used_skill` 当成工具轨迹。只给它批准的合成验收目录，
+不要给它普通用户会话原文。自动生成的技能默认仍是 L1 试用，不因存在代表性验收而集体升级。
+
+## 统一部署入口
+
+`python3 provision_runtime.py init /绝对/运行库 --ref v0.8.0` 可预览独立运行库；
+`update` 只更新程序白名单，不复制技能、评测数据、密钥或 SQLite。明确确认后加 `--apply`。
+`python3 runtime_dispatch.py /绝对/配置.json` 只打印命令，`--run` 才运行。
+用 `workflow` 选择 `automatic`、`fixed-routes` 或 `project`；只有必要时才保留旧入口。
+自动模式用 `model.type` 选择 `gateway`、`follow-openviking` 或 `local`，
+用 `targets` 声明 `openviking-private` 和可选的 `hermes` 配置；无共享默认项。配置不含密钥。
+[模型网关部署与系统账号隔离](model-gateway.md)

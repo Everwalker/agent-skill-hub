@@ -167,10 +167,12 @@ def serve(policy):
     logging.disable(logging.CRITICAL)
     path, account, allowed = policy_at(policy)
     dirinfo = path.parent.stat()
+    mode=stat.S_IMODE(dirinfo.st_mode)
+    grouped=mode==0o2750
+    private=mode in (0o700,0o2700)
     if (path.parent.resolve() != path.parent or not stat.S_ISDIR(dirinfo.st_mode)
-        or dirinfo.st_uid != os.geteuid() or dirinfo.st_mode & 0o027
-        or not dirinfo.st_mode & stat.S_ISGID):
-        raise ValueError("socket directory must be gateway-owned, canonical and mode 2750 or 2700")
+        or dirinfo.st_uid != os.geteuid() or not (private or grouped)):
+        raise ValueError("socket directory needs a private 0700 or controlled-group 2750 mode")
     # Untrusted users must not be able to replace the gateway socket or its directory.
     for parent in path.parents:
         info = parent.stat()
@@ -184,9 +186,9 @@ def serve(policy):
     finally:
         os.umask(old)
     try:
-        if path.stat().st_gid != dirinfo.st_gid:
+        if grouped and path.stat().st_gid != dirinfo.st_gid:
             os.chown(path, -1, dirinfo.st_gid)
-        os.chmod(path, 0o660)
+        os.chmod(path, 0o660 if grouped else 0o600)
         server.perform = lambda request: operation(account, allowed, request)
         def stop(_signum, _frame):
             raise KeyboardInterrupt

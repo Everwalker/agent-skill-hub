@@ -238,13 +238,14 @@ def publish_managed(h,publisher,hermes_home=None):
         a=argparse.Namespace(name=name,scope="private",tag=f"skill-{name}-{m['version']}",
                             expect_previous=None,apply=True,managed=True)
         try:
-            result=ov.publish(h,a,publisher)
-            status={"skill":name,"publication":result["status"]}
+            sync=None
             if hermes_home is not None:
-                try:
-                    status["hermes_sync"]=sync_verified_hermes(h,a,result,hermes_home)
-                except (ValueError,OSError,KeyError,TypeError):
-                    status["hermes_sync"]="blocked; native copy left unchanged"
+                sync=lambda release,result:sync_verified_hermes(h,release,result,hermes_home)
+            result=ov.publish(h,a,publisher,distribute=sync)
+            status={"skill":name,"publication":result["status"],
+                    "tag":result["tag"],"pinned":result.get("pinned",False)}
+            if "distribution" in result:
+                status["hermes_sync"]=result["distribution"]
             results.append(status)
         except (ValueError,OSError,KeyError,TypeError):
             results.append({"skill":name,"publication":"blocked; remote left unchanged"})
@@ -288,6 +289,7 @@ def main():
     p.add_argument("--endpoint")
     p.add_argument("--model")
     p.add_argument("--follow-openviking",action="store_true")
+    p.add_argument("--model-gateway-socket")
     p.add_argument("--ov-python")
     p.add_argument("--ov-account")
     p.add_argument("--interval",type=int)
@@ -301,7 +303,10 @@ def main():
         return
     q.must(a.since,"--since is required for automatic learning")
     q.must(a.interval is None or a.interval>=120,"minimum interval is 120 seconds")
-    if a.follow_openviking:
+    if a.model_gateway_socket:
+        q.must(not any((a.follow_openviking,a.endpoint,a.model,a.ov_python,a.ov_account)),
+               "model gateway cannot be mixed with a second model selection")
+    elif a.follow_openviking:
         q.must(a.ov_python and a.ov_account and not (a.endpoint or a.model),"choose only OpenViking VLM inheritance")
     else:
         q.must(a.model=="omlx/Inkling-2-Mini" and a.endpoint=="http://127.0.0.1:10100/v1/chat/completions",
@@ -326,9 +331,13 @@ def main():
             if items:
                 q.must(h.git("symbolic-ref","--short","HEAD")=="main" and not h.git("status","--porcelain"),
                        "automatic learning requires a clean main checkout")
-            if items and a.follow_openviking:
-                from ov_model_follow import Follow
-                route=Follow(a.ov_python,a.ov_account)
+            if items and (a.follow_openviking or a.model_gateway_socket):
+                if a.model_gateway_socket:
+                    from model_gateway import GatewayFollow
+                    route=GatewayFollow(a.model_gateway_socket)
+                else:
+                    from ov_model_follow import Follow
+                    route=Follow(a.ov_python,a.ov_account)
                 a.model=route.model
                 a.model_factory=route.factory
             else:

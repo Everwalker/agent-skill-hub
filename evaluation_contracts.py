@@ -1,0 +1,170 @@
+"""Read-only, deterministic acceptance receipts for explicitly approved fixtures.
+
+A candidate never gets to choose an executable or supply a runner. This module
+checks an artifact a native host actually produced. It does not treat a model's
+self-reported used_skill boolean as evidence.
+"""
+import argparse
+import csv
+import hashlib
+import json
+from pathlib import Path
+import re
+
+MAX_BYTES=2*1024*1024
+
+def require(ok,msg):
+    if not ok:
+        raise ValueError(msg)
+
+def within(root,name):
+    relative=Path(name)
+    require(not relative.is_absolute() and relative.parts and ".." not in relative.parts,
+            "artifact must be relative to the approved fixture")
+    current=root.resolve()
+    for part in relative.parts:
+        current=current/part
+        require(not current.is_symlink(),"artifact symlinks are not allowed")
+    require(current.is_file() and current.stat().st_size<=MAX_BYTES,"artifact missing or oversized")
+    return current
+
+def verify_artifact(root,check):
+    require(isinstance(check,dict) and set(check)=={"kind","file","expected"},"invalid artifact contract")
+    p=within(root,check["file"])
+    expected=check["expected"]
+    if check["kind"]=="json":
+        value=json.loads(p.read_text())
+        require(isinstance(value,dict) and isinstance(expected,dict) and all(
+            k in value and type(value[k]) is type(v) and value[k]==v for k,v in expected.items()),
+            "JSON fields did not match")
+    elif check["kind"]=="sha256":
+        require(isinstance(expected,str) and re.fullmatch("[a-f0-9]{64}",expected)
+                and hashlib.sha256(p.read_bytes()).hexdigest()==expected,"artifact digest did not match")
+    elif check["kind"]=="csv-summary":
+        require(isinstance(expected,dict) and set(expected)=={"signature","ready_sum","paused_count"}
+                and isinstance(expected["signature"],str) and type(expected["ready_sum"]) is int
+                and type(expected["paused_count"]) is int,"invalid CSV oracle")
+        ready=paused=0
+        with p.open(newline="",encoding="utf-8") as stream:
+            reader=csv.DictReader(stream)
+            require(reader.fieldnames==["signature","state","quantity"],"unexpected CSV schema")
+            for row in reader:
+                if row["signature"]!=expected["signature"]:
+                    continue
+                if row["state"]=="ready":
+                    ready+=int(row["quantity"])
+                elif row["state"]=="pause":
+                    paused+=1
+                else:
+                    raise ValueError("unsupported row state")
+        require((ready,paused)==(expected["ready_sum"],expected["paused_count"]),
+                "CSV result did not match")
+    else:
+        raise ValueError("unsupported deterministic verifier")
+    return {"passed":True,"verifier":check["kind"],"sha256":hashlib.sha256(p.read_bytes()).hexdigest()}
+
+def verify_codex_trace(root,trace_path,skill,answer):
+    """Validate an isolated Codex exec JSON trace, not exported regular chat history."""
+    require(re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*",skill),"invalid skill")
+    p=within(root,trace_path)
+    read=False
+    tool=False
+    started=completed=False
+    exact=False
+    for raw in p.read_text().splitlines():
+        try:
+            event=json.loads(raw)
+        except ValueError:
+            continue
+        typ=event.get("type")
+        if typ=="thread.started":
+            started=True
+        if typ=="turn.completed":
+            completed=True
+        item=event.get("item") or {}
+        if typ!="item.completed":
+            continue
+        kind=item.get("type")
+        if kind=="mcp_tool_call" and item.get("status")=="completed" and not item.get("error"):
+            requested=json.dumps(item.get("arguments",{}),ensure_ascii=False)
+            # Support the OpenViking read tool and its namespaced provider equivalents.
+            if item.get("tool","").endswith("read") and "/"+skill+"/SKILL.md" in requested:
+                read=True
+        elif kind=="command_execution" and item.get("exit_code")==0:
+            tool=True
+        elif kind=="agent_message":
+            text=item.get("text","").strip()
+            fence=chr(96)*3
+            if text.startswith(fence) and text.endswith(fence) and "\n" in text:
+                text=text.split("\n",1)[1][:-3].strip()
+            try:
+                out=json.loads(text)
+            except ValueError:
+                continue
+            exact=isinstance(out,dict) and set(out)==set(answer) and all(
+                type(out[k]) is type(answer[k]) and out[k]==answer[k] for k in answer)
+    return {"passed":bool(started and completed and read and tool and exact),
+            "host":"codex","skill_read_observed":read,"local_tool_observed":tool,
+            "structured_answer_matched":exact,"turn_completed":completed}
+
+def verify_hermes_trace(root,trace_path,skill,answer):
+    require(re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*",skill),"invalid skill")
+    p=within(root,trace_path)
+    pending={}
+    skill_read=artifact_read=completed=exact=False
+    for line in p.read_text().splitlines():
+        try:
+            event=json.loads(line)
+        except ValueError:
+            continue
+        kind=event.get("type")
+        if kind=="tool_use":
+            pending[event.get("tool_call_id")]=(event.get("name"),event.get("input") or {})
+        elif kind=="tool_result" and event.get("is_error") is False:
+            name,args=pending.pop(event.get("tool_call_id"),(None,{}))
+            if name=="viking_read" and event.get("name")==name:
+                if args.get("uri") and args["uri"].endswith("/"+skill+"/SKILL.md") and args.get("level")=="full":
+                    skill_read=True
+            if name=="read_file" and event.get("name")==name:
+                try:
+                    source=Path(args["path"]).resolve().relative_to(root.resolve())
+                    within(root,str(source))
+                    artifact_read=True
+                except (KeyError,OSError,TypeError,ValueError):
+                    pass
+        elif kind=="result":
+            completed=event.get("exit_code")==0
+            try:
+                value=json.loads(event.get("text",""))
+                exact=isinstance(value,dict) and value==answer and all(type(value[k]) is type(v) for k,v in answer.items())
+            except (TypeError,ValueError):
+                exact=False
+    return {"passed":bool(completed and skill_read and artifact_read and exact),
+            "host":"hermes","skill_read_observed":skill_read,"local_tool_observed":artifact_read,
+            "structured_answer_matched":exact,"turn_completed":completed}
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root",type=Path,help="isolated acceptance fixture directory")
+    parser.add_argument("contract",help="approved JSON contract file relative to fixture")
+    args=parser.parse_args()
+    manifest=json.loads(within(args.root,args.contract).read_text())
+    require(isinstance(manifest,dict) and set(manifest).issubset({"checks","codex_trace","hermes_trace"})
+            and isinstance(manifest.get("checks"),list) and 1<=len(manifest["checks"])<=16,
+            "invalid acceptance manifest")
+    report={"L2":[verify_artifact(args.root,check) for check in manifest["checks"]]}
+    receipts=[]
+    for field,verify in (("codex_trace",verify_codex_trace),("hermes_trace",verify_hermes_trace)):
+        if field not in manifest:
+            continue
+        t=manifest[field]
+        require(isinstance(t,dict) and set(t)=={"file","skill","expected"}
+                and isinstance(t["expected"],dict) and bool(t["expected"]),"invalid native trace oracle")
+        receipts.append(verify(args.root,t["file"],t["skill"],t["expected"]))
+    if receipts:
+        report["L3"]=receipts
+    print(json.dumps(report,ensure_ascii=False,indent=2))
+    return 0 if all(r["passed"] for r in receipts) else 1
+
+if __name__=="__main__":
+    raise SystemExit(main())

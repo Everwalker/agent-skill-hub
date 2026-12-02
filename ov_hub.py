@@ -283,7 +283,17 @@ def publish(h,a,api,distribute=None):
     base=hub.state(h)
     with h.lock(base,"openviking-"+name):
         if a.scope=="private":
-            return private_publish(h,a,api,base,uri,distribute)
+            from skill_retire import marker
+            disabled=marker(base,api.identity,name)
+            marked=disabled.exists() or disabled.is_symlink()
+            if marked:
+                hub.read_note(disabled)
+                hub.must(not getattr(a,"managed",False) and getattr(a,"unpin",False),
+                         "private skill withdrawn; restore explicitly with --unpin")
+            result=private_publish(h,a,api,base,uri,distribute)
+            if marked:
+                disabled.unlink()
+            return result
         managed=getattr(a,"managed",False)
         if managed:
             receipt=base/("ov-verified-"+api.identity+"-"+a.scope+"-"+name+".json")
@@ -443,6 +453,13 @@ def register(sub,h):
     p.add_argument("--interval",type=int)
     p.add_argument("--apply",action="store_true")
     p.set_defaults(fn=lambda a:work(h,a))
+    from skill_retire import retire
+    p=sub.add_parser("ov-retire",help="withdraw one exact verified private release and stop auto-publishing it")
+    p.add_argument("name")
+    p.add_argument("--tag",required=True)
+    p.add_argument("--hermes-home",type=Path)
+    p.add_argument("--apply",action="store_true")
+    p.set_defaults(fn=lambda a:h.dump(retire(h,a,api_from_env("PUBLISHER"))).strip())
     p=sub.add_parser("ov-release")
     p.add_argument("name")
     p.add_argument("--tag",required=True)

@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "workflow": "automatic",
+  "since": "2026-12-02T07:00:00Z",
+  "interval": 300,
+  "model": {"type": "gateway", "socket": "/absolute/private-runtime/model.sock"},
+  "targets": [
+    {"type": "openviking-private"},
+    {"type": "hermes", "home": "/absolute/hermes-profile"}
+  ]
+}
