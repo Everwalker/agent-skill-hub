@@ -68,6 +68,8 @@ def scoped(event,agent):
     raw=event.get("session_id") if agent=="codex" else event.get("conversationId")
     if not isinstance(raw,str) or not re.fullmatch(r"[\w.-]{8,160}",raw): return None
     cwd=event.get("cwd")
+    if agent=="antigravity" and event.get("workspacePaths")==[] and cwd=="":
+        return digest(agent+":"+raw)
     if not isinstance(cwd,str) or not Path(cwd).is_absolute(): return None
     if agent=="antigravity" and event.get("workspacePaths")!=[]:
         return None
@@ -210,12 +212,12 @@ def hook(agent):
     sid=scoped(event,agent)
     if not sid: return {}
     if key=="Stop":
-        if not event.get("stop_hook_active") and event.get("terminationReason") in (None,"model_stop"):
+        if hub_v3.terminal_stop(event,agent):
             promote(agent,sid)
         return {}
     token=grant(agent,sid)
     instruction=("Skill Hub is enabled for this standalone session. For a verified, reusable, low-risk procedure, "
-        "use local MCP skillhub_save once immediately before your final answer. Skip simple Q&A, unknown outcomes, "
+        "use tool skillhub_save from local MCP server skillhub_local once immediately before your final answer. Skip simple Q&A, unknown outcomes, "
         "private details, security work, destructive operations, or if user opts out. Only send original, "
         "sanitized generic procedure, with 2–8 steps, when to apply, when not to apply, and concrete verification. "
         "Never include file names, paths, identifiers, third-party pasted content, or workflow permissions. "
@@ -241,7 +243,7 @@ def mcp(agent):
             method=msg["method"]; params=msg.get("params",{})
             if method=="initialize":
                 result={"protocolVersion":params.get("protocolVersion","2025-06-18"),
-                        "capabilities":{"tools":{}},"serverInfo":{"name":"skillhub-local","version":"0.4.0"}}
+                        "capabilities":{"tools":{}},"serverInfo":{"name":"skillhub-local","version":"0.4.1"}}
             elif method=="ping":
                 result={}
             elif method=="tools/list":

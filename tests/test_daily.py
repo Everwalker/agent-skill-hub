@@ -25,7 +25,7 @@ class DailyTests(unittest.TestCase):
             text=True,input=data,capture_output=True,env=self.env)
         self.assertEqual(p.returncode,0,p.stderr)
         return p.stdout.strip()
-    def hook(self,agent,event,project=False,failed=False):
+    def hook(self,agent,event,project=False,failed=False,**extra):
         if agent=="codex":
             d={"hook_event_name":event,"session_id":self.session,
                "cwd":str(self.home/("project" if project else ""))}
@@ -34,6 +34,7 @@ class DailyTests(unittest.TestCase):
             d={"hookEventName":event,"conversationId":self.session,"cwd":str(self.home),
                "workspacePaths":[str(self.home/"project")] if project else []}
             if failed: d["terminationReason"]="error"
+        d.update(extra)
         return json.loads(self.run_cli("hook",agent,data=json.dumps(d)))
     def start(self,agent):
         raw=json.dumps(self.hook(agent,"SessionStart"))
@@ -79,3 +80,18 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(p.read_text(),"user preference")
         self.assertFalse(self.files()[1].exists())
         self.assertEqual(json.loads(self.run_cli("status"))[0]["state"],"held")
+
+
+    def test_antigravity_official_standalone_empty_cwd_and_idle_stop(self):
+        raw=json.dumps(self.hook("antigravity","SessionStart",cwd=""))
+        g=re.search(r"grant argument: ([\w-]{32})",raw)[1]
+        self.assertFalse(self.submit("antigravity",g)["isError"])
+        for event in ({"fullyIdle":False}, {"fullyIdle":True,"continuationActive":True},
+                      {"fullyIdle":True,"error":"example interruption"},
+                      {"fullyIdle":True,"terminationReason":"ERROR"}):
+            self.hook("antigravity","Stop",**{"cwd":"","terminationReason":"NO_TOOL_CALL",**event})
+            self.assertFalse(any(p.exists() for p in self.files()))
+        self.hook("antigravity","Stop",cwd="",terminationReason="NO_TOOL_CALL",fullyIdle=True)
+        self.assertTrue(all(p.exists() for p in self.files()))
+        self.hook("antigravity","Stop",cwd="",terminationReason="NO_TOOL_CALL",fullyIdle=True)
+        self.assertEqual(len(json.loads(self.run_cli("status"))),1)

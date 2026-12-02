@@ -87,7 +87,7 @@ class WorkflowTests(unittest.TestCase):
             event={"cwd":str(self.project),"hook_event_name":"Stop"}
         else:
             event={"cwd":"/not-the-project","workspacePaths":[str(self.project)],
-                   "hookEventName":"Stop","terminationReason":"model_stop"}
+                   "hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","fullyIdle":True}
         self.assertEqual(self.cli("hook","--project",self.project,"--agent",agent,stdin=json.dumps(event)),"{}")
         return p
 

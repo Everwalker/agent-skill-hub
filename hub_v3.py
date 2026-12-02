@@ -98,12 +98,22 @@ def enqueue(h,r,agent=None,project=None):
         c.execute("INSERT INTO q(id,hash,note,project) VALUES (?,?,?,?)",(r["id"],fp,raw,project_id))
     return {"status":"queued","id":r["id"]}
 
+def terminal_stop(event, agent):
+    if event.get("stop_hook_active") or event.get("error"):
+        return False
+    if agent == "antigravity":
+        if event.get("fullyIdle") is False or event.get("continuationActive"):
+            return False
+        reason = event.get("terminationReason")
+        return reason in (None, "model_stop") or (reason == "NO_TOOL_CALL" and event.get("fullyIdle") is True)
+    return event.get("terminationReason") in (None, "model_stop")
+
 def hook(h,a):
     raw=sys.stdin.buffer.read(65_537)
     must(len(raw)<=65_536,"hook event too large")
     event=json.loads(raw)
     key="hook_event_name" if a.agent=="codex" else "hookEventName"
-    if event.get(key)!="Stop" or event.get("stop_hook_active") or event.get("terminationReason") not in (None,"model_stop"):
+    if event.get(key)!="Stop" or not terminal_stop(event,a.agent):
         return "{}"
     project=a.project.resolve()
     cwd=event.get("cwd")
