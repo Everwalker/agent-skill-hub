@@ -115,6 +115,83 @@ class Integration(unittest.TestCase):
         ov.publish(h,b,self.store)
         self.assertEqual([c[0] for c in self.store.calls],["post","put"])
 
+    def private_args(self, version, **kw):
+        patch.object(h,"snapshot",lambda tag,n:({"scope":"private"},snapshot(tag,n)[1],None)).start()
+        return self.args(scope="private",tag=f"skill-{name}-{version}",**kw)
+
+    def test_private_rollback_sticks_through_background_and_sync(self):
+        first=self.private_args("1.0.0",managed=True)
+        latest=self.private_args("1.0.1",managed=True)
+        seen=[]
+        def sync(a,out):
+            seen.append((a.tag,out["tag"]))
+            self.assertTrue(ov.same(h,self.store.read(out["uri"]),
+                                    ov.snapshot(h,a.tag,a.name,h.PRIVATE)))
+            return "unchanged"
+        ov.publish(h,first,self.store,sync)
+        ov.publish(h,latest,self.store,sync)
+        rollback=self.private_args("1.0.0",expect_previous=latest.tag)
+        self.assertTrue(ov.publish(h,rollback,self.store,sync)["pinned"])
+        result=ov.publish(h,latest,self.store,sync)
+        self.assertEqual((result["tag"],result["distribution"]),(first.tag,"unchanged"))
+        self.assertEqual(seen,[(first.tag,first.tag),(latest.tag,latest.tag),
+                               (first.tag,first.tag),(first.tag,first.tag)])
+        self.assertEqual(len(self.store.calls),3)
+        path=h.ROOT/".skillhub-state"/f"private-release-fixture-{name}.json"
+        self.assertEqual(json.loads(path.read_bytes())["hermes"],first.tag)
+        self.assertEqual(path.stat().st_mode&0o777,0o600)
+        ov.publish(h,self.private_args("1.0.0",unpin=True),self.store)
+        self.assertEqual(ov.publish(h,latest,self.store,sync)["tag"],latest.tag)
+        self.assertEqual(len(self.store.calls),4)
+
+    def test_private_failed_rollback_remains_pending_and_retries(self):
+        first=self.private_args("1.0.0",managed=True)
+        latest=self.private_args("1.0.1",managed=True)
+        ov.publish(h,first,self.store)
+        ov.publish(h,latest,self.store)
+        self.store.fail=True
+        with self.assertRaisesRegex(ValueError,"not verified"):
+            ov.publish(h,self.private_args("1.0.0"),self.store)
+        self.store.fail=False
+        self.assertTrue(ov.publish(h,latest,self.store)["pinned"])
+        self.assertEqual(ov.publish(h,latest,self.store)["tag"],first.tag)
+
+    def test_private_drift_rejects_bad_pin_without_touching_hermes(self):
+        latest=self.private_args("1.0.1",managed=True)
+        ov.publish(h,latest,self.store)
+        with self.assertRaisesRegex(ValueError,"exact verified previous"):
+            ov.publish(h,self.private_args("1.0.0",expect_previous="skill-"+name+"-0.0.1"),
+                       self.store,lambda *_:self.fail("must not distribute"))
+        self.assertFalse(ov.publish(h,latest,self.store)["pinned"])
+        self.assertEqual(len(self.store.calls),1)
+
+    def test_distribution_failure_keeps_receipt_and_retries_without_remote_write(self):
+        first=self.private_args("1.0.0",managed=True)
+        latest=self.private_args("1.0.1",managed=True)
+        ov.publish(h,first,self.store,lambda *_:"install")
+        path=h.ROOT/".skillhub-state"/f"private-release-fixture-{name}.json"
+        def failed(*_):
+            raise ValueError("locally edited Hermes skill")
+        out=ov.publish(h,latest,self.store,failed)
+        self.assertEqual(out["distribution"],"blocked; Hermes not verified")
+        state=ov.hub.read_note(path)
+        self.assertEqual((state["verified"],state["hermes"]),(latest.tag,first.tag))
+        self.assertEqual(ov.publish(h,latest,self.store,lambda *_:"replace")["distribution"],"replace")
+        settled=path.stat().st_ino
+        self.assertEqual(ov.publish(h,latest,self.store,lambda *_:"unchanged")["distribution"],"unchanged")
+        self.assertEqual(path.stat().st_ino,settled)  # No pointless receipt rewrite.
+        self.assertEqual(len(self.store.calls),2)
+
+    def test_legacy_private_receipt_is_migrated_without_remote_mutation(self):
+        latest=self.private_args("1.0.1",managed=True)
+        u=f"{h.PRIVATE}/{name}/SKILL.md"
+        self.store.files[u]=ov.snapshot(h,latest.tag,name,h.PRIVATE)
+        base=ov.hub.state(h)
+        (base/f"ov-verified-fixture-private-{name}.json").write_text(json.dumps({"uri":u,"tag":latest.tag}))
+        ov.publish(h,latest,self.store)
+        self.assertFalse(self.store.calls)
+        self.assertEqual(ov.hub.read_note(base/f"private-release-fixture-{name}.json")["verified"],latest.tag)
+
     def test_bounded_discovery_and_policy(self):
         data={"memories":[{"uri":u} for u in [
             "viking://user/other/memories/experiences/not-mine.md",

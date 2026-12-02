@@ -201,29 +201,110 @@ def same(h, actual, expected):
     except (ValueError,TypeError):
         return False
 
-def publish(h,a,api):
+def private_release_state(h, base, identity, name, uri):
+    # Identity is bound to the OpenViking service/account/user, not to a token.
+    hub.must(isinstance(identity,str) and re.fullmatch(r"[A-Za-z0-9_-]+",identity),
+             "invalid OpenViking release identity")
+    path=base/f"private-release-{identity}-{name}.json"
+    legacy=base/f"ov-verified-{identity}-private-{name}.json"
+    state={"schema":1,"uri":uri,"verified":None,"intent":None,"hermes":None}
+    if path.exists() or path.is_symlink():
+        state=hub.read_note(path)
+        hub.must(isinstance(state,dict) and set(state)=={"schema","uri","verified","intent","hermes"}
+                 and state["schema"]==1 and state["uri"]==uri,"invalid private release state")
+    elif legacy.exists() or legacy.is_symlink():
+        old=hub.read_note(legacy)
+        hub.must(isinstance(old,dict) and old.get("uri")==uri and isinstance(old.get("tag"),str),
+                 "invalid OpenViking verified receipt")
+        state["verified"]=old["tag"]
+    def release_tag(value):
+        prefix=f"skill-{name}-"
+        return isinstance(value,str) and value.startswith(prefix) and h.VERSION.fullmatch(value[len(prefix):]) is not None
+    intent,hermes=state["intent"],state["hermes"]
+    hub.must((state["verified"] is None or release_tag(state["verified"])) and
+             (intent is None or (isinstance(intent,dict) and set(intent)=={"tag","previous","resume"} and
+              release_tag(intent["tag"]) and (intent["previous"] is None or release_tag(intent["previous"]))
+              and type(intent["resume"]) is bool)) and
+             (hermes is None or release_tag(hermes)), "invalid private release receipt")
+    return path,state
+
+def private_publish(h,a,api,base,uri,distribute):
+    path,state=private_release_state(h,base,api.identity,a.name,uri)
+    managed=getattr(a,"managed",False)
+    intent=state["intent"]
+    if not managed:
+        intent={"tag":a.tag,"previous":getattr(a,"expect_previous",None) or state["verified"],
+                "resume":getattr(a,"unpin",False)}
+    previous=(intent["previous"] if intent is not None else
+              state["verified"] or getattr(a,"expect_previous",None))
+    a=argparse.Namespace(**dict(vars(a),tag=intent["tag"] if intent else a.tag,expect_previous=previous))
+    expect=snapshot(h,a.tag,a.name,h.PRIVATE)
+
+    def save(**updates):
+        changed=dict(state,**updates)
+        if changed!=state or not path.exists():
+            hub.atomic(path,h.dump(changed).encode(),0o600)
+            state.update(changed)
+
+    # Journal a manual direction only after a successful preflight, but before the remote write.
+    # If the write succeeds without a response, the next pass read-verifies the same direction.
+    before_write=(lambda:save(intent=intent)) if not managed else None
+    result=publish_checked(h,a,api,h.PRIVATE,uri,expect,before_write)
+    if not a.apply:
+        return result
+    # A verified pin no longer needs to remember the older version it replaced.
+    settled=None if intent is None or intent["resume"] else dict(intent,previous=a.tag)
+    save(verified=a.tag,intent=settled)
+    result["pinned"]=settled is not None
+    if distribute is not None:
+        try:
+            verdict=distribute(a,result)
+            hub.must(verdict in ("install","replace","unchanged"),"Hermes distribution was not confirmed")
+        except (ValueError,OSError,KeyError,TypeError):
+            result["distribution"]="blocked; Hermes not verified"
+        else:
+            save(hermes=a.tag)
+            result["distribution"]=verdict
+    return result
+
+def publish(h,a,api,distribute=None):
     name=h.skill_name(a.name)
     root=h.SHARED if a.scope=="shared" else h.PRIVATE
-    expect=snapshot(h,a.tag,name,root)
     uri=f"{root}/{name}/SKILL.md"
-    # One publisher per owned checkout, plus remote readback. OV has no atomic compare-and-swap.
-    if a.apply:
-        with h.lock(hub.state(h),"openviking-"+name):
-            managed=getattr(a,"managed",False)
-            if managed:
-                receipt=hub.state(h)/("ov-verified-"+api.identity+"-"+a.scope+"-"+name+".json")
-                if receipt.exists():
-                    old=hub.read_note(receipt)
-                    hub.must(isinstance(old,dict) and old.get("uri")==uri and isinstance(old.get("tag"),str),
-                             "invalid OpenViking verified receipt")
-                    a=argparse.Namespace(**dict(vars(a),expect_previous=old["tag"]))
-            result=publish_checked(h,a,api,root,uri,expect)
-            if managed:
-                hub.atomic(receipt,h.dump(result).encode(),0o600)
-            return result
-    return publish_checked(h,a,api,root,uri,expect)
+    hub.must(a.scope=="private" or (distribute is None and not getattr(a,"unpin",False)),
+             "pin and verify distribution only for private releases")
+    if not a.apply:
+        if a.scope=="private":
+            base=h.ROOT/".skillhub-state"
+            hub.must(not base.is_symlink() and (not base.exists() or base.is_dir()),"redirected queue directory")
+            return private_publish(h,a,api,base,uri,None)
+        return publish_checked(h,a,api,root,uri,snapshot(h,a.tag,name,root))
+    # Hold the same lock through target verification and distribution. OV has no remote CAS.
+    base=hub.state(h)
+    with h.lock(base,"openviking-"+name):
+        if a.scope=="private":
+            return private_publish(h,a,api,base,uri,distribute)
+        managed=getattr(a,"managed",False)
+        if managed:
+            receipt=base/("ov-verified-"+api.identity+"-"+a.scope+"-"+name+".json")
+            if receipt.exists():
+                old=hub.read_note(receipt)
+                hub.must(isinstance(old,dict) and old.get("uri")==uri and isinstance(old.get("tag"),str),
+                         "invalid OpenViking verified receipt")
+                a=argparse.Namespace(**dict(vars(a),expect_previous=old["tag"]))
+        result=publish_checked(h,a,api,root,uri,snapshot(h,a.tag,name,root))
+        if managed:
+            hub.atomic(receipt,h.dump(result).encode(),0o600)
+        return result
 
-def publish_checked(h,a,api,root,uri,expect):
+def release(h,a):
+    distribute=None
+    if a.hermes_home is not None:
+        from auto_learn import sync_verified_hermes
+        distribute=lambda effective,result:sync_verified_hermes(h,effective,result,a.hermes_home)
+    return h.dump(publish(h,a,api_from_env("PUBLISHER"),distribute)).strip()
+
+def publish_checked(h,a,api,root,uri,expect,before_write=None):
     if a.scope=="shared":
         hub.must(api.read(f"{h.PRIVATE}/{a.name}/SKILL.md") is None,
                  "same-name private skill shadows shared root")
@@ -253,6 +334,8 @@ def publish_checked(h,a,api,root,uri,expect):
         return {"status":"replace preview" if actual else "create preview","uri":uri,"tag":a.tag}
     # Recheck immediately before mutation; atomicity still requires a single administrative writer.
     hub.must(api.read(uri)==actual,"remote release changed during preflight")
+    if before_write is not None:
+        before_write()
     api.install(root,a.name,expect,actual is not None)
     hub.must(same(h,api.read(uri),expect),"write not verified; inspect exact URI before retry")
     return {"status":"published and verified","uri":uri,"tag":a.tag}
@@ -366,4 +449,6 @@ def register(sub,h):
     p.add_argument("--scope",choices=("private","shared"),default="private")
     p.add_argument("--expect-previous",help="exact Git tag currently deployed (including rollback)")
     p.add_argument("--apply",action="store_true")
-    p.set_defaults(fn=lambda a:h.dump(publish(h,a,api_from_env("PUBLISHER"))).strip())
+    p.add_argument("--unpin",action="store_true",help="resume automatic releases from this verified private tag")
+    p.add_argument("--hermes-home",type=Path,help="verify and synchronize this tracked private release to Hermes")
+    p.set_defaults(fn=lambda a:release(h,a))
