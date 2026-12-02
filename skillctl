@@ -482,6 +482,8 @@ def main():
     p.set_defaults(fn=ingest)
     import hub_v3
     hub_v3.register(sub, sys.modules[__name__])
+    import skill_governance
+    skill_governance.register(sub, sys.modules[__name__])
     if sys.argv[1:2] and sys.argv[1].startswith("ov-"):
         import ov_hub
         ov_hub.register(sub, sys.modules[__name__])

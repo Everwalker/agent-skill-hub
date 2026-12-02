@@ -23,6 +23,7 @@ class HubTests(unittest.TestCase):
             (self.hub / d).mkdir()
         shutil.copy(SOURCE / "skillctl", self.hub)
         shutil.copy(SOURCE / "hub_v3.py", self.hub)
+        shutil.copy(SOURCE / "skill_governance.py", self.hub)
         self.example = json.loads((SOURCE / "examples/experience.json").read_text())
         self.skill = self.example["skill"]
         self.cases = SOURCE / "evaluations/dev-hub-evidence-check.json"

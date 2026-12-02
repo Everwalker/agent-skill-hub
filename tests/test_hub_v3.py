@@ -37,7 +37,7 @@ class WorkflowTests(unittest.TestCase):
         self.base=Path(t.name).resolve()
         self.hub=self.base/"hub"; self.hub.mkdir()
         self.project=self.base/"project"; self.project.mkdir()
-        for x in ("skillctl","hub_v3.py",".gitignore"):
+        for x in ("skillctl","hub_v3.py","skill_governance.py",".gitignore"):
             shutil.copy(SRC/x,self.hub)
         self.hub.joinpath("skills").mkdir()
         self.hub.joinpath("catalog").mkdir()

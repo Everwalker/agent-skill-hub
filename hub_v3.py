@@ -75,19 +75,30 @@ def normalize(h,record):
          "possible address or credential")
     return r
 
-def fingerprint(h,r):
-    return sha(h.dump({k:v for k,v in r.items() if k not in ("id","agent","goal")}).encode())
+def fingerprint(h,r,correction_base=None):
+    data={k:v for k,v in r.items() if k not in ("id","agent","goal")}
+    if correction_base is not None:
+        data["_correction_base"]=correction_base
+    return sha(h.dump(data).encode())
 
-def enqueue(h,r,agent=None,project=None):
+def enqueue(h,r,agent=None,project=None,correction_base=None):
     r=normalize(h,r)
     must(agent is None or r["agent"]==agent,"producer mismatch")
     if r["result"]!="verified":
         return {"status":"held","reason":"unverified experience"}
-    raw=h.dump(r)
-    fp=fingerprint(h,r)
+    if correction_base is not None:
+        import skill_governance as sg
+        must(isinstance(correction_base,str) and r["scope"]=="private" and project is None,
+             "invalid private correction")
+        sg.managed(h,r["skill"],correction_base)
+    raw=h.dump(dict(r,_correction_base=correction_base) if correction_base is not None else r)
+    fp=fingerprint(h,r,correction_base)
     project_id=sha(os.fsencode(project.resolve())) if project is not None else None
     with db(h) as c:
         c.execute("BEGIN IMMEDIATE")
+        if r["scope"]=="private":
+            import skill_governance as sg
+            must(sg.alias_target(c,r["skill"]) is None,"queue a correction to the canonical private name")
         found=c.execute("SELECT note,project FROM q WHERE id=?",(r["id"],)).fetchone()
         if found:
             must(found==(raw,project_id),"conflicting evidence ID or project")
@@ -261,8 +272,10 @@ def atomic(p,data,mode=0o644):
 
 def process(h,row,a,run):
     eid,fp,raw,_=row
-    r=normalize(h,json.loads(raw)); name=r["skill"]
-    must(r["id"]==eid and fingerprint(h,r)==fp,"queue integrity failure")
+    record=json.loads(raw)
+    correction=record.pop("_correction_base",None)
+    r=normalize(h,record); name=r["skill"]
+    must(r["id"]==eid and fingerprint(h,r,correction)==fp,"queue integrity failure")
     cp=f"catalog/{name}.json"; sp=f"skills/{name}/SKILL.md"
     cp_path=h.ROOT/cp; sp_path=h.ROOT/sp
     must(not cp_path.is_symlink() and not sp_path.is_symlink() and not sp_path.parent.is_symlink(),
@@ -289,18 +302,23 @@ def process(h,row,a,run):
         must(m==old and set(files)=={"SKILL.md"} and sp_path.read_bytes()==files["SKILL.md"],
              "base differs from tagged text-only release")
         prior=files["SKILL.md"]
-        if render(h,r,prior,old["version"]).encode()==prior:
+        if render(h,r,None if correction is not None else prior,old["version"]).encode()==prior:
             return "duplicate","no change to the procedure"
         major,minor,patch=map(int,old["version"].split("."))
         v=f"{major}.{minor}.{patch+1}"
     else:
         must(not sp_path.parent.exists(),"an unregistered skill has that name")
+    if correction is not None:
+        import skill_governance as sg
+        must(isinstance(correction,str) and r["scope"]=="private" and old,
+             "invalid private correction")
+        sg.managed(h,name,correction)
     suite=h.git("show",f"HEAD:evaluations/heldout/{name}.json",allow_fail=True)
     if suite.returncode:
         return "waiting","no committed held-out suite"
     must(len(suite.stdout)<96_000,"oversized suite")
     cases=checked_suite(h,suite.stdout)
-    draft=render(h,r,prior,v); files={"SKILL.md":draft.encode()}
+    draft=render(h,r,None if correction is not None else prior,v); files={"SKILL.md":draft.encode()}
     h.check_package(files,name)
     report=replay(cases,run,prior.decode() if prior else None,draft,a.repeats)
     report.update(model=a.model,suite_sha256=sha(suite.stdout))
