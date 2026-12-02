@@ -47,6 +47,12 @@ def obj(value):
         raise ValueError("expected JSON object")
     return r
 
+def complete(cfg,request):
+    messages=[{"role":"system","content":request["system"]+" Return one valid JSON object only."},
+              {"role":"user","content":json.dumps(request["input"],ensure_ascii=False)}]
+    result=asyncio.run(cfg.get_completion_async(messages=messages,max_tokens=request["tokens"]))
+    return obj(result)
+
 def main():
     wire=sys.stdin.buffer.read(262145)
     if len(wire)>262144:
@@ -65,10 +71,7 @@ def main():
                 raise ValueError("OpenViking VLM changed")
             if not isinstance(request["system"],str) or not 1<=request["tokens"]<=5000:
                 raise ValueError("invalid completion request")
-            messages=[{"role":"system","content":request["system"]+" Return one valid JSON object only."},
-                      {"role":"user","content":json.dumps(request["input"],ensure_ascii=False)}]
-            result=asyncio.run(cfg.get_completion_async(messages=messages,max_tokens=request["tokens"]))
-            output={"value":obj(result)}
+            output={"value":complete(cfg,request)}
         else:
             raise ValueError("invalid bridge operation")
     print(json.dumps(output,ensure_ascii=False))

@@ -1,0 +1,210 @@
+"""Narrow, owner-managed OpenViking VLM gateway over a local Unix socket."""
+import argparse
+from contextlib import redirect_stdout
+import json
+import os
+from pathlib import Path
+import re
+import socket
+from socketserver import BaseRequestHandler, UnixStreamServer
+import stat
+import sys
+import time
+
+from hub_v3 import Offline
+
+LIMIT = 262144
+TIMEOUT = 110
+MAX_SNAPSHOT = 128
+# Each adapter's actual egress must be reviewed before adding it here.
+ROUTES = {("openai-codex", "https://chatgpt.com/backend-api/codex")}
+
+
+def checked_socket(value):
+    path = Path(value)
+    if not path.is_absolute() or ".." in path.parts or len(os.fsencode(path)) > 100:
+        raise ValueError("socket path must be short and absolute")
+    return path
+
+
+def policy_at(path):
+    path = Path(path)
+    if not path.is_absolute():
+        raise ValueError("policy path must be absolute")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)) as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o037:
+            raise ValueError("policy must be a gateway-owned file with mode 0640 or stricter")
+        data = json.load(f)
+    if not isinstance(data, dict) or set(data) != {"version", "socket", "account", "allow"}:
+        raise ValueError("invalid model gateway policy")
+    if type(data["version"]) is not int or data["version"] != 1:
+        raise ValueError("unsupported model gateway policy")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", data["account"]):
+        raise ValueError("invalid OpenViking account")
+    path = checked_socket(data["socket"])
+    allowed = set()
+    for route in data["allow"]:
+        if set(route) != {"provider", "api_base"}:
+            raise ValueError("invalid allowed route")
+        allowed.add((route["provider"], route["api_base"]))
+    if not allowed or not allowed <= ROUTES:
+        raise ValueError("provider route is not reviewed")
+    return path, data["account"], allowed
+
+
+def read_message(sock, timeout):
+    deadline = time.monotonic() + timeout
+    buf = bytearray()
+    while len(buf) <= LIMIT:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("gateway message deadline exceeded")
+        sock.settimeout(remaining)
+        part = sock.recv(min(65536, LIMIT + 1 - len(buf)))
+        if not part:
+            answer = json.loads(buf)
+            if not isinstance(answer, dict):
+                raise ValueError("gateway message must be an object")
+            return answer
+        buf.extend(part)
+    raise ValueError("gateway message is too large")
+
+
+def encode_message(value):
+    data = json.dumps(value, ensure_ascii=False).encode()
+    if len(data) > LIMIT:
+        raise ValueError("gateway message is too large")
+    return data
+
+
+def operation(account, allowed, request, resolver=None, completion=None):
+    if request == {"action": "resolve"}:
+        action = "resolve"
+    elif set(request) == {"action", "snapshot", "system", "tokens", "input"} and request["action"] == "complete":
+        action = "complete"
+        if (not isinstance(request["snapshot"], str) or len(request["snapshot"]) > MAX_SNAPSHOT
+            or not isinstance(request["system"], str)
+            or type(request["tokens"]) is not int or not 1 <= request["tokens"] <= 5000):
+            raise ValueError("invalid completion request")
+    else:
+        raise ValueError("invalid gateway operation")
+
+    if resolver is None:
+        from ov_vlm_bridge import selected
+        home = Path.home() / ".openviking"
+        profile = json.loads((home / "ovcli.conf").read_text())
+        cfg, snapshot = selected(profile, home / "ov.conf", account)
+    else:
+        cfg, snapshot = resolver(account)
+    if (cfg.provider, cfg.api_base) not in allowed:
+        raise ValueError("active provider is outside the gateway policy")
+    if not isinstance(cfg.model, str) or not cfg.model:
+        raise ValueError("active model unavailable")
+    if action == "resolve":
+        return {"model": cfg.model, "snapshot": snapshot}
+    if request["snapshot"] != snapshot:
+        raise ValueError("OpenViking VLM changed")
+    if completion is None:
+        from ov_vlm_bridge import complete
+        completion = complete
+    return {"value": completion(cfg, request)}
+
+
+class Handler(BaseRequestHandler):
+    def handle(self):
+        try:
+            request = read_message(self.request, 5)
+            with redirect_stdout(sys.stderr):
+                reply = self.server.perform(request)
+            data = encode_message(reply)
+        except Exception:
+            data = b'{"unavailable":true}'
+        try:
+            self.request.settimeout(5)
+            self.request.sendall(data)
+        except OSError:
+            pass
+
+
+class GatewayFollow:
+    """Worker client: this side needs no OpenViking runtime or admin key."""
+    def __init__(self, path):
+        self.path = checked_socket(path)
+        self.route = self.call({"action": "resolve"})
+        self.model = self.route.get("model")
+        if not isinstance(self.model, str) or not self.model or not isinstance(self.route.get("snapshot"), str):
+            raise Offline("OpenViking VLM gateway reply invalid")
+
+    def call(self, body):
+        try:
+            wire = encode_message(body)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(5)
+                sock.connect(os.fspath(self.path))
+                sock.sendall(wire)
+                sock.shutdown(socket.SHUT_WR)
+                answer = read_message(sock, TIMEOUT)
+            if answer.get("unavailable"):
+                raise ValueError("gateway unavailable")
+            return answer
+        except (OSError, ValueError) as e:
+            raise Offline("OpenViking VLM gateway unavailable; no automatic fallback") from e
+
+    def factory(self, endpoint, model, timeout, system, max_tokens):
+        def complete(prompt):
+            answer = self.call(dict(action="complete", snapshot=self.route["snapshot"], system=system,
+                                    tokens=max_tokens, input=prompt))
+            if not isinstance(answer.get("value"), dict):
+                raise Offline("OpenViking VLM gateway reply invalid")
+            return answer["value"]
+        return complete
+
+
+def serve(policy):
+    import logging
+    from signal import SIGTERM, signal
+    logging.disable(logging.CRITICAL)
+    path, account, allowed = policy_at(policy)
+    dirinfo = path.parent.stat()
+    if (path.parent.resolve() != path.parent or not stat.S_ISDIR(dirinfo.st_mode)
+        or dirinfo.st_uid != os.geteuid() or dirinfo.st_mode & 0o027
+        or not dirinfo.st_mode & stat.S_ISGID):
+        raise ValueError("socket directory must be gateway-owned, canonical and mode 2750 or 2700")
+    # Untrusted users must not be able to replace the gateway socket or its directory.
+    for parent in path.parents:
+        info = parent.stat()
+        if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
+            raise ValueError("socket ancestor is writable by another principal")
+        if info.st_mode & stat.S_ISVTX and info.st_uid not in {0, os.geteuid()}:
+            raise ValueError("untrusted socket ancestor")
+    old = os.umask(0o077)
+    try:
+        server = UnixStreamServer(os.fspath(path), Handler)
+    finally:
+        os.umask(old)
+    try:
+        if path.stat().st_gid != dirinfo.st_gid:
+            os.chown(path, -1, dirinfo.st_gid)
+        os.chmod(path, 0o660)
+        server.perform = lambda request: operation(account, allowed, request)
+        def stop(_signum, _frame):
+            raise KeyboardInterrupt
+        signal(SIGTERM, stop)
+        with server:
+            server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        path.unlink()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("command", choices=["serve"])
+    parser.add_argument("--policy", required=True)
+    args = parser.parse_args()
+    try:
+        serve(args.policy)
+    except (OSError, TypeError, ValueError) as exc:
+        parser.exit(2, f"gateway configuration or startup failed ({type(exc).__name__})\n")
