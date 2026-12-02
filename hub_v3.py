@@ -314,6 +314,8 @@ def process(h,row,a,run):
           "reviewer":"automatic-heldout-v1","evaluation":report,"package_sha256":h.digest(files),
           "evidence":[*(old["evidence"] if old else []),eid],
           "evidence_hashes":[*(old.get("evidence_hashes",[]) if old else []),fp]}
+    meta["maturity"]="trial"
+    meta["evaluation_level"]="L1"
     tag=f"skill-{name}-{v}"
     must(h.git("show-ref","--verify","--quiet",f"refs/tags/{tag}",allow_fail=True).returncode==1,"release tag collision")
     backup=[p.read_bytes() if p.exists() else None for p in (cp_path,sp_path)]
@@ -359,8 +361,8 @@ def drain(h,a):
         must(h.git("symbolic-ref","--short","HEAD")=="main" and not h.git("status","--porcelain"),
              "worker requires a clean main checkout")
         with db(h) as c:
-            batch=c.execute("SELECT id,hash,note,project FROM q WHERE status IN ('pending','waiting') AND (? IS NULL OR json_extract(note,'$.skill') = ?) AND (? IS NULL OR json_extract(note,'$.scope') = ?) ORDER BY tries,rowid LIMIT ?",
-                            (getattr(a,"skill_filter",None),getattr(a,"skill_filter",None),getattr(a,"scope_filter",None),getattr(a,"scope_filter",None),a.limit)).fetchall()
+            batch=c.execute("SELECT id,hash,note,project FROM q WHERE status IN ('pending','waiting') AND (? IS NULL OR json_extract(note,'$.skill') = ?) AND (? IS NULL OR json_extract(note,'$.scope') = ?) AND (? IS NULL OR id = ?) ORDER BY tries,rowid LIMIT ?",
+                            (getattr(a,"skill_filter",None),getattr(a,"skill_filter",None),getattr(a,"scope_filter",None),getattr(a,"scope_filter",None),getattr(a,"evidence_filter",None),getattr(a,"evidence_filter",None),a.limit)).fetchall()
         for row in batch:
             try:
                 result,reason=process(h,row,a,run)

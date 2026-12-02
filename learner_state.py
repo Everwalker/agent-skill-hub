@@ -1,0 +1,125 @@
+"""Durable metadata discovery and retry scheduling for the private learner."""
+import hashlib
+import time
+from contextlib import contextmanager
+
+import hub_v3 as q
+
+PAGE=100
+TRANSIENT_LIMIT=8
+FORMAT_LIMIT=3
+
+def key(uri,stamp,source=""):
+    payload=(source+"\0"+uri) if source else uri
+    return hashlib.sha256(payload.encode()).hexdigest()+":"+str(stamp)
+
+@contextmanager
+def store(h):
+    with q.db(h) as c:
+        c.execute("""CREATE TABLE IF NOT EXISTS auto_cursor (
+                    stream TEXT PRIMARY KEY, next_offset INTEGER NOT NULL)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS auto_jobs (
+                    id TEXT PRIMARY KEY, uri TEXT NOT NULL, stamp REAL NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'discovered',
+                    attempts INTEGER NOT NULL DEFAULT 0, retry_at REAL NOT NULL DEFAULT 0,
+                    error_code TEXT NOT NULL DEFAULT '', content_sha TEXT,
+                    source TEXT NOT NULL DEFAULT '')""")
+        if "source" not in {r[1] for r in c.execute("PRAGMA table_info(auto_jobs)")}:
+            c.execute("ALTER TABLE auto_jobs ADD COLUMN source TEXT NOT NULL DEFAULT ''")
+        c.execute("CREATE INDEX IF NOT EXISTS auto_jobs_due ON auto_jobs(status,retry_at,stamp)")
+        c.execute("CREATE INDEX IF NOT EXISTS auto_jobs_sha ON auto_jobs(content_sha,status)")
+        yield c
+
+def discover(h,stream,page,since,only=None,budget=8,source=""):
+    # Revisit page zero each poll and continue a rolling reconciliation of all pages.
+    # Old OV builds do not guarantee global time ordering for recursive ls.
+    with store(h) as c:
+        rec=c.execute("SELECT next_offset FROM auto_cursor WHERE stream=?",(stream,)).fetchone()
+    offset=rec[0] if rec else 0
+    staged=0
+    def record(entries,next_offset=None):
+        nonlocal staged
+        with store(h) as c:
+            for uri,stamp in entries:
+                if stamp>=since and (only is None or uri==only):
+                    event_id=key(uri,stamp,source)
+                    cur=c.execute("""INSERT OR IGNORE INTO auto_jobs(id,uri,stamp,source)
+                                     VALUES (?,?,?,?)""",(event_id,uri,stamp,source))
+                    staged+=cur.rowcount
+            if next_offset is not None:
+                c.execute("INSERT OR REPLACE INTO auto_cursor VALUES (?,?)",(stream,next_offset))
+    if offset:
+        head,_=page(0)
+        record(head)
+    for _ in range(budget):
+        entries,more=page(offset)
+        # Boot recovery never advances a cursor without committing its discovered jobs.
+        record(entries,offset+PAGE if more else 0)
+        if not more:
+            return staged
+        offset+=PAGE
+    return staged
+
+def due(h,since,only=None,now=None,limit=3,source=""):
+    now=time.time() if now is None else now
+    with store(h) as c:
+        return c.execute("""SELECT id,uri,stamp FROM auto_jobs
+            WHERE status IN ('discovered','retry') AND retry_at<=? AND stamp>=? AND source=?
+              AND (? IS NULL OR uri=?)
+            ORDER BY retry_at,stamp,id LIMIT ?""",(now,since,source,only,only,limit)).fetchall()
+
+def previous_content(h,event_id,digest):
+    with store(h) as c:
+        c.execute("UPDATE auto_jobs SET content_sha=? WHERE id=?",(digest,event_id))
+        return c.execute("""SELECT 1 FROM auto_jobs WHERE content_sha=? AND id<>?
+                          AND source=(SELECT source FROM auto_jobs WHERE id=?)
+                          AND status IN ('released','duplicate','skipped','not reusable','done','held')
+                          LIMIT 1""",(digest,event_id,event_id)).fetchone() is not None
+
+def mark(h,event_id,status):
+    with store(h) as c:
+        c.execute("UPDATE auto_jobs SET status=?,retry_at=0,error_code='' WHERE id=?",(status,event_id))
+
+def retry(h,event_id,error_code,limit=TRANSIENT_LIMIT,now=None):
+    now=time.time() if now is None else now
+    with store(h) as c:
+        c.execute("BEGIN IMMEDIATE")
+        row=c.execute("SELECT attempts FROM auto_jobs WHERE id=?",(event_id,)).fetchone()
+        if row is None:
+            return
+        count=row[0]+1
+        status="dead-letter" if count>=limit else "retry"
+        c.execute("UPDATE auto_jobs SET attempts=?,status=?,retry_at=?,error_code=? WHERE id=?",
+                  (count,status,now+min(3600,60*2**min(count-1,6)),error_code,event_id))
+        return status
+
+def summary(h):
+    with store(h) as c:
+        counts=dict(c.execute("SELECT status,count(*) FROM auto_jobs GROUP BY status"))
+        blocked=[{"id":i,"reason":r} for i,r in c.execute(
+            "SELECT id,error_code FROM auto_jobs WHERE status='dead-letter' ORDER BY stamp DESC LIMIT 25")]
+    return {"counts":counts,"dead_letters":blocked}
+
+def revive(h,event_id):
+    with store(h) as c:
+        cur=c.execute("""UPDATE auto_jobs SET status='retry',attempts=0,retry_at=0,error_code=''
+                      WHERE id=? AND status='dead-letter'""",(event_id,))
+        q.must(cur.rowcount==1,"no matching dead-letter job")
+    return {"status":"requeued","id":event_id}
+
+def suite_window(earlier,delta,limit=24):
+    """Keep the first positive and boundary anchors, negative controls, and latest regressions.
+
+    Old cases remain in immutable Git commits. No negative is dropped to fit the budget.
+    """
+    anchor=set()
+    for kind in ("positive","boundary"):
+        first=next((c["id"] for c in earlier if c["kind"]==kind),None)
+        if first:
+            anchor.add(first)
+    fixed=[c for c in earlier if c["kind"]=="negative" or c["id"] in anchor]
+    q.must(any(c["kind"]!="negative" for c in delta),"no discriminating new case")
+    q.must(len(fixed)+len(delta)<=limit,"protected cases exceed the active budget")
+    spare=limit-len(fixed)-len(delta)
+    rotating=[c for c in earlier if c["kind"]!="negative" and c["id"] not in anchor]
+    return fixed+(rotating[-spare:] if spare else [])+delta

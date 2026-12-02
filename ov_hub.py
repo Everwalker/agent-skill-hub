@@ -31,6 +31,9 @@ def same_machine_http(host):
     except (ValueError,OSError):
         return False
 
+class RetryableOpenViking(ValueError):
+    pass
+
 class API:
     def __init__(self, url, key, account=None, user=None):
         u = urllib.parse.urlsplit(url)
@@ -58,9 +61,11 @@ class API:
         except urllib.error.HTTPError as e:
             if e.code == 404 and method == "GET":
                 return None
+            if e.code in (408,425,429) or 500<=e.code<=599:
+                raise RetryableOpenViking("OpenViking temporary response") from None
             raise ValueError("OpenViking HTTP " + str(e.code)) from None
         except (OSError, urllib.error.URLError):
-            raise ValueError("OpenViking connection failed; potential write must be read back") from None
+            raise RetryableOpenViking("OpenViking connection failed; potential write must be read back") from None
         hub.must(len(raw) <= 262144, "oversized OpenViking response")
         data = json.loads(raw)
         hub.must(isinstance(data, dict) and "result" in data and data.get("status", "ok") == "ok"

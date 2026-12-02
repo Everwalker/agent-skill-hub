@@ -13,6 +13,7 @@ import time
 
 import hub_v3 as q
 import ov_hub as ov
+import learner_state as ls
 
 ROOT_URI="viking://~/memories/experiences"
 MANAGED=re.compile(r"learned-[a-z0-9]+(?:-[a-z0-9]+)*\Z")
@@ -33,43 +34,48 @@ def epoch(s):
         raise ValueError("missing modification timezone")
     return value.timestamp()
 
-def fresh(api,since,now=None):
+def experience_page(api,offset,since,now=None):
     now=time.time() if now is None else now
     base=ROOT_URI+"/"
-    paths={}
-    for offset in range(0,2000,100):
-        data=api.call("GET","fs/ls",{"uri":ROOT_URI,"recursive":"true","node_limit":100,
-                      "offset":offset,"sort_by":"mtime","sort_order":"desc","abs_limit":0,
-                      "include_abstract":"false"})
-        if data is None:
+    data=api.call("GET","fs/ls",{"uri":ROOT_URI,"recursive":"true","node_limit":ls.PAGE,
+                  "offset":offset,"sort_by":"mtime","sort_order":"desc","abs_limit":0,
+                  "include_abstract":"false"})
+    if data is None:
+        return [],False
+    if isinstance(data,dict):
+        data=data.get("items",data.get("entries"))
+    q.must(isinstance(data,list) and len(data)<=ls.PAGE,"unexpected Experience list response")
+    found={}
+    for x in data:
+        if not isinstance(x,dict) or x.get("isDir") is not False:
+            continue
+        rel=x.get("rel_path")
+        if not isinstance(rel,str):
+            continue
+        uri=base+rel
+        if not ov.EXPERIENCE.fullmatch(uri):
+            continue
+        canonical="viking://user/"+str(api.user)+"/memories/experiences/"+rel
+        if x.get("uri") not in (uri,canonical):
+            continue
+        try: ts=epoch(x.get("modTime"))
+        except (ValueError,OverflowError):
+            continue
+        if since<=ts<=now+120 and isinstance(x.get("size"),int) and 0<x["size"]<=16000:
+            found[uri]=ts
+    return list(found.items()),len(data)==ls.PAGE
+
+def fresh(api,since,now=None):
+    # Compatibility helper for finite probes. The service uses durable ls.discover.
+    found={}
+    offset=0
+    while True:
+        page,more=experience_page(api,offset,since,now)
+        found.update(page)
+        if not more:
             break
-        if isinstance(data,dict):
-            data=data.get("items",data.get("entries"))
-        q.must(isinstance(data,list) and len(data)<=100,"unexpected Experience list response")
-        for x in data:
-            if not isinstance(x,dict) or x.get("isDir") is not False:
-                continue
-            rel=x.get("rel_path")
-            if not isinstance(rel,str):
-                continue
-            uri=base+rel
-            if not ov.EXPERIENCE.fullmatch(uri):
-                continue
-            # Do not trust a returned cross-account URI merely because rel_path looks valid.
-            target=x.get("uri","")
-            canonical="viking://user/"+str(api.user)+"/memories/experiences/"+rel
-            if target not in (uri,canonical):
-                continue
-            try: ts=epoch(x.get("modTime"))
-            except (ValueError,OverflowError):
-                continue
-            if since<=ts<=now+120 and isinstance(x.get("size"),int) and 0<x["size"]<=16000:
-                paths[uri]=ts
-        if len(data)<100:
-            break
-    else:
-        raise ValueError("private inventory exceeds bounded page budget")
-    return sorted(paths.items(),key=lambda item:(item[1],item[0]))
+        offset+=ls.PAGE
+    return sorted(found.items(),key=lambda x:(x[1],x[0]))
 
 def private_name(h,label):
     label=h.skill_name(label)
@@ -97,18 +103,27 @@ def replay_suite(h,cases):
            "benchmark is not a bounded objective replay suite")
     return checked
 
-def process(h,api,uri,ts,chooser,bench,review,a):
-    uri_key=hashlib.sha256(uri.encode()).hexdigest()
-    key=uri_key+":"+str(ts)
+def process(h,api,uri,ts,chooser,bench,review,a,event_id=None):
+    key=event_id or ls.key(uri,ts)
+    evidence_key=key
     with q.db(h) as c:
         c.execute("CREATE TABLE IF NOT EXISTS auto_seen (id TEXT PRIMARY KEY,status TEXT,skill TEXT)")
         previous=c.execute("SELECT status,skill FROM auto_seen WHERE id=?",(key,)).fetchone()
+        if previous is None and event_id is not None:
+            previous=c.execute("SELECT status,skill FROM auto_seen WHERE id=?",(ls.key(uri,ts),)).fetchone()
+            if previous and previous[0]=="held":
+                previous=None
+            elif previous and previous[0]=="queued":
+                evidence_key=ls.key(uri,ts)
     if previous and previous[0]!="queued":
         return None
     if previous:
         name=previous[1]
     else:
         raw=api.experience(uri)
+        if ls.previous_content(h,key,hashlib.sha256(raw.encode()).hexdigest()):
+            finish(h,key,"duplicate",None)
+            return {"status":"duplicate input"}
         try: h.scrub_check(raw)
         except ValueError:
             finish(h,key,"sensitive",None)
@@ -160,8 +175,7 @@ def process(h,api,uri,ts,chooser,bench,review,a):
                 earlier=q.checked_suite(h,history.stdout)
                 prior_tasks={c["task"].strip().casefold() for c in earlier}
                 delta=[dict(c,id="add-"+hashlib.sha256((key+c["id"]).encode()).hexdigest()[:16]) for c in items if c["task"].strip().casefold() not in prior_tasks]
-                q.must(any(c["kind"]!="negative" for c in delta) and len(earlier)+len(delta)<=24,"no new discriminating benchmark cases or suite is full")
-                items=earlier+delta
+                items=ls.suite_window(earlier,delta)
             else:
                 q.must(before is None,"local suite is not managed")
             p.parent.mkdir(parents=True,exist_ok=True)
@@ -182,18 +196,21 @@ def process(h,api,uri,ts,chooser,bench,review,a):
             finish(h,key,"duplicate",name)
             return {"status":"duplicate","skill":name}
         finish(h,key,"queued",name)
-    return evaluate(h,key,name,a)
+    return evaluate(h,key,name,a,evidence_key)
 
 def finish(h,key,status,skill):
     with q.db(h) as c:
         c.execute("CREATE TABLE IF NOT EXISTS auto_seen (id TEXT PRIMARY KEY,status TEXT,skill TEXT)")
         c.execute("INSERT OR REPLACE INTO auto_seen VALUES (?,?,?)",(key,status,skill))
 
-def evaluate(h,key,name,a):
+def evaluate(h,key,name,a,evidence_key):
+    eid="auto-"+hashlib.sha256((evidence_key+name).encode()).hexdigest()
     batch=json.loads(q.drain(h,argparse.Namespace(endpoint=a.endpoint,model=a.model,timeout=60,repeats=2,
-        limit=4,apply=True,project=None,skill_filter=name,scope_filter="private",
+        limit=1,apply=True,project=None,skill_filter=name,scope_filter="private",evidence_filter=eid,
         oracle_factory=getattr(a,"model_factory",None))))
-    state=batch[-1]["status"] if batch else "done"
+    with q.db(h) as c:
+        row=c.execute("SELECT status FROM q WHERE id=?",(eid,)).fetchone()
+    state=batch[-1]["status"] if batch else row[0] if row else "done"
     if state!="waiting":
         finish(h,key,state,name)
     return {"skill":name,"status":state}
@@ -252,7 +269,10 @@ def model_prompts(a,factory):
 
 def main():
     p=argparse.ArgumentParser()
-    p.add_argument("--since",required=True,help="RFC 3339 launch watermark; prior entries are never read")
+    p.add_argument("--since",help="RFC 3339 launch watermark; prior entries are never read")
+    inspect=p.add_mutually_exclusive_group()
+    inspect.add_argument("--queue-status",action="store_true")
+    inspect.add_argument("--retry-job",help="requeue a specific dead-letter ID")
     p.add_argument("--endpoint")
     p.add_argument("--model")
     p.add_argument("--follow-openviking",action="store_true")
@@ -264,6 +284,10 @@ def main():
                    help="install verified private releases into this one existing Hermes profile")
     p.add_argument("--only",help="limit a verification run to one exact Experience URI")
     a=p.parse_args(); h=registry()
+    if a.queue_status or a.retry_job:
+        print(json.dumps(ls.summary(h) if a.queue_status else ls.revive(h,a.retry_job),ensure_ascii=False))
+        return
+    q.must(a.since,"--since is required for automatic learning")
     q.must(a.interval is None or a.interval>=120,"minimum interval is 120 seconds")
     if a.follow_openviking:
         q.must(a.ov_python and a.ov_account and not (a.endpoint or a.model),"choose only OpenViking VLM inheritance")
@@ -281,8 +305,15 @@ def main():
     while True:
         results=[]
         try:
-            count=0
-            items=[(u,t) for u,t in fresh(reader,since) if a.only is None or u==a.only]
+            stream=hashlib.sha256(json.dumps([reader.identity,since,a.only]).encode()).hexdigest()
+            try:
+                ls.discover(h,stream,lambda offset:experience_page(reader,offset,since),since,a.only,source=reader.identity)
+            except (ValueError,OSError):
+                results.append({"status":"discovery unavailable; cursor retained"})
+            items=ls.due(h,since,a.only,source=reader.identity)
+            if items:
+                q.must(h.git("symbolic-ref","--short","HEAD")=="main" and not h.git("status","--porcelain"),
+                       "automatic learning requires a clean main checkout")
             if items and a.follow_openviking:
                 from ov_model_follow import Follow
                 route=Follow(a.ov_python,a.ov_account)
@@ -291,21 +322,26 @@ def main():
             else:
                 a.model_factory=None
             choice,bench,review=model_prompts(a,a.model_factory or q.json_oracle) if items else (None,None,None)
-            for uri,ts in items:
+            for event_id,uri,ts in items:
                 try:
-                    r=process(h,reader,uri,ts,choice,bench,review,a)
+                    r=process(h,reader,uri,ts,choice,bench,review,a,event_id)
+                    state=(r or {}).get("status","done")
+                    if state=="waiting":
+                        state=ls.retry(h,event_id,"inference_unavailable")
+                    else:
+                        ls.mark(h,event_id,state)
                     if r:
-                        results.append(r)
-                        count+=1
+                        results.append(dict(r,job=state))
                 except q.Offline:
-                    results.append({"status":"local model unavailable; will retry"})
+                    state=ls.retry(h,event_id,"inference_unavailable")
+                    results.append({"status":state,"reason":"inference unavailable"})
                     break
-                except (ValueError,OSError,KeyError,subprocess.SubprocessError):
-                    results.append({"status":"held; source or model insufficient"})
-                    finish(h,hashlib.sha256(uri.encode()).hexdigest()+":"+str(ts),"held",None)
-                    count+=1
-                if count>=3:
-                    break
+                except (ov.RetryableOpenViking,OSError,subprocess.SubprocessError):
+                    state=ls.retry(h,event_id,"temporary_io")
+                    results.append({"status":state,"reason":"temporary I/O"})
+                except (ValueError,KeyError,TypeError):
+                    state=ls.retry(h,event_id,"invalid_input",ls.FORMAT_LIMIT)
+                    results.append({"status":state,"reason":"input or model output rejected"})
             if publisher:
                 results.extend(publish_managed(h,publisher,a.sync_hermes_home))
         except (ValueError,OSError,KeyError,q.Offline,subprocess.SubprocessError):
