@@ -1,10 +1,12 @@
 """OpenViking Experience → independent curator → Git gate → OpenViking runtime."""
 import argparse
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
+import socket
 import time
 import urllib.error
 import urllib.parse
@@ -15,13 +17,27 @@ import hub_v3 as hub
 EXPERIENCE = re.compile(r"viking://~/memories/experiences/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.md\Z")
 FIELDS = {"description", "goal", "steps", "verification", "applies_when", "does_not_apply"}
 
+def same_machine_http(host):
+    if host in ("127.0.0.1","::1","localhost"):
+        return True
+    try:
+        addr=ipaddress.IPv4Address(host)
+        # Never authorize a remote LAN endpoint just because its IP is private.
+        if not (addr.is_private and not addr.is_unspecified and not addr.is_link_local):
+            return False
+        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as probe:
+            probe.bind((str(addr),0))
+        return True
+    except (ValueError,OSError):
+        return False
+
 class API:
     def __init__(self, url, key, account=None, user=None):
         u = urllib.parse.urlsplit(url)
         hub.must(u.hostname and not (u.username or u.password or u.query or u.fragment)
                  and u.path in ("", "/") and (u.scheme == "https" or
-                 (u.scheme == "http" and u.hostname in ("127.0.0.1", "::1", "localhost"))),
-                 "use an HTTPS OpenViking origin or local HTTP")
+                 (u.scheme == "http" and same_machine_http(u.hostname))),
+                 "use an HTTPS OpenViking origin or HTTP on a verified local interface")
         self.user=user
         self.url = url.rstrip("/")
         self.identity=hashlib.sha256(json.dumps([self.url,account,user]).encode()).hexdigest()
@@ -217,8 +233,10 @@ def publish_checked(h,a,api,root,uri,expect):
         info=api.info(root,a.name)
         files=info.get("files") if isinstance(info,dict) else None
         reported=info.get("root_uri","") if isinstance(info,dict) else ""
-        hub.must((reported==root or (root==h.PRIVATE and re.fullmatch(
-            r"viking://user/[A-Za-z0-9_.-]+/skills",reported))) and isinstance(files,list) and
+        exact_root=reported in (root,root+"/"+a.name)
+        canonical_private=(root==h.PRIVATE and re.fullmatch(
+            r"viking://user/[A-Za-z0-9_.-]+/skills(?:/"+re.escape(a.name)+r")?",reported))
+        hub.must((exact_root or canonical_private) and isinstance(files,list) and
             all(isinstance(x,dict) and x.get("name",x.get("path")) in
                 ("SKILL.md",".abstract.md",".overview.md",".source.json") for x in files) and
             any(x.get("name",x.get("path"))=="SKILL.md" for x in files),"remote package or root is not managed")

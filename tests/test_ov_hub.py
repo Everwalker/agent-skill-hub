@@ -35,7 +35,7 @@ class Store:
     def info(self,root,name):
         key=f"{root}/{name}/SKILL.md"
         if key in self.files:
-            return {"root_uri":root,"files":[{"name":"SKILL.md"}]}
+            return {"root_uri":root+"/"+name,"files":[{"name":"SKILL.md"}]}
 
     def install(self,root,name,raw,replace):
         self.calls.append(("put" if replace else "post",root,name))

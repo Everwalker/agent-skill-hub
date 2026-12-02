@@ -102,7 +102,7 @@ is a separate deployment, not an upgrade that grants write permissions to existi
    No model or network service is bundled. Skill Hub sends only the exact routed
    Experience to the curator; select and configure the model endpoint according to
    your data policy. A loopback relay can still forward data outside the machine.
-3. Set SKILLHUB_OV_URL to the OpenViking origin, SKILLHUB_OV_READER_KEY and
+3. Set SKILLHUB_OV_URL to the OpenViking origin (HTTPS, or HTTP on a verified local interface), SKILLHUB_OV_READER_KEY and
    optionally SKILLHUB_OV_READER_USER for the Experience reader. Set
    SKILLHUB_OV_PUBLISHER_KEY and optionally SKILLHUB_OV_PUBLISHER_USER only
    in the publisher worker. SKILLHUB_OV_ACCOUNT sets the account header when required.
