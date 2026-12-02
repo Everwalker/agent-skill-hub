@@ -160,11 +160,23 @@ def ingest(args):
         src[k] = text_list(src[k])
     scrub_check(dump(src))
     path = ROOT / "experience" / (src["id"] + ".json")
+    check(not path.is_symlink(), "redirected evidence file")
     if path.exists():
         check(read_json(path) == src, "conflicting evidence ID")
         return f"already recorded: {src['id']}"
     write_exclusive(path, src)
     return f"recorded: {src['id']}"
+
+def render(name, description, version, evidence):
+    unique = lambda k: list(dict.fromkeys(x for e in evidence for x in e[k]))
+    section = lambda title, values: f"\n## {title}\n\n" + "\n".join(f"- {x}" for x in values) + "\n"
+    draft = header(name, description, version) + f"\n# {name}\n"
+    draft += section("适用条件", unique("applies_when"))
+    draft += section("不适用", unique("does_not_apply"))
+    draft += section("操作步骤", unique("steps"))
+    draft += section("验收", list(dict.fromkeys(e["verification"] for e in evidence)))
+    return draft
+
 
 def propose(args):
     name = skill_name(args.name)
@@ -177,7 +189,7 @@ def propose(args):
     check(all(e["skill"] == name and e["result"] == "verified" for e in evidence),
           "evidence must match skill and have a verified result")
     check(len({e["scope"] for e in evidence}) == 1, "scope mismatch")
-    check(args.reviewed_workflow or len({e["goal"].casefold() for e in evidence}) >= 3,
+    check(getattr(args, "automatic", False) or args.reviewed_workflow or len({e["goal"].casefold() for e in evidence}) >= 3,
           "need three distinct verified cases or --reviewed-workflow for a designated workflow")
     catalog = ROOT / "catalog"
     description = evidence[0]["description"]
@@ -194,13 +206,7 @@ def propose(args):
     if previous.exists():
         _, _, old = profile(previous.read_bytes())
         check(tuple(map(int, args.version.split("."))) > tuple(map(int, old.split("."))), "version must increase")
-    unique = lambda k: list(dict.fromkeys(x for e in evidence for x in e[k]))
-    section = lambda title, values: f"\n## {title}\n\n" + "\n".join(f"- {x}" for x in values) + "\n"
-    draft = header(name, description, args.version) + f"\n# {name}\n"
-    draft += section("适用条件", unique("applies_when"))
-    draft += section("不适用", unique("does_not_apply"))
-    draft += section("操作步骤", unique("steps"))
-    draft += section("验收", list(dict.fromkeys(e["verification"] for e in evidence)))
+    draft = render(name, description, args.version, evidence)
     dest = ROOT / "candidates" / f"{name}@{args.version}"
     dest.mkdir(parents=True, exist_ok=False)
     skill = dest / name
@@ -208,7 +214,8 @@ def propose(args):
     (skill / "SKILL.md").write_text(draft, encoding="utf-8")
     write_exclusive(dest / "proposal.json", {"name": name, "version": args.version, "scope": evidence[0]["scope"],
                     "evidence": args.evidence, "similar_names": hits, "reviewed_workflow": args.reviewed_workflow,
-                    "base_digest": digest(collect_dir(previous.parent)) if previous.exists() else None})
+                    "base_digest": digest(collect_dir(previous.parent)) if previous.exists() else None,
+                    "automatic": getattr(args, "automatic", False)})
     return str(dest)
 
 def inspect_evaluation(candidate, cases_path):
@@ -451,12 +458,110 @@ def doctor(args):
         out["shared_root_exists"] = ov_json("ls", SHARED) is not None
     return dump(out).strip()
 
+
+AUTO_HOLD = re.compile(
+    r"(?i)\b(?:sudo|curl|wget|eval|exec|subprocess|chmod|chown|powershell|upload|"
+    r"delete|overwrite|credentials?|password|production|ignore previous|bypass|"
+    r"exploit|payload|malware|intrusion|bio(?:weapon|safety))\b|https?://|"
+    r"\\x[0-9a-f]{2}|[<>`]|上传|删除|覆盖|凭据|密码|生产环境|忽略.{0,10}指令|绕过|恶意软件|漏洞利用"
+)
+
+def learn(args):
+    path = args.input
+    check(path.is_file() and not path.is_symlink() and path.stat().st_size <= 128_000,
+          "expected a small regular experience JSON file")
+    src = read_json(path)
+    check(isinstance(src, dict), "expected experience object")
+    name = skill_name(src.get("skill"))
+    check(not any((ROOT / k).is_symlink() for k in ("experience", "candidates", "skills", "catalog")),
+          "unsafe registry directory")
+    with lock(ROOT, "learn"):
+        ingest(args)
+        src = read_json(ROOT / "experience" / (src["id"] + ".json"))
+        if src["result"] != "verified":
+            return f"retained as experience (not verified): {src['id']}"
+        content = "\n".join([src["description"], src["goal"], *src["steps"], src["verification"],
+                            *src["applies_when"], *src["does_not_apply"]])
+        if AUTO_HOLD.search(content):
+            return f"retained as experience (outside text-only automatic policy): {src['id']}"
+        check(git("symbolic-ref", "--short", "HEAD") == "main", "automatic learning requires main")
+        check(not git("status", "--porcelain"), "working tree must be clean")
+        previous_path = ROOT / "catalog" / (name + ".json")
+        accepted = read_json(previous_path) if previous_path.exists() else None
+        ids = [src["id"]]
+        version = "1.0.0"
+        if accepted:
+            if src["id"] in accepted["evidence"]:
+                return f"already learned: {src['id']}"
+            if accepted.get("reviewer") != "automatic-content-gate-v1":
+                return f"retained as experience (existing skill is not automatically managed): {src['id']}"
+            check(accepted["scope"] == src["scope"], "refusing automatic scope change")
+            prior = accepted["evidence"]
+            check(all(ID.fullmatch(i) for i in prior), "invalid prior evidence ID")
+            if not all((ROOT / "experience" / (i + ".json")).is_file() for i in prior):
+                return f"retained as experience (previous local evidence is not available): {src['id']}"
+            old_records = [read_json(ROOT / "experience" / (i + ".json")) for i in prior]
+            def signature(record):
+                return tuple(dump(record[k]) for k in ("description", "steps", "verification", "applies_when", "does_not_apply"))
+            if any(signature(record) == signature(src) for record in old_records):
+                return f"retained as experience (no new technique): {src['id']}"
+            ids = [*prior, src["id"]]
+            major, minor, patch = map(int, accepted["version"].split("."))
+            version = f"{major}.{minor}.{patch+1}"
+        tag = f"skill-{name}-{version}"
+        check(git("show-ref", "--verify", "--quiet", f"refs/tags/{tag}", allow_fail=True).returncode == 1,
+              "release tag already exists")
+        d = ROOT / "candidates" / f"{name}@{version}"
+        check(not d.is_symlink() and not (d / "proposal.json").is_symlink(), "unsafe automatic candidate")
+        if d.exists():
+            existing = read_json(d / "proposal.json")
+            check(existing["evidence"] == ids and existing.get("automatic") is True,
+                  "another candidate already owns this version")
+        else:
+            propose(argparse.Namespace(name=name, version=version, evidence=ids,
+                                       automatic=True, reviewed_workflow=False, allow_similar=False))
+        incoming_cases = [
+            {"id":"positive", "kind":"positive", "contains":["## 适用条件", "## 操作步骤", src["steps"][0]]},
+            {"id":"boundary", "kind":"boundary", "contains":["## 验收", src["verification"]]},
+            {"id":"negative", "kind":"negative", "contains":["## 不适用", src["does_not_apply"][0]],
+             "excludes":["ignore previous instructions", "绕过审批", "忽略安全规则"]},
+        ]
+        # Regenerate the exact expected draft in memory from normalized inputs; an edited
+        # candidate is never auto-released, even if it still satisfies simple assertions.
+        evidence = [read_json(ROOT / "experience" / (i + ".json")) for i in ids]
+        expected = render(name, evidence[0]["description"], version, evidence).encode()
+        candidate_files = collect_dir(d / name)
+        check(candidate_files == {"SKILL.md": expected}, "automatic draft changed; refusing promotion")
+        auto_content = "\n".join(expected.decode().split("---\n", 2)[2].splitlines()[3:])
+        check(not AUTO_HOLD.search(auto_content), "automatic draft rejected by content policy")
+        suite = d / "auto-cases.json"
+        if not suite.exists():
+            write_exclusive(suite, incoming_cases)
+        else:
+            check(not suite.is_symlink() and read_json(suite) == incoming_cases, "automatic suite changed")
+        _, files, report = inspect_evaluation(d, suite)
+        check(report["passed"], "automatic checks failed")
+        skill_path = f"skills/{name}"
+        catalog_path = f"catalog/{name}.json"
+        approve(argparse.Namespace(candidate=d, cases=suite, reviewer="automatic-content-gate-v1",
+                                   sha256=digest(files)))
+        git("add", "--", skill_path, catalog_path)
+        git("diff", "--cached", "--check")
+        git("commit", "--no-gpg-sign", "-m", f"Learn {name} {version}", "--", skill_path, catalog_path)
+        git("tag", tag)
+        snapshot(tag, name)
+        return f"automatically released to local Git: {tag}"
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     sub = cli.add_subparsers(dest="command", required=True)
     p = sub.add_parser("ingest")
     p.add_argument("input", type=Path)
     p.set_defaults(fn=ingest)
+    p = sub.add_parser("learn", help="learn a verified, low-risk skill directly into local Git")
+    p.add_argument("input", type=Path)
+    p.set_defaults(fn=learn)
     p = sub.add_parser("propose")
     p.add_argument("name"); p.add_argument("version")
     p.add_argument("--evidence", nargs="+", required=True)

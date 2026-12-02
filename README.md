@@ -20,7 +20,18 @@ TAG=skill-dev-hub-evidence-check-1.0.0
 # 上述两条只预览；确实要发布／安装时才加 --apply
 ```
 
-## 用经过脱敏的经验贡献技能
+## 自动学习（不需要人工审核）
+
+任意 Agent 完成可复用的已验证任务后，按
+[经验 JSON 示例](examples/experience.json) 写一份脱敏笔记，然后运行：
+
+    ./skillctl learn /path/to/sanitized-experience.json
+
+命令会自动去重、生成标准技能、检查风险和触发边界、提交本地 Git 并打标签。已验证的一次经验可生成首版，不需要人工审批。后续不同经验可更新由此流程管理的技能；相同证据或相同做法不会反复发版。未验证、疑似含密钥或高风险动作的输入不会进入正式库。可用已有 Agent 的项目规则调用它，参考 [任务收尾规则](tooling/agent-completion.md)。使用全新克隆时，Git 写入需要正常配置提交者，且应在干净的 `main` 分支运行。
+
+自动学习是纯本地、文本优先。它不修改 Agent 配置、不扫描所有旧会话，不向 GitHub 推送，也不会自动发布到 OpenViking。自动门禁检查结构、触发条件和文本内容，不是模型回放，也不能保证摘要为真或识别所有敏感信息。手动发布、更新别处维护的技能和基于真实任务跑评测仍是独立路径。
+
+## 手动维护（可选）
 
 1. 任一 Agent 从已验证任务提取经验摘要。按 `examples/experience.json` 格式保存到 Hub 外，验证字段写可核查结果；不同标题不等于独立证据，人工需要检查。
 2. 通过 `./skillctl ingest FILE` 送入待审区。重复记录是幂等的，冲突 ID 拒绝。不要交给它原始对话、日志、客户资料或密钥。也可从 OpenViking Experiences 选择记录后由 Curator 脱敏成这一格式；上游无须绑定某个 Agent 的会话文件格式。
@@ -33,7 +44,7 @@ TAG=skill-dev-hub-evidence-check-1.0.0
 
 ## 权限边界
 
-真实部署应由仓库维护者持有正式分支、标签和 OpenViking 发布凭据；普通 Agent 只需提交脱敏摘要并从受限读入口取技能。**同一系统账户下仅靠目录和 CLI 参数不构成权限隔离**。若普通 Agent 现有 OpenViking 凭据可以写技能，Hub 不会替你收回它。需要硬隔离时，将候选区与发布 checkout/凭据放到不同账户，并使用 OpenViking 只读入口。不要将 `approve`、发布凭据或现有可写 OpenViking 接入交给 Curator。默认不自动上传、覆盖、删除或安装技能。
+采用自动学习时，请给它单独的本地 checkout，避免与维护者的日常编辑冲突。共享发布仍由持有发布凭据的一方处理。**同一系统账户下仅靠目录和 CLI 参数不构成权限隔离**。若普通 Agent 现有 OpenViking 凭据可以写技能，Hub 不会替你收回它。需要硬隔离时，将候选区与发布 checkout/凭据放到不同账户，并使用 OpenViking 只读入口。不要将发布凭据或现有可写 OpenViking 接入交给 Curator。默认不自动上传、覆盖、删除或安装技能。
 
 ## V1 范围
 

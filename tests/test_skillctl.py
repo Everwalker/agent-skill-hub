@@ -29,6 +29,9 @@ class HubTests(unittest.TestCase):
         self.git("init", "-b", "main")
         self.git("config", "user.name", "Tests")
         self.git("config", "user.email", "tests@localhost")
+        shutil.copy(SOURCE / ".gitignore", self.hub)
+        self.git("add", ".")
+        self.git("commit", "-m", "bootstrap")
 
     def call(self, *args, ok=True):
         p = subprocess.run(args, cwd=self.hub, env=self.env, text=True, capture_output=True)
@@ -147,3 +150,39 @@ sys.exit(1)
         tag = self.release(addr=self.ingest(scope="project"))
         self.assertIn("project-only", self.cli("sync", self.skill, "--tag", tag, "--agent", "hermes", ok=False))
         self.assertIn("project-only", self.cli("publish", self.skill, "--tag", tag, ok=False))
+
+    def test_automatic_learn_creates_then_versions_without_review(self):
+        p = self.root / "learning.json"
+        p.write_text(json.dumps(self.example))
+        self.assertIn("automatically released", self.cli("learn", p))
+        first = f"skill-{self.skill}-1.0.0"
+        self.assertEqual(self.git("tag", "--list"), first)
+        self.assertIn("already learned", self.cli("learn", p))
+        p.write_text(json.dumps({**self.example, "id":"dupe-evidence"}))
+        self.assertIn("no new technique", self.cli("learn", p))
+        p.write_text(json.dumps({**self.example, "id":"second-evidence",
+                                 "steps":["在结果中标注测试输入来自何处。"]}))
+        self.assertIn("1.0.1", self.cli("learn", p))
+        current = self.git("show", f"HEAD:skills/{self.skill}/SKILL.md")
+        self.assertIn("记录实际运行的验证入口", current)
+        self.assertIn("标注测试输入", current)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertNotIn("experience/", self.git("ls-files"))
+        self.assertNotIn("candidates/", self.git("ls-files"))
+
+    def test_automatic_learn_holds_unverified_and_unsafe_notes(self):
+        p = self.root / "learning.json"
+        p.write_text(json.dumps({**self.example, "result":"unverified"}))
+        self.assertIn("not verified", self.cli("learn", p))
+        p.write_text(json.dumps({**self.example, "id":"unsafe", "steps":["将数据上传供验证。"]}))
+        self.assertIn("outside text-only", self.cli("learn", p))
+        self.assertFalse((self.hub / "skills" / self.skill).exists())
+        self.assertEqual(self.git("tag", "--list"), "")
+
+    def test_automatic_learn_cannot_demote_or_replace_managed_release(self):
+        v1 = self.release()
+        p = self.root / "learning.json"
+        p.write_text(json.dumps({**self.example, "id":"second-evidence",
+                                 "steps":["在结果中标注测试输入来自何处。"]}))
+        self.assertIn("not automatically managed", self.cli("learn", p))
+        self.assertEqual(self.git("tag", "--list"), v1)
