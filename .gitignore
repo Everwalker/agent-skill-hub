@@ -1,0 +1,5 @@
+/experience/
+/candidates/
+__pycache__/
+*.tmp
+.DS_Store

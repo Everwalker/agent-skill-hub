@@ -1,0 +1,121 @@
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+SOURCE = Path(__file__).resolve().parents[1]
+
+class HubTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.project = self.root / "project"
+        self.project.mkdir()
+        self.hub = self.root / "hub"
+        self.hub.mkdir()
+        for d in ("skills", "catalog"):
+            (self.hub / d).mkdir()
+        shutil.copy(SOURCE / "skillctl", self.hub)
+        self.example = json.loads((SOURCE / "examples/experience.json").read_text())
+        self.skill = self.example["skill"]
+        self.cases = SOURCE / "evaluations/dev-hub-evidence-check.json"
+        self.env = {**os.environ, "HOME": str(self.home)}
+        self.git("init", "-b", "main")
+        self.git("config", "user.name", "Tests")
+        self.git("config", "user.email", "tests@localhost")
+
+    def call(self, *args, ok=True):
+        p = subprocess.run(args, cwd=self.hub, env=self.env, text=True, capture_output=True)
+        self.assertEqual(p.returncode == 0, ok, (args, p.stdout, p.stderr))
+        return p.stdout.strip() if ok else p.stderr.strip()
+
+    def git(self, *args):
+        return self.call("git", *args)
+
+    def cli(self, *args, ok=True):
+        return self.call(str(self.hub / "skillctl"), *map(str,args), ok=ok)
+
+    def ingest(self, **overrides):
+        path = self.root / "input.json"
+        path.write_text(json.dumps({**self.example, **overrides}))
+        return self.cli("ingest", path)
+
+    def release(self, version="1.0.0", addr=None):
+        addr = self.ingest() if addr is None else addr
+        d = Path(self.cli("propose", self.skill, version, "--reviewed-workflow",
+                          "--evidence", addr.split(": ")[-1]))
+        report = json.loads(self.cli("evaluate", d, self.cases))
+        self.cli("approve", d, self.cases, "--reviewer", "test",
+                 "--sha256", report["package_sha256"])
+        self.git("add", "skills", "catalog")
+        self.git("commit", "-m", version)
+        tag = f"skill-{self.skill}-{version}"
+        self.git("tag", tag)
+        return tag
+
+    def test_dry_run_and_three_native_hosts_read_committed_bytes(self):
+        tag = self.release()
+        committed = (self.hub / "skills" / self.skill / "SKILL.md").read_bytes()
+        with (self.hub / "skills" / self.skill / "SKILL.md").open("ab") as f:
+            f.write(b"uncommitted content")
+        for agent, root in (("codex", ".agents/skills"), ("antigravity", ".gemini/config/skills"),
+                            ("hermes", ".hermes/skills")):
+            self.cli("sync", self.skill, "--tag", tag, "--agent", agent)
+            target = self.home / root / self.skill / "SKILL.md"
+            self.assertFalse(target.exists())
+            self.cli("sync", self.skill, "--tag", tag, "--agent", agent, "--apply")
+            self.assertEqual(target.read_bytes(), committed)
+
+    def test_refuse_user_edit_and_allow_managed_rollback(self):
+        v1 = self.release()
+        d = self.project / ".agents" / "skills" / self.skill / "SKILL.md"
+        args = ("sync", self.skill, "--agent", "project", "--project", str(self.project), "--apply")
+        self.cli(*args, "--tag", v1)
+        original = d.read_bytes()
+        v2 = self.release("1.1.0")
+        self.cli(*args, "--tag", v2, ok=False)
+        self.cli(*args, "--tag", v2, "--replace")
+        self.assertNotEqual(d.read_bytes(), original)
+        self.cli(*args, "--tag", v1, "--replace")
+        self.assertEqual(d.read_bytes(), original)
+        d.write_text("local user edit")
+        msg = self.cli(*args, "--tag", v2, "--replace", ok=False)
+        self.assertIn("local/unmanaged", msg)
+        self.assertEqual(d.read_text(), "local user edit")
+
+    def test_candidate_gate_and_no_secret_at_ingest(self):
+        self.ingest()
+        self.assertIn("already recorded", self.ingest())
+        self.assertIn("three distinct", self.cli("propose", self.skill, "1.0.0",
+                                                  "--evidence", self.example["id"], ok=False))
+        bad = self.root / "bad.json"
+        bad.write_text(json.dumps({**self.example, "id": "bad", "steps": ["password: examplelongpasswordABC"]}))
+        self.assertIn("possible secret", self.cli("ingest", bad, ok=False))
+        self.assertFalse((self.hub / "experience" / "bad.json").exists())
+
+    def test_failed_benchmark_and_changed_review_digest(self):
+        self.ingest()
+        d = Path(self.cli("propose", self.skill, "1.0.0", "--reviewed-workflow",
+                          "--evidence", self.example["id"]))
+        blocked = self.root / "blocked.json"
+        suite = json.loads(self.cases.read_text())
+        suite[0]["contains"].append("missing phrase")
+        blocked.write_text(json.dumps(suite))
+        self.assertIn("evaluation failed", self.cli("evaluate", d, blocked, ok=False))
+        report = json.loads(self.cli("evaluate", d, self.cases))
+        with (d / self.skill / "SKILL.md").open("a") as f:
+            f.write("\nChanged after review\n")
+        self.assertIn("approval digest", self.cli("approve", d, self.cases, "--reviewer", "test",
+                                                   "--sha256", report["package_sha256"], ok=False))
+        self.assertFalse((self.hub / "skills" / self.skill).exists())
+
+    def test_project_scope_no_global_or_ov_promotion(self):
+        tag = self.release(addr=self.ingest(scope="project"))
+        self.assertIn("project-only", self.cli("sync", self.skill, "--tag", tag, "--agent", "hermes", ok=False))
+        self.assertIn("project-only", self.cli("publish", self.skill, "--tag", tag, ok=False))

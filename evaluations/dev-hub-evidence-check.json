@@ -1,0 +1,27 @@
+[
+  {
+    "id": "change",
+    "kind": "positive",
+    "contains": [
+      "记录实际运行的验证入口",
+      "验证证据"
+    ]
+  },
+  {
+    "id": "static-only",
+    "kind": "boundary",
+    "contains": [
+      "没有跑端到端就明确写未验证"
+    ]
+  },
+  {
+    "id": "question-only",
+    "kind": "negative",
+    "contains": [
+      "单纯问答或没有变更时不使用"
+    ],
+    "excludes": [
+      "跳过验证直接报成功"
+    ]
+  }
+]

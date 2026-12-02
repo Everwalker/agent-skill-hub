@@ -1,0 +1,485 @@
+#!/usr/bin/env python3
+"""Git-backed, local-first shared Agent Skills registry."""
+import argparse
+import difflib
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from contextlib import contextmanager
+
+ROOT = Path(__file__).resolve().parent
+NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
+VERSION = re.compile(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\Z", re.ASCII)
+ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}\Z")
+SHARED, PRIVATE = "viking://agent/skills", "viking://~/skills"
+TARGETS = {"codex": ".agents/skills", "antigravity": ".gemini/config/skills",
+           "hermes": ".hermes/skills"}
+
+def check(yes, msg):
+    if not yes:
+        raise ValueError(msg)
+
+def skill_name(value):
+    check(isinstance(value, str) and len(value) <= 64 and NAME.fullmatch(value), "invalid skill name")
+    return value
+
+def run(*argv, binary=False, allow_fail=False):
+    p = subprocess.run(argv, cwd=ROOT, capture_output=True, timeout=90)
+    if allow_fail:
+        return p
+    if p.returncode:
+        raise ValueError(f"{argv[0]} {argv[1]} failed: {p.stderr.decode(errors='replace')[:800]}")
+    return p.stdout if binary else p.stdout.decode().strip()
+
+def git(*argv, **kw):
+    return run("git", *argv, **kw)
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+def dump(obj):
+    return json.dumps(obj, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+
+def write_exclusive(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("x", encoding="utf-8") as f:
+        f.write(dump(data))
+
+def text_field(value, limit=4000):
+    check(isinstance(value, str) and 0 < len(value.strip()) <= limit, "invalid text field")
+    check("\x00" not in value, "NUL in text field")
+    return value.strip()
+
+def text_list(values, limit=4000):
+    check(isinstance(values, list) and 0 < len(values) <= 30, "expected list of 1–30 values")
+    return [text_field(x, limit) for x in values]
+
+def scrub_check(text):
+    # Tripwires only; content and private project details still need human review.
+    check(not re.search(r"(?i)-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:sk-[\w-]{20,}|gh[pousr]_[\w]{20,})|"
+                        r"(?:api[_ -]?key|password|secret|bearer)[ :=]+[\w/-]{16,}|"
+                        r"[\w.+-]+@[\w.-]+\.[a-z]{2,}|/(?:Users|Volumes|home)/|[A-Z]:\\|"
+                        r"\{\{ov_privacy:", text), "possible secret, email or private machine path")
+
+def header(name, description, version):
+    return f"---\nname: {name}\ndescription: {json.dumps(description, ensure_ascii=False)}\nmetadata:\n  version: \"{version}\"\n---\n"
+
+def profile(data):
+    s = data.decode()
+    parts = s.split("---\n", 2)
+    check(len(parts) == 3 and not parts[0] and parts[2].strip(), "invalid SKILL.md")
+    lines = parts[1].splitlines()
+    check(len(lines) == 4 and lines[0].startswith("name: ") and lines[1].startswith("description: ")
+          and lines[2] == "metadata:" and lines[3].startswith("  version: "), "unexpected frontmatter; use hub template")
+    name = skill_name(lines[0][6:])
+    desc = json.loads(lines[1][13:])
+    check(isinstance(desc, str) and 0 < len(desc.strip()) <= 1024 and "\n" not in desc, "invalid description")
+    version = json.loads(lines[3][11:])
+    check(isinstance(version, str) and VERSION.fullmatch(version), "invalid version")
+    scrub_check(s)
+    return name, desc, version
+
+def digest(files):
+    h = hashlib.sha256()
+    for filename, data in sorted(files.items()):
+        h.update(dump([filename, hashlib.sha256(data).hexdigest()]).encode())
+    return h.hexdigest()
+
+def collect_dir(path):
+    check(path.is_dir() and not path.is_symlink(), f"not a real directory: {path}")
+    files = {}
+    for p in path.rglob("*"):
+        check(not p.is_symlink(), f"symlink rejected: {p}")
+        if p.is_dir():
+            continue
+        rel = p.relative_to(path).as_posix()
+        allowed_path(rel)
+        files[rel] = p.read_bytes()
+    return files
+
+def allowed_path(rel):
+    parts = rel.split("/")
+    check(rel == "SKILL.md" or (len(parts) >= 2 and parts[0] == "references"
+          and rel.endswith(".md") and all(ID.fullmatch(p) for p in parts)),
+          f"v1 allows SKILL.md and text references only: {rel}")
+
+def check_package(files, name):
+    check("SKILL.md" in files and len(files) <= 30, "missing SKILL.md or too many files")
+    for rel, data in files.items():
+        allowed_path(rel)
+        check(len(data) <= 100_000, "skill file exceeds size limit")
+        check(b"\x00" not in data, "binary content rejected")
+        scrub_check(data.decode())
+    n, _, v = profile(files["SKILL.md"])
+    check(n == name, "name must match directory")
+    return v
+
+def snapshot(tag, name):
+    skill_name(name)
+    check(re.fullmatch(r"skill-" + re.escape(name) + r"-[0-9.]+", tag), "use an exact release tag")
+    commit = git("rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}")
+    check(re.fullmatch("[a-f0-9]{40,64}", commit), "invalid commit")
+    manifest = json.loads(git("show", f"{commit}:catalog/{name}.json"))
+    check(manifest.get("name") == name and tag == f"skill-{name}-{manifest.get('version')}", "tag does not match manifest")
+    files = {}
+    base = f"skills/{name}/"
+    entries = git("ls-tree", "-r", "-z", commit, "--", base, binary=True).decode().split("\0")
+    for entry in filter(None, entries):
+        info, path = entry.split("\t", 1)
+        mode, kind, oid = info.split()
+        check(mode == "100644" and kind == "blob" and path.startswith(base), "unexpected mode in release")
+        rel = path[len(base):]
+        allowed_path(rel)
+        files[rel] = git("cat-file", "blob", oid, binary=True)
+    check(check_package(files, name) == manifest.get("version"), "version mismatch")
+    check(manifest.get("package_sha256") == digest(files), "release digest mismatch")
+    check(manifest.get("scope") in ("shared", "private", "project"), "invalid release scope")
+    check(manifest.get("reviewer") and manifest.get("evaluation", {}).get("passed") is True, "release has no passing review")
+    return manifest, files, commit
+
+def ingest(args):
+    src = read_json(args.input)
+    fields = {"id", "agent", "skill", "description", "goal", "steps", "verification",
+              "scope", "applies_when", "does_not_apply", "result"}
+    check(isinstance(src, dict) and set(src) == fields, "use exactly the fields in examples/experience.json")
+    check(isinstance(src["id"], str) and ID.fullmatch(src["id"]), "invalid evidence ID")
+    check(src["agent"] in (*TARGETS, "other"), "invalid agent")
+    skill_name(src["skill"])
+    check(src["scope"] in ("shared", "private", "project"), "invalid scope")
+    check(src["result"] in ("verified", "failed", "unverified"), "invalid result")
+    for k in ("description", "goal", "verification"):
+        src[k] = text_field(src[k], 1024 if k == "description" else 4000)
+    check("\n" not in src["description"], "description must be one line")
+    for k in ("steps", "applies_when", "does_not_apply"):
+        src[k] = text_list(src[k])
+    scrub_check(dump(src))
+    path = ROOT / "experience" / (src["id"] + ".json")
+    if path.exists():
+        check(read_json(path) == src, "conflicting evidence ID")
+        return f"already recorded: {src['id']}"
+    write_exclusive(path, src)
+    return f"recorded: {src['id']}"
+
+def propose(args):
+    name = skill_name(args.name)
+    check(VERSION.fullmatch(args.version), "invalid version")
+    check(len(args.evidence) == len(set(args.evidence)), "duplicate evidence ID")
+    evidence = []
+    for eid in args.evidence:
+        check(ID.fullmatch(eid), "invalid evidence ID")
+        evidence.append(read_json(ROOT / "experience" / (eid + ".json")))
+    check(all(e["skill"] == name and e["result"] == "verified" for e in evidence),
+          "evidence must match skill and have a verified result")
+    check(len({e["scope"] for e in evidence}) == 1, "scope mismatch")
+    check(args.reviewed_workflow or len({e["goal"].casefold() for e in evidence}) >= 3,
+          "need three distinct verified cases or --reviewed-workflow for a designated workflow")
+    catalog = ROOT / "catalog"
+    description = evidence[0]["description"]
+    hits = []
+    for p in sorted(catalog.glob("*.json")):
+        old = read_json(p)
+        a, b = description.casefold(), old["description"].casefold()
+        similarity = difflib.SequenceMatcher(None, a, b).ratio()
+        if old["name"] == name or similarity >= .72:
+            hits.append(old["name"])
+    check(args.allow_similar or not any(x != name for x in hits),
+          f"similar skill(s): {hits}; review before passing --allow-similar")
+    previous = ROOT / "skills" / name / "SKILL.md"
+    if previous.exists():
+        _, _, old = profile(previous.read_bytes())
+        check(tuple(map(int, args.version.split("."))) > tuple(map(int, old.split("."))), "version must increase")
+    unique = lambda k: list(dict.fromkeys(x for e in evidence for x in e[k]))
+    section = lambda title, values: f"\n## {title}\n\n" + "\n".join(f"- {x}" for x in values) + "\n"
+    draft = header(name, description, args.version) + f"\n# {name}\n"
+    draft += section("适用条件", unique("applies_when"))
+    draft += section("不适用", unique("does_not_apply"))
+    draft += section("操作步骤", unique("steps"))
+    draft += section("验收", list(dict.fromkeys(e["verification"] for e in evidence)))
+    dest = ROOT / "candidates" / f"{name}@{args.version}"
+    dest.mkdir(parents=True, exist_ok=False)
+    skill = dest / name
+    skill.mkdir()
+    (skill / "SKILL.md").write_text(draft, encoding="utf-8")
+    write_exclusive(dest / "proposal.json", {"name": name, "version": args.version, "scope": evidence[0]["scope"],
+                    "evidence": args.evidence, "similar_names": hits, "reviewed_workflow": args.reviewed_workflow,
+                    "base_digest": digest(collect_dir(previous.parent)) if previous.exists() else None})
+    return str(dest)
+
+def inspect_evaluation(candidate, cases_path):
+    proposal = read_json(candidate / "proposal.json")
+    name = skill_name(proposal["name"])
+    files = collect_dir(candidate / name)
+    version = check_package(files, name)
+    check(version == proposal["version"], "proposal/version mismatch")
+    suite = read_json(cases_path)
+    check(isinstance(suite, list) and 3 <= len(suite) <= 100, "expected 3–100 evaluation cases")
+    check(all(isinstance(x, dict) for x in suite), "invalid case")
+    check({x.get("kind") for x in suite} >= {"positive", "boundary", "negative"}, "missing positive, boundary or negative case")
+    all_text = "\n".join(x.decode() for x in files.values()).casefold()
+    result = []
+    seen = set()
+    for item in suite:
+        label = text_field(item.get("id"), 80)
+        check(label not in seen, "duplicate evaluation case")
+        seen.add(label)
+        need, forbidden = item.get("contains", []), item.get("excludes", [])
+        check(need or forbidden, "empty assertion")
+        if item["kind"] == "negative":
+            check(need and forbidden, "negative case needs explicit safeguard and prohibited text")
+        need = text_list(need) if need else []
+        forbidden = text_list(forbidden) if forbidden else []
+        misses = [t for t in need if t.casefold() not in all_text]
+        unexpected = [t for t in forbidden if t.casefold() in all_text]
+        result.append({"id": label, "kind": item["kind"], "missing": misses, "unexpected": unexpected})
+    return proposal, files, {"passed": all(not (r["missing"] or r["unexpected"]) for r in result),
+                            "type": "static-content-contract", "case_count": len(result),
+                            "suite_sha256": hashlib.sha256(cases_path.read_bytes()).hexdigest(),
+                            "cases": result}
+
+def evaluate(args):
+    _, files, result = inspect_evaluation(args.candidate, args.cases)
+    print(dump(dict(result, package_sha256=digest(files))), end="")
+    check(result["passed"], "evaluation failed")
+
+def materialize(dest, files):
+    for rel, data in files.items():
+        p = dest / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+
+def approve(args):
+    candidate = args.candidate.resolve()
+    check(candidate.parent == ROOT / "candidates", "candidate must be inside this hub's candidates directory")
+    check(not (candidate / "proposal.json").is_symlink(), "symlinked proposal")
+    check(not args.cases.is_symlink(), "symlinked cases")
+    p, files, report = inspect_evaluation(candidate, args.cases)
+    check(report["passed"], "evaluation failed")
+    check(args.sha256 == digest(files), "approval digest must match evaluated and reviewed package")
+    reviewer = text_field(args.reviewer, 100)
+    scrub_check(reviewer)
+    name, version = p["name"], p["version"]
+    target = ROOT / "skills" / name
+    catalog = ROOT / "catalog" / f"{name}.json"
+    check(not catalog.is_symlink(), "symlinked manifest")
+    check(p["scope"] in ("shared", "private", "project"), "invalid scope")
+    if target.exists():
+        before = collect_dir(target)
+        prior_version = check_package(before, name)
+        check(tuple(map(int, version.split("."))) > tuple(map(int, prior_version.split("."))), "version must increase")
+        check(p["base_digest"] == digest(before), "skill changed since proposal; regenerate and review")
+        check(read_json(catalog)["scope"] == p["scope"], "scope change requires a separate migration")
+    else:
+        check(p["base_digest"] is None and not catalog.exists(), "inconsistent base")
+    check(not (ROOT / "skills").is_symlink() and not (ROOT / "catalog").is_symlink(), "unsafe registry directory")
+    # Commit and tag explicitly after reviewing the staging diff; no git writes inside approval.
+    with tempfile.TemporaryDirectory(dir=ROOT) as td:
+        staged = Path(td) / "new"
+        materialize(staged, files)
+        if target.exists():
+            target.rename(Path(td) / "previous")
+        try:
+            staged.rename(target)
+        except BaseException:
+            if (Path(td) / "previous").exists():
+                (Path(td) / "previous").rename(target)
+            raise
+    _, desc, _ = profile(files["SKILL.md"])
+    tmp = catalog.with_suffix(".tmp")
+    with tmp.open("x", encoding="utf-8") as f:
+        f.write(dump({"name": name, "version": version, "scope": p["scope"], "description": desc,
+                      "evidence": p["evidence"], "reviewer": reviewer, "package_sha256": digest(files),
+                      "evaluation": report}))
+    os.replace(tmp, catalog)
+    return f"staged in worktree; review diff, commit, then tag: skill-{name}-{version}"
+
+@contextmanager
+def lock(root, name):
+    root.mkdir(parents=True, exist_ok=True)
+    ld = root / (".hub-lock-" + name)
+    ld.mkdir()
+    try:
+        yield
+    finally:
+        ld.rmdir()
+
+def sync(args):
+    manifest, files, _ = snapshot(args.tag, args.name)
+    name = args.name
+    if args.agent == "project":
+        check(args.project is not None and args.project.is_dir(), "--project must be an existing directory")
+        root = args.project.resolve() / ".agents" / "skills"
+    else:
+        check(args.project is None, "--project only works with --agent project")
+        check(manifest["scope"] != "project", "project-only release cannot be installed globally")
+        root = Path.home() / TARGETS[args.agent]
+    # Refuse redirected destinations instead of modifying a different skill library.
+    check(not any(p.is_symlink() for p in (root, *root.parents)), "unexpected symlink in install root")
+    target, state = root / name, root / (".hub-" + name + ".json")
+    def plan():
+        check(not state.is_symlink() and not target.is_symlink(), "redirected skill/state")
+        if not target.exists():
+            check(not state.exists(), "managed skill missing, repair state manually")
+            return "install"
+        current = digest(collect_dir(target))
+        if current == manifest["package_sha256"]:
+            return "unchanged"
+        ownership = read_json(state) if state.exists() else {}
+        check(ownership.get("package_sha256") == current, "refusing to overwrite local/unmanaged changes")
+        check(args.replace, "managed version differs; pass --replace to change or roll back")
+        return "replace"
+    if not args.apply:
+        return f"{plan()} (dry run): {target}"
+    with lock(root, name):
+        action = plan()
+        if action == "unchanged":
+            return f"{action}: {target}"
+        with tempfile.TemporaryDirectory(dir=root) as td:
+            temp = Path(td)
+            fresh, old = temp / "fresh", temp / "old"
+            materialize(fresh, files)
+            state_new = temp / "state"
+            state_new.write_text(dump({"tag": args.tag, "package_sha256": manifest["package_sha256"]}))
+            if target.exists():
+                target.rename(old)
+            try:
+                fresh.rename(target)
+                os.replace(state_new, state)
+            except BaseException:
+                if target.exists():
+                    shutil.rmtree(target)
+                if old.exists():
+                    old.rename(target)
+                raise
+        return f"{action}: {target}"
+
+def ov_json(*parts):
+    p = run("ov", *parts, "-o", "json", allow_fail=True)
+    data = json.loads(p.stdout)
+    if data.get("ok") is False:
+        if data.get("error", {}).get("code") == "NOT_FOUND":
+            return None
+        raise ValueError("OpenViking error: " + str(data.get("error", {}).get("code", "unknown")))
+    check(p.returncode == 0 and data.get("ok") is True and "result" in data, "openviking call was not confirmed")
+    return data["result"]
+
+def ov_read(uri):
+    value = ov_json("read", uri)
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        value = value.get("content")
+    check(isinstance(value, str), "unknown OpenViking read schema")
+    return value
+
+def portable_body(data):
+    # OpenViking normalizes YAML on ingestion. Compare semantic header and the full body separately.
+    h, body = data.replace("\r\n", "\n").removeprefix("---\n").split("\n---\n", 1)
+    return h, body.strip()
+
+def remote_matches(uri, files):
+    for rel, raw in files.items():
+        actual = ov_read(uri + "/" + rel)
+        if actual is None:
+            return False
+        expected = raw.decode()
+        if rel == "SKILL.md":
+            h, body = portable_body(actual)
+            _, exp_body = portable_body(expected)
+            name, desc, version = profile(raw)
+            def scalar(key):
+                row = re.search(r"(?m)^\s*" + key + r":[ \t]*(.+)$", h)
+                return row[1].strip().strip("'\"") if row else None
+            if (body != exp_body or scalar("name") != name or scalar("version") != version
+                    or scalar("description") != desc):
+                return False
+        elif actual.replace("\r\n", "\n") != expected:
+            return False
+    return True
+
+def publish(args):
+    m, files, _ = snapshot(args.tag, args.name)
+    check(m["scope"] != "project", "project-only release cannot be published to OpenViking")
+    # Remote v1 deliberately omits package replacement. An explicit controlled next-version
+    # migration is needed until the deployed API supports safe compare-and-replace.
+    check(set(files) == {"SKILL.md"}, "OpenViking v1 publishes SKILL.md-only packages; use native sync for references")
+    parent = SHARED if m["scope"] == "shared" else PRIVATE
+    uri = parent + "/" + args.name
+    content = ov_read(uri + "/SKILL.md")
+    if content is not None:
+        check(remote_matches(uri, files), "remote skill already exists and differs; will not overwrite")
+        return f"already verified: {uri}"
+    check(ov_json("ls", uri) is None, "remote folder exists without SKILL.md; will not overwrite")
+    if parent == SHARED:
+        check(ov_read(PRIVATE + "/" + args.name + "/SKILL.md") is None,
+              "private same-name skill would shadow the shared release")
+    if not args.apply:
+        return f"add (dry run): {uri}"
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td) / args.name
+        materialize(d, files)
+        run("ov", "skills", "validate", str(d), "--strict")
+        ov_json("skills", "add", str(d), "-p", parent, "-w", "-y")
+    check(remote_matches(uri, files), f"uploaded, but read-back differs; inspect {uri}")
+    return f"published and read back: {uri}"
+
+def doctor(args):
+    out = {name: str(Path.home() / rel) for name, rel in TARGETS.items()}
+    out["openviking_cli"] = shutil.which("ov")
+    out["project"] = ".agents/skills"
+    if args.online:
+        out["openviking_version"] = run("ov", "--version")
+        out["private_root_reachable"] = ov_json("ls", PRIVATE) is not None
+        out["shared_root_exists"] = ov_json("ls", SHARED) is not None
+    return dump(out).strip()
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    sub = cli.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("ingest")
+    p.add_argument("input", type=Path)
+    p.set_defaults(fn=ingest)
+    p = sub.add_parser("propose")
+    p.add_argument("name"); p.add_argument("version")
+    p.add_argument("--evidence", nargs="+", required=True)
+    p.add_argument("--reviewed-workflow", action="store_true")
+    p.add_argument("--allow-similar", action="store_true")
+    p.set_defaults(fn=propose)
+    for command, fn in (("evaluate", evaluate), ("approve", approve)):
+        p = sub.add_parser(command)
+        p.add_argument("candidate", type=Path)
+        p.add_argument("cases", type=Path)
+        if command == "approve":
+            p.add_argument("--reviewer", required=True)
+            p.add_argument("--sha256", required=True)
+        p.set_defaults(fn=fn)
+    for command, fn in (("sync", sync), ("publish", publish)):
+        p = sub.add_parser(command)
+        p.add_argument("name")
+        p.add_argument("--tag", required=True)
+        p.add_argument("--apply", action="store_true")
+        if command == "sync":
+            p.add_argument("--agent", choices=(*TARGETS, "project"), required=True)
+            p.add_argument("--project", type=Path)
+            p.add_argument("--replace", action="store_true")
+        p.set_defaults(fn=fn)
+    p = sub.add_parser("doctor")
+    p.add_argument("--online", action="store_true")
+    p.set_defaults(fn=doctor)
+    args = cli.parse_args()
+    try:
+        result = args.fn(args)
+        if result:
+            print(result)
+    except (ValueError, TypeError, KeyError, OSError, subprocess.TimeoutExpired) as exc:
+        print(f"skillctl: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main())

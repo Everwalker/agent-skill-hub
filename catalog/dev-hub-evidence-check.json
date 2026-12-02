@@ -1,0 +1,37 @@
+{
+  "description": "Verify whether a technical change worked before claiming success. Use when summarizing an implementation, deployment, or repair with concrete evidence.",
+  "evaluation": {
+    "case_count": 3,
+    "cases": [
+      {
+        "id": "change",
+        "kind": "positive",
+        "missing": [],
+        "unexpected": []
+      },
+      {
+        "id": "static-only",
+        "kind": "boundary",
+        "missing": [],
+        "unexpected": []
+      },
+      {
+        "id": "question-only",
+        "kind": "negative",
+        "missing": [],
+        "unexpected": []
+      }
+    ],
+    "passed": true,
+    "suite_sha256": "b30b7d4e0f6f79850652338941584121ff9fe753089d190a45706335d5110eaf",
+    "type": "static-content-contract"
+  },
+  "evidence": [
+    "hub-demo-evidence-v1"
+  ],
+  "name": "dev-hub-evidence-check",
+  "package_sha256": "cd488d2d40fbb1a3cea63f1a5ca19f01e99bf7ea134c45b78fb152ba303d597b",
+  "reviewer": "Bootstrap synthetic canary review",
+  "scope": "shared",
+  "version": "1.0.0"
+}
