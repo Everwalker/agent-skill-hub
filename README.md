@@ -181,3 +181,20 @@ URIs. Use --only for an exact synthetic acceptance source, and omit
 --publish-private to avoid remote writes. File discovery is paginated and
 fails closed beyond 2,000 metadata entries. A first automatic promotion does
 not establish long-term accuracy on normal sessions.
+
+### Follow the active OpenViking VLM
+
+On the same machine as OpenViking, opt in with
+`--follow-openviking --ov-python /absolute/path/to/server/python --ov-account ACCOUNT`
+instead of `--endpoint` and `--model`. The local bridge checks the server's
+running configuration revision and account override, then calls the native
+OpenViking VLM using the existing credentials. The existing local server
+administrator credential is accessed only within the local bridge process;
+do not grant it to the worker or copy it to another host. This is not separate
+OS isolation and assumes the same trusted owner account.
+
+The selected VLM is resolved at the next batch. A pending server restart or
+a mid-batch configuration change defers the affected work. Skill Hub does not
+select or silently fall back to a second model. If the inherited provider is
+remote (such as Codex OAuth), eligible Experience text and evaluation inputs go
+to that configured provider. Publishing remains private and unchanged.
