@@ -125,7 +125,19 @@ def verify_hermes_trace(root,trace_path,skill,answer):
             if name=="viking_read" and event.get("name")==name:
                 if args.get("uri") and args["uri"].endswith("/"+skill+"/SKILL.md") and args.get("level")=="full":
                     skill_read=True
-            if name=="read_file" and event.get("name")==name:
+            if name=="skill_view" and event.get("name")==name and args.get("name")==skill and not args.get("file_path"):
+                try:
+                    loaded=json.loads(event.get("output", ""))
+                    directory=Path(loaded["skill_dir"]).relative_to(root.resolve())
+                    skill_file=within(root,str(directory/"SKILL.md"))
+                    body=loaded["content"]
+                    if (loaded.get("success") is True and loaded.get("name")==skill
+                            and skill_file.parent.name==skill and isinstance(body,str)
+                            and bool(body.strip()) and body.strip() in skill_file.read_text().strip()):
+                        skill_read=True
+                except (KeyError,OSError,TypeError,ValueError):
+                    pass
+            if name=="read_file" and event.get("name")==name and skill_read:
                 try:
                     source=Path(args["path"]).resolve().relative_to(root.resolve())
                     within(root,str(source))

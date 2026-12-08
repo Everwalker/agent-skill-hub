@@ -46,13 +46,16 @@ def command(root,cfg):
             kind=target.get("type"); seen.add(kind)
             if kind=="openviking-private":
                 need(set(target)=={"type"},"invalid private target")
+            elif kind in ("codex","antigravity"):
+                need(set(target)=={"type"},"invalid native target")
+                args+=["--sync-native",kind]
             elif kind=="hermes":
                 need(set(target)=={"type","home"},"invalid Hermes target")
                 args+=["--sync-hermes-home",absolute(target["home"])]
             else:
                 raise ValueError("unsupported distribution target")
-        if "hermes" in seen:
-            need("openviking-private" in seen,"Hermes sync requires a verified private release")
+        if seen.intersection({"codex","antigravity","hermes"}):
+            need("openviking-private" in seen,"native sync requires a verified private release")
         if "openviking-private" in seen:
             args+=["--publish-private"]
     elif mode in ("fixed-routes","project"):

@@ -39,7 +39,7 @@ python3 auto_learn.py \
 
 `SKILLHUB_START_UTC` 是早于该合成经验修改时间的 UTC 时间，格式如 `2026-12-02T07:00:00Z`。示例 URI 需替换成实际记录。此命令可能在本地 Git 保存通过评测的技能，但**没有**开启远端发布。
 
-**3. 开启日常运行。** 在正式运行库中保存一次上线时间，去掉 `--only`，加 `--interval 300`，再交给系统服务管理器。需要把通过评测的技能发到私有库时，明确加上 `--publish-private`。通过 OpenViking 在另一个 Agent 中搜索并使用该技能，确认整条链路。
+**3. 开启日常运行。** 在正式运行库中保存一次上线时间，去掉 `--only`，加 `--interval 300`，再交给系统服务管理器。需要把通过评测的技能发到私有库时，明确加上 `--publish-private`。需要自动同步到本机客户端时，加上一个或两个原生目标（例如 `--sync-native codex --sync-native antigravity`），或用 `--sync-hermes-home` 指向已有的 Hermes 配置目录。这些目标都必须与 `--publish-private` 一起启用。日常任务不需要人工提交、审核、同步或点名技能。
 
 ## 模型怎么选
 
@@ -48,7 +48,9 @@ python3 auto_learn.py \
 
 ## 已验证和未验证
 
-已用合成记录验证自动命名、评测和版本保存，也验证了 OpenViking 私有发布、回滚，以及 Codex 和 Antigravity 在新会话中复用同一技能。**真实日常会话的持续产出和质量尚未完成验收。** Hermes 可手工同步技能，尚未验证完整的自动学习链路。
+经验不足时只保留本机草稿，不自动同步。用 `python3 auto_learn.py --queue-status` 可以查看分类和待评测数量。已验证的私有版本才会同步；某个客户端有同名的非托管技能时不覆盖，其余客户端继续同步。
+
+隔离测试已覆盖自动提炼、独立回放、私有发布与三端落盘；Hermes 原生目录和读取工具能发现新技能，测试中的新任务无需点名即可选中并应用。**文件同步成功不等于真实会话已经使用。** 真实日常会话产生、发布并再次使用的完整记录仍需单独验收。
 
 - [运行手册：凭据、故障排查、回滚和兼容模式](docs/operations.md)
 - [OpenViking 技能接口](https://docs.openviking.ai/en/api/04-skills) · [Agent Skills 标准](https://agentskills.io/specification)

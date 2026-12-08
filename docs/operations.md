@@ -97,3 +97,12 @@ JSON、CSV 或文件摘要（L2），并可核对 Codex/Hermes 原生 JSONL 中�
 自动模式用 `model.type` 选择 `gateway`、`follow-openviking` 或 `local`，
 用 `targets` 声明 `openviking-private` 和可选的 `hermes` 配置；无共享默认项。配置不含密钥。
 [模型网关部署与系统账号隔离](model-gateway.md)
+
+
+### 自动同步到本机技能目录
+
+自动运行配置可在 `targets` 中启用 `{"type":"openviking-private"}`，
+再按需要加入 `{"type":"codex"}`、`{"type":"antigravity"}` 或
+`{"type":"hermes","home":"/absolute/profile"}`。前两个目标沿用项目中已经
+接入的全局技能目录，Hermes 只同步到指定配置。同步只发生在精确的私有版本
+回读一致后；保护已有的非托管或本地修改文件。未通过评测的草稿不会分发。

@@ -259,11 +259,17 @@ def private_publish(h,a,api,base,uri,distribute):
     if distribute is not None:
         try:
             verdict=distribute(a,result)
-            hub.must(verdict in ("install","replace","unchanged"),"Hermes distribution was not confirmed")
+            allowed=("install","replace","unchanged","blocked; native target left unchanged")
+            valid_single=isinstance(verdict,str) and verdict in allowed[:3]
+            valid_multiple=(isinstance(verdict,dict) and bool(verdict)
+                and set(verdict)<={"codex","antigravity","hermes"}
+                and all(isinstance(v,str) and v in allowed for v in verdict.values()))
+            hub.must(valid_single or valid_multiple,"native distribution not confirmed")
         except (ValueError,OSError,KeyError,TypeError):
             result["distribution"]="blocked; Hermes not verified"
         else:
-            save(hermes=a.tag)
+            if isinstance(verdict,str) or verdict.get("hermes") in allowed[:3]:
+                save(hermes=a.tag)
             result["distribution"]=verdict
     return result
 

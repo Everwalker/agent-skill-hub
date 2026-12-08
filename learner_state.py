@@ -98,7 +98,11 @@ def summary(h):
         counts=dict(c.execute("SELECT status,count(*) FROM auto_jobs GROUP BY status"))
         blocked=[{"id":i,"reason":r} for i,r in c.execute(
             "SELECT id,error_code FROM auto_jobs WHERE status='dead-letter' ORDER BY stamp DESC LIMIT 25")]
-    return {"counts":counts,"dead_letters":blocked}
+        triage_exists=c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='auto_triage'").fetchone()
+        triage_counts=[{"route":r,"reason":why,"count":n} for r,why,n in c.execute(
+            "SELECT route,reason,count(*) FROM auto_triage GROUP BY route,reason ORDER BY route,reason")] if triage_exists else []
+        drafts=c.execute("SELECT count(*) FROM auto_draft").fetchone()[0] if triage_exists else 0
+    return {"counts":counts,"dead_letters":blocked,"triage":triage_counts,"draft_families":drafts}
 
 def revive(h,event_id):
     with store(h) as c:
