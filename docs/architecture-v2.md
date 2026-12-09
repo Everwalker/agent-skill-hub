@@ -1,6 +1,6 @@
 # Skill Hub V2 架构与运行指南
 
-V2 把「经验进来、技能出去、用得怎么样再回来」连成一条闭环。Git 仍是技能真源和版本记录，OpenViking 仍是检索与记忆层，三端原生目录默认承接非草稿私有版本的落点（除非显式加上 `--publish-drafts`）。本文给出 P0 到 P2 的完整数据流、各层职责、迁移步骤和日常运行命令。所有会改写 Git 技能库、发布到远端或同步原生目录的命令都默认先预览，确认后再加 `--apply`（注：`usage_tracker.py scan` 会把只读扫描到的遥测计数写入本地状态库 `.skillhub-state/queue.sqlite3`，但晋升提交仍需 `--promote --apply`）。
+V2 把「经验进来、技能出去、用得怎么样再回来」连成一条闭环。Git 仍是技能真源和版本记录，OpenViking 仍是检索与记忆层，三端原生目录默认承接非草稿私有版本的落点（除非显式加上 `--publish-drafts`）。本文给出 P0 到 P2 的完整数据流、各层职责、迁移步骤和日常运行命令。手工运维与单次写入命令（如 `skillctl sync/publish/ov-release/ov-retire`、`hermes_bridge.py`、`skillctl hermes-ingest`、`backlog_seed.py` 以及 `usage_tracker.py scan --promote`）默认先预览，确认后再加 `--apply`；其中 `usage_tracker.py scan` 会把只读扫描到的遥测计数写入本地状态库 `.skillhub-state/queue.sqlite3`，晋升提交仍需 `--promote --apply`。自动学习主程序 `auto_learn.py` 则按传入开关（如 `--publish-private`、`--ingest-hermes-home`、`--promote-by-usage`）直接执行本地 Git 写入、发布或晋升，不接受 `--apply` 参数。
 
 ## 1. 数据流总览
 
@@ -25,12 +25,12 @@ Git 真源 ─┬─→ OpenViking 私有库
 
 | 机制 | 责任 |
 | --- | --- |
-| 分级信任 | `catalog/<name>.json` 的 `maturity` 记录可信级别。`auto-draft` 默认只留在本地 Git 真源，`trial` 是通过默认质量门（`--gate-mode quality`，无需盲测集）或可选盲测回放（`--gate-mode replay`）且未显式指定其他成熟度时的默认自动版本，`verified` 代表已由实测结果（`verified_observations`）、使用遥测晋升或人工确认。开启 `--publish-private`（配合 `--sync-native` 或 `--sync-hermes-home`）后发布并同步到客户端的是 `trial` / `verified` 这类非草稿私有版本，只有再显式加上 `--publish-drafts` 时 `auto-draft` 才一起发布与同步。 |
+| 分级信任 | `catalog/<name>.json` 的 `maturity` 记录可信级别。`auto-draft` 默认只留在本地 Git 真源，`trial` 是通过默认质量门（`--gate-mode quality`，无需盲测集）或可选盲测回放（`--gate-mode replay`）且未显式指定其他成熟度时的默认自动版本，`verified` 代表已由实测结果（`verified_observations`）、负责人确认的偏好修正（`owner_confirmed_preference`）、使用遥测晋升或人工确认。开启 `--publish-private`（配合 `--sync-native` 或 `--sync-hermes-home`）后发布并同步到客户端的是 `trial` / `verified` 这类非草稿私有版本，只有再显式加上 `--publish-drafts` 时 `auto-draft` 才一起发布与同步。 |
 | 原地更新 | 同一名称的新做法走 `skillctl correct` 与 `skillctl alias`。版本递增、名称不变、`catalog` 原地替换，Git 标签保留全部历史，不会为一次修正新建第二个技能包。 |
 | 语义去重 | `skill_governance.duplicate` 只在本地现行版本与 Git 标签一致的托管技能中比较步骤顺序、适用条件、排除条件与验收，并要求另一次模型判断确认。检索分数和相似度都不作为结论。 |
-| 红线拦截 | `skillctl scrub_check` 与自动学习的确定性红线（`AUTO_HOLD` / `HARD`）按规则模式拦截凭据、邮箱、本机绝对路径、高危破坏性命令以及中英文「忽略之前指令 / 跳过审查」类注入文本；同时，学习器在评审提示词中进一步约束模型排除改写运行状态或不可移植的步骤。模型路由只接受显式配置的本机端点或 OpenViking 当前 VLM，不可用时不自行换模型。 |
+| 红线拦截 | `skillctl.scrub_check`（模块函数，非 CLI 子命令）与确定性红线（`skillctl.AUTO_HOLD` / `experience_triage.HARD`）按规则模式拦截凭据、邮箱、主目录/盘符路径（`/Users/`、`/Volumes/`、`/home/`、盘符）、高危破坏性命令以及中英文「忽略之前指令 / 跳过审查」类注入文本；`/tmp/`、`/private/`、`/var/folders/`、`~/` 等临时与私密路径由输入投影（`experience_triage.PATH` / `QUOTED_PATH`）和 Hermes 脱敏器（`hermes_bridge.MACHINE_PATH` / `QUOTED_MACHINE_PATH`）单独识别并脱敏。同时，学习器在评审提示词中进一步约束模型排除改写运行状态或不可移植的步骤。模型路由只接受显式配置的本机端点或 OpenViking 当前 VLM，不可用时不自行换模型。 |
 
-成熟度按证据来源决定：结构化经验草稿（`structured_experience`）与 Hermes 原生回流技能一律从 `auto-draft` 开始，`hub_v3` 的质量门或盲测发布在没有显式指定成熟度时记为 `trial`，带实测观测（`verified_observations`）或由使用遥测晋升的版本记为 `verified`。默认评审是结构质量门（`--gate-mode quality`），闭卷盲测回放仍通过 `--gate-mode replay` 保留为可选评审方式，通过质量门或盲测回放都不等于真实会话已经使用过它。
+成熟度按证据来源决定：结构化经验草稿（`structured_experience`）与 Hermes 原生回流技能一律从 `auto-draft` 开始，`hub_v3` 的质量门或盲测发布在没有显式指定成熟度时记为 `trial`，带实测观测（`verified_observations`）、负责人确认的偏好修正（`owner_confirmed_preference`）或由使用遥测晋升的版本记为 `verified`。默认评审是结构质量门（`--gate-mode quality`），闭卷盲测回放仍通过 `--gate-mode replay` 保留为可选评审方式，通过质量门或盲测回放都不等于真实会话已经使用过它。
 
 ## 3. P1 去耦评审与三端闭环
 

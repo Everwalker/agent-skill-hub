@@ -61,7 +61,7 @@ python3 auto_learn.py \
 
 ## 已验证和未验证
 
-`auto-draft`（含结构化经验草稿与 Hermes 原生回流技能）默认只进入本地 Git 真源，不发布也不三端同步；只有被使用遥测晋升为 `verified`，或操作员显式开启发布（如 `--publish-private`，发布草稿需 `--publish-drafts`）后，才会进入私有库与原生目录。经验不足时只保留本机草稿，不自动同步。用 `python3 auto_learn.py --queue-status` 可以查看分类和待评测数量。默认仅发布并同步非草稿的私有版本（除非显式加上 `--publish-drafts`）；某个客户端有同名的非托管技能时不覆盖，其余客户端继续同步。
+`auto-draft`（含结构化经验草稿与 Hermes 原生回流技能）默认只进入本地 Git 真源，不发布也不三端同步；只有被使用遥测晋升为 `verified`，或操作员显式开启发布（如 `--publish-private`）后，才会进入私有库与原生目录。经验不足时只保留本机草稿，不自动同步。用 `python3 auto_learn.py --queue-status` 可以查看分类和待评测数量。自动管线（`auto_learn.py`、`hermes_bridge.py`、`skillctl hermes-ingest`）默认仅发布并同步非草稿的私有版本，草稿要一起发布还需显式加上 `--publish-drafts`；手工 `python3 skillctl ov-release SKILL --tag TAG --apply` 发布指定的 Git 标签本身，不受这条草稿限制。某个客户端有同名的非托管技能时不覆盖，其余客户端继续同步。
 
 隔离测试已覆盖自动提炼、独立回放、私有发布与三端落盘；Hermes 原生目录和读取工具能发现新技能，测试中的新任务无需点名即可选中并应用。**文件同步成功不等于真实会话已经使用。** 真实日常会话产生、发布并再次使用的完整记录仍需单独验收。
 

@@ -24,7 +24,7 @@
 ## 评测与存储边界
 
 - 只扫描上线后修改、归属当前账号的私有经验文件；旧文件若被新会话更新，可能成为新输入。后台把发现的任务和扫描位置一起保存，后续轮询分批继续；同时复查目录开头并循环对账，不依赖递归列表严格按时间排序。
-- 默认闸门是 `--gate-mode quality`：先做确定性的格式、触发条件与安全红线检查（`SKILL.md` 包格式、描述长度、`applies_when` 与 `does_not_apply` 条件、具体步骤、验收，外加 `scrub_check` 与 `AUTO_HOLD`/`HARD` 红线），再由一次独立模型调用复核触发条件与步骤是否连贯，该模式不生成盲测集。显式改用 `--gate-mode replay` 时才做闭卷对照：用正向、边界和负向用例比较无技能、旧版和候选，用例由另一轮调用只从经验生成，测试生成器不读取候选，更新时保留核心正向、边界和全部负向用例，其余回归用例按最近使用的窗口滚动，旧用例仍留在 Git 历史。没有显式指定成熟度时，自动生成的新版本记为 `trial`（评测等级 L1），结构化经验草稿与 Hermes 原生回流记为 `auto-draft`，只有带实测观测（`verified_observations`）或由使用遥测晋升的版本记为 `verified`。评测通过不代表已通过真实工具执行或宿主任务验收。安全和质量检查不等于完整隐私保证。
+- `auto_learn.py` 的默认闸门是 `--gate-mode quality`：先做确定性的格式、触发条件与安全红线检查（`SKILL.md` 包格式、描述长度、`applies_when` 与 `does_not_apply` 条件、具体步骤、验收，外加 `scrub_check` 与 `AUTO_HOLD`/`HARD` 红线），再由 `auto_learn.py` 接入的一次独立模型调用复核触发条件与步骤是否连贯，该模式不生成盲测集。`hub_v3.evaluate_quality` 自身的模型复核回调是可缺省的可选参数，因此 `skillctl drain` 仍默认 `--gate-mode replay`。显式改用 `--gate-mode replay` 时才做闭卷对照：用正向、边界和负向用例比较无技能、旧版和候选，用例由另一轮调用只从经验生成，测试生成器不读取候选，更新时保留核心正向、边界和全部负向用例，其余回归用例按最近使用的窗口滚动，旧用例仍留在 Git 历史。在 `auto_learn.py` 下，带实测观测（`verified_observations`）、负责人确认的偏好修正（`owner_confirmed_preference`）、由使用遥测晋升或经人工批准的候选记为 `verified`；结构化经验草稿（`structured_experience`）与 Hermes 原生回流一律从 `auto-draft` 开始；其余没有显式指定成熟度的自动发布新版本记为 `trial`（评测等级 L1）。评测通过不代表已通过真实工具执行或宿主任务验收。安全和质量检查不等于完整隐私保证。
 - 经验正文不进运行库 Git，也不写入日志。运行库会保存产出的技能和合成测试用例；不要把运行库自动推送到源码仓库。跟随模式使用云 VLM 时，模型调用不是离线的。
 - 自动发布只面向 `learned-*` 私有技能。远端版本与本机记录不符时不覆盖。OpenViking 不提供原子的比对后替换；同一技能只保留一个发布进程。
 - GitHub Actions 只有[模板](../tooling/validate-workflow.yml)，仓库未启用自动发布。
@@ -70,7 +70,7 @@ python3 skillctl ov-release SKILL --scope private \
 在私有发布的常驻命令中加上 `--sync-hermes-home "$HOME/.hermes"`，指定一个现有配置。
 `--sync-hermes-home` 本身只做单向落盘：同步这份运行库中通过评测、且已经从 OpenViking 私有库读回
 确认的版本到 Hermes 原生目录，不会上传 Hermes 的本地技能，不会移除已有副本，也不会覆盖同名的未托管
-技能或手工改过的副本。要把 Hermes 本地技能吸进 Git 真源，需显式运行 `hermes_bridge.py` 或 `skillctl hermes-ingest`。
+技能或手工改过的副本。要把 Hermes 本地技能吸进 Git 真源，可显式运行 `hermes_bridge.py` 或 `skillctl hermes-ingest`，两者默认只预览，加 `--apply` 才写入；也可以在自动学习常驻命令中加 `--ingest-hermes-home 目录`，它在每轮自动周期内以 `apply=True` 直接执行回流，发布与草稿范围仍分别受 `--publish-private` 与 `--publish-drafts` 约束。
 远端发布或 Hermes 写入失败时，后台会在下轮重新核对。先在 Hermes 新会话验证技能可发现。
 
 
