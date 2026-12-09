@@ -21,7 +21,9 @@ MAX_LOG_BYTES=16*1024*1024
 MAX_LINE_BYTES=200_000
 HOSTS=("codex","hermes","antigravity")
 MANAGED=re.compile(r"learned-[a-z0-9]+(?:-[a-z0-9]+)*\Z")
-REVIEWERS=("automatic-heldout-v1","hermes-bridge-v1")
+# The same automated reviewers auto_learn and the hub write into the catalog, so their releases are
+# the ones this hub is responsible for tracking.
+REVIEWERS=("automatic-heldout-v1","automatic-quality-gate-v1","hermes-bridge-v1")
 COLUMNS={"codex":"codex_loads","hermes":"hermes_loads","antigravity":"antigravity_loads"}
 DEFAULT_LOGS={"codex":".codex/sessions","hermes":".hermes/sessions","antigravity":".gemini/antigravity/brain"}
 OUTPUT_TYPES=("function_call_output","custom_tool_call_output","tool_result","tool_call_output")
@@ -29,9 +31,16 @@ OUTPUT_TYPES=("function_call_output","custom_tool_call_output","tool_result","to
 # the hub itself manages; an unrelated copy of the same file never counts.
 SKILL_NAME=r"[a-z0-9]+(?:-[a-z0-9]+)*"
 VIKING_SKILL=re.compile(r"viking://(?:~|user/[^/\s\"]+)/skills/("+SKILL_NAME+r")/SKILL\.md")
-AGENTS_SKILL=re.compile(r"\.agents/skills/("+SKILL_NAME+r")/SKILL\.md")
-HERMES_SKILL=re.compile(r"\.hermes/skills/(?:[^/\s\"]+/)*("+SKILL_NAME+r")/SKILL\.md")
-ANTIGRAVITY_SKILL=re.compile(r"\.gemini/config/skills/("+SKILL_NAME+r")/SKILL\.md")
+# Every managed install root sits directly under a home directory, so the path must start there.
+# A copy of the same file under /tmp or another scratch directory is never credited as a load.
+AGENTS_SKILL=re.compile(r"(?:^|[\s\"'=])(?:~|/(?:Users|home|root)(?:/[^/\s\"]+)?)/\.agents/skills/("+SKILL_NAME+r")/SKILL\.md")
+HERMES_SKILL=re.compile(r"(?:^|[\s\"'=])(?:~|/(?:Users|home|root)(?:/[^/\s\"]+)?)/\.hermes/skills/(?:[^/\s\"]+/)*("+SKILL_NAME+r")/SKILL\.md")
+ANTIGRAVITY_SKILL=re.compile(r"(?:^|[\s\"'=])(?:~|/(?:Users|home|root)(?:/[^/\s\"]+)?)/\.gemini/config/skills/("+SKILL_NAME+r")/SKILL\.md")
+# Naming a path is not loading a skill. A shell-shaped call only counts when it runs a command
+# that reads a file, so echo, printf, ls or stat of the managed SKILL.md never credits a load,
+# and any other tool has to be a reader.
+SHELL_TOOLS=("exec","exec_command","terminal","shell","shell_command")
+READ_COMMAND=re.compile(r"\b(?:cat|head|tail|sed|nl|awk|bat|less|more|grep|rg)\b")
 
 def registry():
     import auto_learn as learn
@@ -148,9 +157,30 @@ def confirmed_calls(rows):
         output=payload.get("output")
         failed=(payload.get("is_error") is True or payload.get("isError") is True
                 or bool(payload.get("error")) or payload.get("exit_code") not in (None,0)
-                or (isinstance(output,str) and re.match(r"(?i)\s*(?:error|failed|exception)\b",output)))
+                or output_reports_failure(output))
         seen[call]=seen.get(call,True) and not failed
     return seen
+
+def output_reports_failure(output):
+    """True when the tool body itself says the call failed, as text or as a JSON object.
+
+    A host that only marks the envelope as successful still writes its own failure into the
+    output, so {"ok": false}, "Exit code: 1" and an "error:" first line all cancel the load.
+    """
+    if isinstance(output,str):
+        if (re.search(r"(?:Exit code|Process exited with code):?[ \t]*[1-9]",output)
+                or re.match(r"(?i)\s*(?:error|failed|exception)\b",output)):
+            return True
+        try:
+            output=json.loads(output)
+        except ValueError:
+            return False
+    if isinstance(output,dict):
+        return (output.get("ok") is False or output.get("success") is False
+                or output.get("is_error") is True or output.get("isError") is True
+                or bool(output.get("error")) or output.get("status") in ("error","failed")
+                or output.get("exit_code") not in (None,0))
+    return False
 
 def canonical_hits(text,managed,*patterns):
     """Managed skill names whose canonical managed SKILL.md path appears in the text."""
@@ -166,6 +196,12 @@ def load_hits(path,managed,detect):
     for name,row in detect(rows,managed):
         hits.setdefault(name,observed_at(row,path))
     return hits
+
+def call_reads_a_file(name,text):
+    """True when the call really opens a file instead of naming one in passing."""
+    if name in SHELL_TOOLS:
+        return READ_COMMAND.search(text) is not None
+    return isinstance(name,str) and (name in ("read_file","view_file") or name.endswith("read"))
 
 def codex_load(rows,managed):
     """(skill, event) pairs for skills an official Codex rollout shows read successfully."""
@@ -188,11 +224,13 @@ def codex_load(rows,managed):
             if isinstance(call,str) and confirmed.get(call):
                 text=json.dumps([payload.get("arguments",""),payload.get("input","")],
                                 ensure_ascii=False)
-                hits += [(x,event) for x in canonical_hits(text,managed,
-                                                           AGENTS_SKILL,VIKING_SKILL)]
+                if call_reads_a_file(payload.get("name"),text):
+                    hits += [(x,event) for x in canonical_hits(text,managed,
+                                                               AGENTS_SKILL,VIKING_SKILL)]
         elif kind=="command_execution" and payload.get("exit_code")==0:
             command=str(payload.get("command",""))
-            hits += [(x,event) for x in canonical_hits(command,managed,AGENTS_SKILL)]
+            if READ_COMMAND.search(command) is not None:
+                hits += [(x,event) for x in canonical_hits(command,managed,AGENTS_SKILL)]
     return hits
 
 def hermes_load(rows,managed):

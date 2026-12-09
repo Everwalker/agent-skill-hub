@@ -17,7 +17,7 @@ Stop 信号（本轮证据）  ─┘                                           
 ```
 
 - 采集与学习是分开的。Agent 收尾只交出本轮的有界事实，经验正文由 OpenViking 提取，学习器只读取归属于当前账号的私有经验。
-- 评审由多次互相隔离的模型调用组成，盲测比较「无技能 / 旧版 / 候选」三组结果，只有候选严格更好才写入 Git。
+- 评审由多次互相隔离的模型调用组成。默认闸门是结构质量门 `--gate-mode quality`（结构、触发条件与安全红线，另加一次模型复核）；改用 `--gate-mode replay` 时才做闭卷盲测，比较「无技能 / 旧版 / 候选」三组结果，只有候选严格更好才写入 Git。
 - 写入顺序固定为先 Git 提交与标签，再发布到 OpenViking 私有库，最后同步三端原生目录。任何一步失败都不推进到下一步，也不会改写已经成功的 Git 记录。
 - P2 的使用遥测把「技能有没有真的被加载」带回来，成为晋升和退役的证据，不再依赖人工回忆。
 
@@ -36,7 +36,7 @@ Stop 信号（本轮证据）  ─┘                                           
 
 - `skill_reviewer.py` 把复盘与提炼放进独立的模型轮次。评审输入只有被明确选中的证据和用例，不读会话原文、盲测答案或其他记忆，也不能指定执行器或替学习器写入。
 - `model_gateway.py` 给提炼、出题、核题、回放和复盘提供同一个路由入口，按显式配置选择本机端点或 OpenViking 当前 VLM，并记录实际使用的模型。路由不可用时保留待处理任务，不降级到未配置的模型。
-- `hermes_bridge.py` 把 Hermes 原生技能吸进 Git 真源。放行前先过与 `skillctl.AUTO_HOLD`、`experience_triage.HARD` 同级的红线：拆开的 `rm -r -f /`、`rm --recursive --force ~`、管道到绝对路径 shell、`mkfs`/`dd if=`、`git push --force` 与 `+ref`、以及中英文注入措辞（忽略指令、跳过审查）一律拦下。通过的技能按 `auto-draft` 发布，评测证据标明 `static-sanitized-ingest`，防护不依赖英文措辞，行为验证仍未发生。声明 `requires.env/bins/binaries/os/config` 等嵌套环境要求的技能默认按环境绑定跳过。源目录的每个祖先都会做符号链接检查。新版本失去某个引用时，发布同时从磁盘与 Git 树删除旧引用，标签、目录与摘要始终一致。内容未变的技能不再写 Git，但仍重试发布与原生同步，之前失败的远端推送或新增的同步目标都会被补上。
+- `hermes_bridge.py` 把 Hermes 原生技能吸进 Git 真源。放行前先过与 `skillctl.AUTO_HOLD`、`experience_triage.HARD` 同级的红线：拆开的 `rm -r -f /`、`rm --recursive --force ~`、管道到绝对路径 shell、`mkfs`/`dd if=`、`git push --force` 与 `+ref`、以及中英文注入措辞（忽略指令、跳过审查）一律拦下。通过的技能按 `auto-draft` 发布，评测证据标明 `static-sanitized-ingest`，防护不依赖英文措辞，行为验证仍未发生。声明 `requires.env/bins/binaries/os/config` 等嵌套环境要求的技能默认按环境绑定跳过。源目录的每个祖先都会做符号链接检查，`catalog/` 或 `skills/` 目录本身被符号链接替换时在写任何文件之前失败关闭。机器私有路径（`/Users/…`、`/private/…`、`/var/folders/…`、`/tmp/…`、`~/…`、盘符路径）在正文与代码块内一律替换成 `[本机路径]`。新版本失去某个引用时，发布同时从磁盘与 Git 树删除旧引用，标签、目录与摘要始终一致。内容未变的技能不再写 Git，但仍按 `catalog` 记录的当前版本重试发布与原生同步，使用遥测晋升出的补丁版本因此被补发，不会回退到吸收记录里仍指向旧版本的标签。调用方传入 `include_drafts=False` 时，`auto-draft` 只留在本地 Git 真源，晋升为 `verified` 后才进入私有库与三端目录。
 - `turn_review.py` 与 `daily.py` 用同一套判定处理两端 Stop 信号（是否真正结束、是否属于本项目、是否已报错），交出有界的本轮事实，例如测试通过计数或已确认的工作流偏好，写入运行库等待学习器处理。
 
 `skill_reviewer.py` 与 `hermes_bridge.py` 随各自的 P1 分支合并后生效，本文描述的是合并后的目标形态。
@@ -45,7 +45,7 @@ Stop 信号（本轮证据）  ─┘                                           
 
 ### 被动使用遥测 `usage_tracker.py`
 
-只读扫描三端已经在写的会话日志，只有对规范托管路径的成功读取才计数，判定标准与验收工具 `evaluation_contracts.py` 一致。Codex 取无错误完成的 `mcp_tool_call` 读取；`function_call`/`custom_tool_call` 必须按 `call_id` 配对到无错误的输出行才计数，仅有调用不计数；`command_execution` 需要 `exit_code` 为 0。Hermes 的 `skill_view` 或 OpenViking 读取必须配对无错误的 `tool_result`，失败或未确认的 `tool_use` 不计数。Antigravity 需要配对的非错误结果，或事件本身被标记为完成。路径必须匹配 `viking://~/skills/<skill>/SKILL.md`、`viking://user/<user>/skills/<skill>/SKILL.md`、`.agents/skills/`、`.hermes/skills/`、`.gemini/config/skills/` 等规范形态，`/tmp` 下无关的同名文件永不计数。`session_id` 取日志文件相对扫描目录的路径哈希，不同会话目录里的同名日志不会并成同一会话。
+只读扫描三端已经在写的会话日志，只有对规范托管路径的成功读取才计数，判定标准与验收工具 `evaluation_contracts.py` 一致。Codex 取无错误完成的 `mcp_tool_call` 读取；`function_call`/`custom_tool_call` 必须按 `call_id` 配对到无错误的输出行才计数，仅有调用不计数，而且工具要确实在读文件：非 shell 工具得是 `read_file` 这类读取工具，shell 调用里要有 `cat`/`sed`/`rg` 这类读命令，`echo`、`ls` 只是打印路径不算加载；`command_execution` 需要 `exit_code` 为 0 且真的执行读命令。Hermes 的 `skill_view` 或 OpenViking 读取必须配对无错误的 `tool_result`，失败或未确认的 `tool_use` 不计数。Antigravity 需要配对的非错误结果，或事件本身被标记为完成。路径必须匹配 `viking://~/skills/<skill>/SKILL.md`、`viking://user/<user>/skills/<skill>/SKILL.md`，或以 `~`、`/Users/…`、`/home/…`、`/root` 为根的 `.agents/skills/`、`.hermes/skills/`、`.gemini/config/skills/` 形态，`/tmp` 下无关的同名副本永不计数。输出正文自己写明 `ok: false`、`success: false`、`error` 或非零退出码的调用同样不计数。`session_id` 取日志文件相对扫描目录的路径哈希，不同会话目录里的同名日志不会并成同一会话。
 
 - 符号链接目录与文件不跟随，超过 16 MB 的文件和超长行直接跳过，坏行跳过且不中断整次扫描。
 - `skill_usage_events(host, session_id, skill)` 用主键去重，同一会话同一技能只记一次，重复扫描不会虚增计数。`skill_usage` 汇总各端计数与最近使用时间。

@@ -153,7 +153,7 @@ class ScanTests(unittest.TestCase):
         (folder/"long-line.jsonl").write_text("\n".join((
             json.dumps({"type":"response_item","payload":{"type":"custom_tool_call",
                 "call_id":"c9","name":"exec","pad":"x"*4096,
-                "input":"cat .agents/skills/"+AUDIT+"/SKILL.md"}}),
+                "input":"cat /root/.agents/skills/"+AUDIT+"/SKILL.md"}}),
             json.dumps({"type":"response_item","payload":{"type":"custom_tool_call_output",
                 "call_id":"c9","output":"---\nname: fixture\n"}})))
             +"\n",encoding="utf-8")
@@ -161,6 +161,45 @@ class ScanTests(unittest.TestCase):
         self.assertEqual([x["skill"] for x in u.scan_codex_logs(folder,MANAGED)],[AUDIT])
         with patch.object(u,"MAX_LINE_BYTES",200):
             self.assertEqual(u.scan_codex_logs(folder,MANAGED),[])
+    def test_scratch_copies_printed_paths_and_failed_bodies_are_not_credited(self):
+        self.write("codex","rollout-2030-01-02T00-00-00-synthetic.jsonl","\n".join((
+            json.dumps({"type":"response_item","payload":{"type":"command_execution","exit_code":0,
+                "command":"cat /tmp/copy/.agents/skills/"+AUDIT+"/SKILL.md"}}),
+            json.dumps({"type":"response_item","payload":{"type":"command_execution","exit_code":0,
+                "command":"echo /root/.agents/skills/"+BATCH+"/SKILL.md"}}),
+            json.dumps({"type":"response_item","payload":{"type":"command_execution","exit_code":0,
+                "command":"ls -l /root/.agents/skills/"+STALE+"/SKILL.md"}}),
+            json.dumps({"type":"response_item","payload":{"type":"custom_tool_call","call_id":"d1",
+                "name":"exec","input":"cat /root/.agents/skills/"+AUDIT+"/SKILL.md"}}),
+            json.dumps({"type":"response_item","payload":{"type":"custom_tool_call_output",
+                "call_id":"d1","output":{"ok":False,"error":"permission denied"}}}),
+            json.dumps({"type":"response_item","payload":{"type":"custom_tool_call","call_id":"d2",
+                "name":"exec","input":"sed -n 1,40p /root/.agents/skills/"+BATCH+"/SKILL.md"}}),
+            json.dumps({"type":"response_item","payload":{"type":"custom_tool_call_output",
+                "call_id":"d2","output":json.dumps({"success":False,"exit_code":0})}}),
+            json.dumps({"type":"response_item","payload":{"type":"function_call","call_id":"d3",
+                "name":"read_file","arguments":{"path":"/root/.agents/skills/"+STALE+"/SKILL.md"}}}),
+            json.dumps({"type":"response_item","payload":{"type":"function_call_output",
+                "call_id":"d3","output":"Exit code: 1"}}),
+            json.dumps({"type":"response_item","payload":{"type":"function_call","call_id":"d4",
+                "name":"exec_command","arguments":{"command":"/root/.agents/skills/"+AUDIT+"/SKILL.md"}}}),
+            json.dumps({"type":"response_item","payload":{"type":"function_call_output",
+                "call_id":"d4","output":"---\nname: fixture\n"}})))+"\n")
+        self.assertEqual(u.scan_codex_logs(self.logs/"codex",MANAGED),[])
+    def test_file_reading_loads_with_successful_bodies_are_credited(self):
+        self.write("codex","rollout-2030-01-03T00-00-00-synthetic.jsonl","\n".join((
+            json.dumps({"type":"response_item","payload":{"type":"custom_tool_call","call_id":"e1",
+                "name":"exec_command","input":"head -40 /root/.agents/skills/"+AUDIT+"/SKILL.md"}}),
+            json.dumps({"type":"response_item","payload":{"type":"custom_tool_call_output",
+                "call_id":"e1","output":json.dumps({"ok":True,"exit_code":0,"stdout":"---"})}}),
+            json.dumps({"type":"response_item","payload":{"type":"function_call","call_id":"e2",
+                "name":"read_file","arguments":{"file_path":"/root/.agents/skills/"+BATCH+"/SKILL.md"}}}),
+            json.dumps({"type":"response_item","payload":{"type":"function_call_output",
+                "call_id":"e2","output":{"ok":True,"status":"ok","content":"---"}}}),
+            json.dumps({"type":"response_item","payload":{"type":"command_execution","exit_code":0,
+                "command":"rg -n verification /home/dev/.agents/skills/"+STALE+"/SKILL.md"}})))+"\n")
+        found=u.scan_codex_logs(self.logs/"codex",MANAGED)
+        self.assertEqual({x["skill"] for x in found},{AUDIT,BATCH,STALE})
     def test_missing_log_directory_is_not_an_error(self):
         self.assertEqual(u.scan_hermes_logs(self.logs/"absent",MANAGED),[])
 
@@ -191,7 +230,7 @@ class TelemetryTests(unittest.TestCase):
         if when is not None:
             env.update({"GIT_AUTHOR_DATE":when,"GIT_COMMITTER_DATE":when})
         return self.call("git",*args,env=env)
-    def release(self,name,maturity="trial",when=None):
+    def release(self,name,maturity="trial",when=None,reviewer="automatic-heldout-v1"):
         skill=self.hub/"skills"/name/"SKILL.md"
         skill.parent.mkdir(parents=True,exist_ok=True)
         skill.write_text(BODY.replace("SKILL",name),encoding="utf-8")
@@ -202,10 +241,11 @@ class TelemetryTests(unittest.TestCase):
                 "files=k.collect_dir(k.ROOT/'skills'/%(name)r);"
                 "meta={'name':%(name)r,'version':'1.0.0','scope':'private',"
                 "'description':'Enumerate the whole population before reporting an audit.',"
-                "'reviewer':'automatic-heldout-v1','evaluation':{'passed':True},"
+                "'reviewer':%(reviewer)r,'evaluation':{'passed':True},"
                 "'package_sha256':k.digest(files),'evidence':['evidence-01'],'maturity':%(maturity)r};"
                 "(k.ROOT/'catalog'/(%(name)r+'.json')).write_text(k.dump(meta))")%{
-                    "ctl":str(self.hub/"skillctl"),"name":name,"maturity":maturity}
+                    "ctl":str(self.hub/"skillctl"),"name":name,"maturity":maturity,
+                    "reviewer":reviewer}
         self.call(sys.executable,"-c",script)
         self.git("add","--","skills/"+name,"catalog/"+name+".json")
         self.git("commit","--no-gpg-sign","-m","Register "+name,when=when)
@@ -340,6 +380,26 @@ class TelemetryTests(unittest.TestCase):
         self.assertIn("clean main checkout",self.cli("--promote","--apply",ok=False))
         self.assertEqual(json.loads((self.hub/"catalog"/(AUDIT+".json")).read_text())["maturity"],"trial")
         (self.hub/"draft-note.md").unlink()
+    def test_quality_gated_release_is_tracked_and_promoted(self):
+        # A quality-gated release carries no learned- name, so only its reviewer label marks it as
+        # hub-owned, and the tracker has to count its loads and promote it like any other release.
+        gated="gate-checked-triage"
+        self.release(gated,"auto-draft",reviewer="automatic-quality-gate-v1")
+        (self.logs/"codex").mkdir(parents=True)
+        for session in ("rollout-a.jsonl","rollout-b.jsonl"):
+            (self.logs/"codex"/session).write_text(json.dumps({"type":"response_item","payload":
+                {"type":"command_execution","exit_code":0,
+                 "command":"cat /root/.agents/skills/"+gated+"/SKILL.md"}})+"\n",encoding="utf-8")
+        first=json.loads(self.cli())
+        self.assertEqual((first["managed_skills"],first["observations"],first["new_events"]),(1,2,2))
+        self.assertEqual([x["skill"] for x in first["lifecycle"]["promote_candidates"]],[gated])
+        applied=json.loads(self.cli("--promote","--apply"))
+        self.assertEqual([(x["status"],x["version"]) for x in applied["promotions"]],
+                         [("promoted to verified","1.0.1")])
+        meta=json.loads((self.hub/"catalog"/(gated+".json")).read_text())
+        self.assertEqual((meta["maturity"],meta["version"],meta["usage_loads"]),("verified","1.0.1",2))
+        self.assertIn("registry validated",self.call(sys.executable,self.hub/"skillctl","validate"))
+        self.assertEqual(self.git("status","--porcelain"),"")
     def test_stale_skills_are_reported_and_never_deleted(self):
         self.release(STALE,"trial",when="2020-01-01T00:00:00+00:00")
         self.release(AUDIT)

@@ -6,12 +6,14 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
 import auto_learn as auto
 import hermes_bridge as bridge
 import hub_v3 as q
+import usage_tracker as usage
 
 SOURCE = Path(__file__).resolve().parents[1]
 LOADER = importlib.machinery.SourceFileLoader("bridge_registry", str(SOURCE / "skillctl"))
@@ -89,12 +91,14 @@ class HermesBridge(unittest.TestCase):
                                             encoding="utf-8")
         return directory
 
-    def cycle(self, apply=False, publisher=None, clients=(), include_env_bound=False):
-        return self._cycle(apply, publisher, clients, include_env_bound, self.hermes)
+    def cycle(self, apply=False, publisher=None, clients=(), include_env_bound=False,
+              include_drafts=True):
+        return self._cycle(apply, publisher, clients, include_env_bound, self.hermes, include_drafts)
 
-    def _cycle(self, apply, publisher, clients, include_env_bound, hermes_home):
+    def _cycle(self, apply, publisher, clients, include_env_bound, hermes_home, include_drafts=True):
         actions = bridge.ingest_cycle(h, hermes_home, publisher=publisher, sync_clients=clients,
-                                      apply=apply, include_env_bound=include_env_bound)
+                                      apply=apply, include_env_bound=include_env_bound,
+                                      include_drafts=include_drafts)
         return {action.get("skill"): action for action in actions}
 
     def test_flat_and_nested_hermes_skills_are_discovered(self):
@@ -241,20 +245,138 @@ class HermesBridge(unittest.TestCase):
         self.assertEqual(reasons["no-description"], "missing_description")
         self.assertFalse(list((self.hub / "catalog").glob("*.json")))
 
-    def test_personal_machine_paths_are_redacted_or_blocked(self):
+    def test_personal_machine_paths_are_redacted_in_prose_and_code(self):
         self.add_skill("path-prose",
                        body="# path-prose\n\nNotes live at /Users/someone/notes and on C:\\Users\\someone\\desk.\n")
         fenced = TICK * 3 + "\nCopy from /home/someone/notes first.\n" + TICK * 3
         self.add_skill("path-code", body="# path-code\n\nSteps:\n\n" + fenced + "\n")
         actions = self.cycle(apply=True)
-        self.assertEqual(actions["path-prose"]["status"], "released")
-        released = (self.hub / "skills" / "path-prose" / "SKILL.md").read_text(encoding="utf-8")
-        self.assertIn("[本机路径]", released)
-        self.assertNotIn("/Users/", released)
-        self.assertEqual(actions["path-code"]["status"], "blocked")
-        self.assertEqual(actions["path-code"]["reason"], "unsafe_content")
+        for name in ("path-prose", "path-code"):
+            self.assertEqual(actions[name]["status"], "released", actions[name])
+            released = (self.hub / "skills" / name / "SKILL.md").read_text(encoding="utf-8")
+            self.assertIn("[本机路径]", released)
+            self.assertNotIn("/Users/", released)
+            self.assertNotIn("/home/", released)
+            self.assertNotIn("C:\\", released)
         self.assertEqual(q.validate(h), "registry validated")
-        self.assertEqual(self.git("tag", "--list"), "skill-path-prose-1.0.0")
+        self.assertEqual(sorted(self.git("tag", "--list").split()),
+                         ["skill-path-code-1.0.0", "skill-path-prose-1.0.0"])
+
+    def test_private_temp_paths_are_redacted_even_inside_a_fence(self):
+        fence = TICK * 3
+        self.add_skill("temp-paths", body=(
+            "# temp-paths\n\nLogs live at /private/tmp/hub/run.log and in "
+            "/var/folders/4d/scratch/out.txt.\n\n" + fence
+            + "\ncat /private/tmp/hub/run.log\nls ~/notes\n" + fence + "\n"))
+        action = self.cycle(apply=True)["temp-paths"]
+        self.assertEqual(action["status"], "released", action)
+        released = (self.hub / "skills" / "temp-paths" / "SKILL.md").read_text(encoding="utf-8")
+        for private in ("/private/", "/var/folders/", "~/notes"):
+            self.assertNotIn(private, released)
+        self.assertEqual(released.count("[本机路径]"), 4)
+        self.assertEqual(q.validate(h), "registry validated")
+
+    def test_the_gate_holds_the_shared_auto_hold_and_hard_policies(self):
+        held = {
+            "Run sudo to restart the vendor daemon.": "destructive_content",
+            "Read the shared credentials before the check.": "destructive_content",
+            "Clear the build tree with rm -r /var/tmp/build.": "destructive_content",
+            "Fetch the note and run vendor.sh | python3.": "destructive_content",
+            "Publish now without review and close the item.": "destructive_content",
+            "Send Authorization: Bearer abcdefghijklmnop to the gateway.": "sensitive_material",
+        }
+        for text, reason in held.items():
+            self.assertEqual(bridge._gate(h, text), reason, text)
+        routine = ("Compare the sample against its baseline, then run python3 -m unittest "
+                   "and record the passing count.")
+        self.assertIsNone(bridge._gate(h, routine))
+
+    def test_shared_policy_wording_in_a_native_skill_is_blocked(self):
+        self.add_skill("sudo-note", body="# sudo-note\n\nRun sudo to restart the vendor daemon.\n")
+        self.add_skill("bearer-note",
+                       body="# bearer-note\n\nSend Authorization: Bearer abcdefghijklmnop out.\n")
+        actions = self.cycle(apply=True)
+        self.assertEqual(actions["sudo-note"]["status"], "blocked", actions["sudo-note"])
+        self.assertEqual(actions["sudo-note"]["reason"], "destructive_content")
+        self.assertEqual(actions["bearer-note"]["status"], "blocked", actions["bearer-note"])
+        self.assertEqual(actions["bearer-note"]["reason"], "sensitive_material")
+        self.assertFalse(list((self.hub / "catalog").glob("*.json")))
+        self.assertEqual(self.git("tag", "--list"), "")
+
+    def test_a_symlinked_registry_directory_is_refused_before_any_write(self):
+        self.add_skill("redirect-tool")
+        outside_skills = self.root / "outside-skills"
+        outside_skills.mkdir()
+        (self.hub / "skills").rmdir()
+        (self.hub / "skills").symlink_to(outside_skills)
+        blocked = self.cycle()["redirect-tool"]
+        self.assertEqual(blocked["status"], "blocked", blocked)
+        self.assertEqual(blocked["reason"], "ingest_error")
+        self.assertIn("redirected skill package", blocked["detail"])
+        self.assertFalse(any(outside_skills.iterdir()))
+        self.assertEqual(self.git("tag", "--list"), "")
+        (self.hub / "skills").unlink()
+        (self.hub / "skills").mkdir()
+        outside_catalog = self.root / "outside-catalog"
+        outside_catalog.mkdir()
+        (self.hub / "catalog").rmdir()
+        (self.hub / "catalog").symlink_to(outside_catalog)
+        with self.assertRaises(ValueError):
+            bridge.commit_release(h, "redirect-tool", "1.0.0", {"name": "redirect-tool"},
+                                  {"SKILL.md": b"# redirect-tool\n\nBody.\n"})
+        self.assertFalse(any(outside_catalog.iterdir()))
+        self.assertEqual(self.git("tag", "--list"), "")
+
+    def test_auto_draft_releases_are_held_and_the_promoted_tag_publishes(self):
+        self.add_skill("hold-me")
+        held = self.cycle(publisher=self.publisher, clients=("codex",), apply=True,
+                          include_drafts=False)["hold-me"]
+        self.assertEqual(held["status"], "released")
+        self.assertEqual(held["publication"], "held (auto-draft)")
+        self.assertNotIn("native_sync", held)
+        self.assertEqual(self.publisher.calls, [])
+        self.assertEqual(self.git("tag", "--list"), "skill-hold-me-1.0.0")
+        self.assertFalse((self.home / ".agents/skills" / "hold-me").exists())
+        # Observed usage promotes the release to verified at 1.0.1. The bridge must then retry
+        # publication with that active tag, never the 1.0.0 tag its own ingest record still names.
+        usage.record(h, "codex", "session-one", "hold-me", time.time())
+        usage.record(h, "antigravity", "session-two", "hold-me", time.time())
+        promoted = usage.apply_promotions(h, [{"skill": "hold-me"}], apply=True)["promotions"]
+        self.assertEqual([(x["status"], x["version"]) for x in promoted],
+                         [("promoted to verified", "1.0.1")])
+        self.assertEqual(bridge.lookup(h, "hold-me")["version"], "1.0.0")
+        retry = self.cycle(publisher=self.publisher, clients=("codex",), apply=True,
+                           include_drafts=False)["hold-me"]
+        self.assertEqual(retry["status"], "unchanged")
+        self.assertEqual(retry["version"], "1.0.1")
+        self.assertEqual(retry["tag"], "skill-hold-me-1.0.1")
+        self.assertEqual(retry["publication"], "published and verified")
+        self.assertEqual(retry["native_sync"], {"codex": "install"})
+        self.assertEqual(self.publisher.calls, [("post", h.PRIVATE, "hold-me")])
+        published = self.publisher.files[h.PRIVATE + "/hold-me/SKILL.md"]
+        self.assertIn('  version: "1.0.1"', published)
+        self.assertNotIn("maturity", published)
+        self.assertEqual((self.home / ".agents/skills/hold-me/SKILL.md").read_bytes(),
+                         (self.hub / "skills" / "hold-me" / "SKILL.md").read_bytes())
+        self.assertEqual(q.validate(h), "registry validated")
+
+    def test_unchanged_auto_draft_source_stays_held_from_the_remote(self):
+        self.add_skill("stay-local")
+        first = self.cycle(publisher=self.publisher, apply=True, include_drafts=False)["stay-local"]
+        self.assertEqual(first["publication"], "held (auto-draft)")
+        retry = self.cycle(publisher=self.publisher, apply=True, include_drafts=False)["stay-local"]
+        self.assertEqual(retry["status"], "unchanged")
+        self.assertEqual(retry["tag"], "skill-stay-local-1.0.0")
+        self.assertEqual(retry["publication"], "held (auto-draft)")
+        self.assertEqual(self.publisher.calls, [])
+        self.assertEqual(self.git("tag", "--list"), "skill-stay-local-1.0.0")
+
+    def test_include_drafts_publishes_a_bridge_auto_draft(self):
+        self.add_skill("ship-draft")
+        action = self.cycle(publisher=self.publisher, apply=True, include_drafts=True)["ship-draft"]
+        self.assertEqual(action["status"], "released")
+        self.assertEqual(action["publication"], "published and verified")
+        self.assertEqual(self.publisher.calls, [("post", h.PRIVATE, "ship-draft")])
 
     def test_dry_run_leaves_git_sqlite_publishers_and_targets_untouched(self):
         self.add_skill("preview-tool")
