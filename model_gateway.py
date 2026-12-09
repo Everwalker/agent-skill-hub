@@ -78,7 +78,7 @@ def encode_message(value):
     return data
 
 
-def operation(account, allowed, request, resolver=None, completion=None):
+def operation(account, allowed, request, resolver=None, completion=None, tool_completion=None):
     if request == {"action": "resolve"}:
         action = "resolve"
     elif set(request) == {"action", "snapshot", "system", "tokens", "input"} and request["action"] == "complete":
@@ -87,6 +87,8 @@ def operation(account, allowed, request, resolver=None, completion=None):
             or not isinstance(request["system"], str)
             or type(request["tokens"]) is not int or not 1 <= request["tokens"] <= 5000):
             raise ValueError("invalid completion request")
+    elif request.get("action")=="review_complete":
+        action="review_complete"
     else:
         raise ValueError("invalid gateway operation")
 
@@ -105,6 +107,13 @@ def operation(account, allowed, request, resolver=None, completion=None):
         return {"model": cfg.model, "snapshot": snapshot}
     if request["snapshot"] != snapshot:
         raise ValueError("OpenViking VLM changed")
+    if action=="review_complete":
+        from native_review_protocol import validate_request
+        args=validate_request(request,snapshot)
+        if tool_completion is None:
+            from ov_vlm_bridge import complete_review
+            tool_completion=complete_review
+        return {"message":tool_completion(cfg,args)}
     if completion is None:
         from ov_vlm_bridge import complete
         completion = complete

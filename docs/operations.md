@@ -106,3 +106,32 @@ JSON、CSV 或文件摘要（L2），并可核对 Codex/Hermes 原生 JSONL 中�
 `{"type":"hermes","home":"/absolute/profile"}`。前两个目标沿用项目中已经
 接入的全局技能目录，Hermes 只同步到指定配置。同步只发生在精确的私有版本
 回读一致后；保护已有的非托管或本地修改文件。未通过评测的草稿不会分发。
+
+
+## Hermes 原生复盘
+
+这是独立的可选复盘入口，未配置时仍使用原有学习器。需要与 Hermes 1.0 兼容的安装目录（含其 Python 虚拟环境）和已部署的 Skill Hub 模型网关；网关当前仅允许经过策略许可且支持工具调用的 OpenViking `openai-codex` 路由。具体选用的模型仍跟随 OpenViking，不设第二个模型，也不会在失败时切换模型。升级时要让网关与学习器都使用新版源码。
+
+对现有自动运行配置，在保留 `since`、`targets` 和原有网关策略的前提下，加入一个顶层字段：
+
+```json
+"native_hermes_root": "/absolute/path/to/hermes-agent"
+```
+
+可先以 `python3 runtime_dispatch.py /absolute/path/to/runtime.json` 确认生成的命令包含 `--native-hermes-root`，不加 `--run` 不会启动。实测优先使用合成输入、隔离运行目录，不配置私有发布或同步目标。回滚时删掉该字段并按现有方式重载学习器；既有私有技能、已保存的反馈、队列时点均不用删除。
+
+复盘来源不等于原始聊天：Codex 适配器目前只提取受限的结构化信号，Antigravity 使用既有的经验交接。有些普通任务没有可以安全提取的证据，不会强制生成技能。原生复盘只停留在候选阶段；允许读取的是临时目录里的合格技能副本，不是任意文件，不能执行命令、联网浏览或改 Hermes 记忆。现有反馈页面使用同一个本地反馈队列，不另建模型服务。
+
+
+### 不发布的真实模型冒烟测试
+
+已有 OpenViking 网关策略时，可以用一个完全虚构、没有执行结果的例子检查原生工具调用。命令启动第二个临时套接字，不停原来的网关、不导入聊天、不写发布库：
+
+```sh
+python3 tooling/native_hermes_smoke.py \
+  --gateway-python "$OV_SERVER_PYTHON" \
+  --gateway-policy "$SKILLHUB_GATEWAY_POLICY" \
+  --hermes-root "$HERMES_AGENT_ROOT"
+```
+
+预期能走通原生复盘，但没有正式发布。该检查证明模型网关和 Hermes 工具轮次可以通信，不是两版学习效果的对照数据。

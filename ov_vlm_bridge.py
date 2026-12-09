@@ -53,6 +53,24 @@ def complete(cfg,request):
     result=asyncio.run(cfg.get_completion_async(messages=messages,max_tokens=request["tokens"]))
     return obj(result)
 
+def complete_review(cfg,args):
+    """Use the selected backend’s real tool-call API, never plain-text emulation."""
+    from native_review_protocol import sdk_message
+    if cfg.provider!="openai-codex":
+        raise ValueError("tool protocol route is not approved")
+    from openviking.models.vlm.backends.codex_vlm import CodexVLM
+    from openviking.models.vlm.retry_vlm import RetryVLM
+    native=cfg.get_vlm_instance()
+    if isinstance(native,RetryVLM):
+        native=native.inner
+    if not isinstance(native,CodexVLM):
+        raise ValueError("native tool routing cannot select a fallback or another provider")
+    # The VLM instance’s Codex adapter translates Chat tools into Responses functions.
+    api=native.get_client().chat.completions
+    response=api.create(model=cfg.model,stream=False,**args)
+    choice=response.choices[0]
+    return sdk_message(choice.message,{t["function"]["name"] for t in args["tools"]})
+
 def main():
     wire=sys.stdin.buffer.read(262145)
     if len(wire)>262144:

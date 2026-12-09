@@ -18,7 +18,7 @@ def command(root,cfg):
     need(isinstance(cfg,dict) and cfg.get("version")==1,"runtime config version must be 1")
     mode=cfg.get("workflow")
     if mode=="automatic":
-        need(set(cfg)<={"version","workflow","since","interval","model","targets"}
+        need(set(cfg)<={"version","workflow","since","interval","model","targets","native_hermes_root"}
              and isinstance(cfg.get("since"),str),"invalid automatic workflow")
         model=cfg.get("model",{})
         targets=cfg.get("targets",[])
@@ -36,6 +36,9 @@ def command(root,cfg):
             args+=["--follow-openviking","--ov-python",absolute(model["python"]),"--ov-account",model["account"]]
         else:
             raise ValueError("unsupported model type")
+        if "native_hermes_root" in cfg:
+            need(selection=="gateway","native Hermes review requires the model gateway")
+            args+=["--native-hermes-root",absolute(cfg["native_hermes_root"])]
         interval=cfg.get("interval")
         if interval is not None:
             need(type(interval) is int and interval>=120,"interval must be at least 120 seconds")

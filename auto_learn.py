@@ -350,6 +350,7 @@ def main():
     p.add_argument("--model")
     p.add_argument("--follow-openviking",action="store_true")
     p.add_argument("--model-gateway-socket")
+    p.add_argument("--native-hermes-root", type=Path,help="opt-in installed Hermes checkout for detached private review")
     p.add_argument("--ov-python")
     p.add_argument("--ov-account")
     p.add_argument("--interval",type=int)
@@ -372,6 +373,9 @@ def main():
     else:
         q.must(a.model=="omlx/Inkling-2-Mini" and a.endpoint=="http://127.0.0.1:10100/v1/chat/completions",
                "the local-only learner requires the verified non-Qwen Inkling route")
+    if a.native_hermes_root is not None:
+        q.must(a.model_gateway_socket and a.native_hermes_root.is_absolute(),
+               "native Hermes review requires the owner-managed model gateway")
     if a.sync_hermes_home is not None:
         q.must(a.publish_private and a.sync_hermes_home.is_absolute() and a.sync_hermes_home.is_dir(),
                "Hermes sync requires private publication and an existing absolute profile")
@@ -410,6 +414,9 @@ def main():
             else:
                 a.model_factory=None
             choice,bench,review=model_prompts(a,a.model_factory or q.json_oracle) if items else (None,None,None)
+            if items and a.native_hermes_root is not None:
+                from native_hermes_review import choose as hermes_choose
+                choice=lambda projected: hermes_choose(h,a.model_gateway_socket,a.native_hermes_root,projected)
             for item_reader,(event_id,uri,ts) in items:
                 try:
                     r=process(h,item_reader,uri,ts,choice,bench,review,a,event_id)

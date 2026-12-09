@@ -1,6 +1,6 @@
 # Agent Skill Hub
 
-让 Codex 和 Antigravity 复用同一套经过评测的技能。Skill Hub 从 OpenViking 的经验中找出可重复的方法，自动生成或更新 `SKILL.md`。只有盲测通过并优于对照，才保存新版本。
+让 Codex、Antigravity 和 Hermes 复用同一套经过评测的技能。Skill Hub 接收 OpenViking 经验与支持的 Agent 收尾记录，自动生成或更新 `SKILL.md`。可选接入 Hermes 1.0 的原生后台复盘，让它提出技能候选；原来的校验和私有分发继续由 Skill Hub 负责。
 
 **Git 保存版本，OpenViking 提供检索。** 开启自动发布后，技能只写入自己的 OpenViking 私有库，不把技能公开给整个账号，也不把会话记录推到 GitHub。
 
@@ -40,6 +40,13 @@ python3 auto_learn.py \
 `SKILLHUB_START_UTC` 是早于该合成经验修改时间的 UTC 时间，格式如 `2026-12-02T07:00:00Z`。示例 URI 需替换成实际记录。此命令可能在本地 Git 保存通过评测的技能，但**没有**开启远端发布。
 
 **3. 开启日常运行。** 在正式运行库中保存一次上线时间，去掉 `--only`，加 `--interval 300`，再交给系统服务管理器。需要把通过评测的技能发到私有库时，明确加上 `--publish-private`。需要自动同步到本机客户端时，加上一个或两个原生目标（例如 `--sync-native codex --sync-native antigravity`），或用 `--sync-hermes-home` 指向已有的 Hermes 配置目录。这些目标都必须与 `--publish-private` 一起启用。日常任务不需要人工提交、审核、同步或点名技能。
+
+## 可选：让 Hermes 复盘其他 Agent 的工作
+
+在拥有 Hermes 1.0 和支持工具调用的 OpenViking 模型网关的机器上，可在运行配置中填写 `native_hermes_root`。Hermes 在独立短进程中读经过筛选的本轮证据和所需的受管技能，仅提出修改建议；它不会更新日常 Hermes 的会话、记忆或本地技能。新方案仍需通过 Skill Hub 的校验才可发布。如适用范围确实不清楚，学习器可把该条放到已有的「技能反馈」队列，等待选择或自填，其他条目不暂停。
+
+- [接入、隔离与回滚](docs/operations.md#hermes-原生复盘)
+- [上一版与新版：第三方统一评测](docs/hermes-comparison.md)
 
 ## 模型怎么选
 
