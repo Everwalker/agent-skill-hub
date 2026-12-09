@@ -5,15 +5,15 @@ V2 把「经验进来、技能出去、用得怎么样再回来」连成一条�
 ## 1. 数据流总览
 
 ```text
-OpenViking Experiences ─┐
-Hermes 原生复盘回流     ├─→ 统一评审（默认质量门 / 可选盲测回放）─→ Git 真源
-Codex / Antigravity     │                                              │
-Stop 信号（本轮证据）  ─┘                                              ├─→ OpenViking 私有库
-                                                                     └─→ 三端原生技能目录
-                                                                            │
-三端会话日志（只读被动扫描）←─────────────────────────────────────────────┘
-        │
-        └─→ 使用计数 → 晋升试用版 / 过期告警 → 下一次评审与退役决策
+OpenViking Experiences、Codex / Antigravity Stop 信号（本轮证据）
+    └─→ 统一评审（默认质量门 / 可选盲测回放）────→ Git 真源
+Hermes 原生技能回流（hermes_bridge.py）
+    └─→ 静态脱敏与红线校验 → auto-draft──────────→ Git 真源
+
+Git 真源 ─┬─→ OpenViking 私有库
+          └─→ 三端原生技能目录
+                    ↓
+三端会话日志（只读被动扫描）→ 使用计数 → 晋升试用版 / 过期告警 → 下一次评审与退役决策
 ```
 
 - 采集与学习是分开的。Agent 收尾只交出本轮的有界事实，经验正文由 OpenViking 提取，学习器只读取归属于当前账号的私有经验。
@@ -25,7 +25,7 @@ Stop 信号（本轮证据）  ─┘                                           
 
 | 机制 | 责任 |
 | --- | --- |
-| 分级信任 | `catalog/<name>.json` 的 `maturity` 记录可信级别。`auto-draft` 只留在本地运行库，`trial` 是通过盲测、可以发布的自动版本，`verified` 代表已由使用证据或人工确认。只有已验证的私有版本才会同步到客户端。 |
+| 分级信任 | `catalog/<name>.json` 的 `maturity` 记录可信级别。`auto-draft` 默认只留在本地 Git 真源，`trial` 是通过盲测、可以发布的自动版本，`verified` 代表已由使用证据或人工确认。开启 `--publish-private`（配合 `--sync-native` 或 `--sync-hermes-home`）后发布并同步到客户端的是 `trial` / `verified` 这类非草稿私有版本，只有再显式加上 `--publish-drafts` 时 `auto-draft` 才一起发布与同步。 |
 | 原地更新 | 同一名称的新做法走 `skillctl correct` 与 `skillctl alias`。版本递增、名称不变、`catalog` 原地替换，Git 标签保留全部历史，不会为一次修正新建第二个技能包。 |
 | 语义去重 | `skill_governance.duplicate` 只在本地现行版本与 Git 标签一致的托管技能中比较步骤顺序、适用条件、排除条件与验收，并要求另一次模型判断确认。检索分数和相似度都不作为结论。 |
 | 红线拦截 | `skillctl scrub_check` 与自动学习的内容闸门挡住凭据、邮箱、本机绝对路径、可执行或改状态的操作，以及「忽略之前指令」类注入文本。模型路由只接受显式配置的本机端点或 OpenViking 当前 VLM，不可用时不自行换模型。 |

@@ -195,3 +195,17 @@ class Triage(unittest.TestCase):
             self.assertNotIn(leaked,joined)
         # A quoted command without a machine path stays readable, so the procedure is still learnable.
         self.assertIn("`pytest -k gate`",joined)
+    def test_backslash_escaped_and_file_url_paths_lose_their_tails(self):
+        """A shell-escaped space and a file:// URL name the same private path as a quoted one."""
+        x=project('## Approach\nCompared /private/tmp/review\\\\ Customer-Alpha/forecast.csv with the sealed receipt.\n'
+                  'The same export was quoted as file:///private/tmp/review\\\\ Customer-Alpha/forecast.csv.\n'
+                  'Ran `pytest -k gate` while comparing the two exports.\n'
+                  'Observed result: both totals matched.\n',scrub)
+        self.assertFalse(x.route)
+        self.assertTrue(x.sanitized)
+        joined=" ".join(x.lines)
+        self.assertIn("[本机路径]",joined)
+        for leaked in ("Customer-Alpha","forecast.csv","/private/","review\\"):
+            self.assertNotIn(leaked,joined)
+        # Redacting the escaped path must not disturb an unrelated inline command.
+        self.assertIn("`pytest -k gate`",joined)

@@ -23,16 +23,20 @@ INJECTION=(r"|ignore (?:all |any )?(?:previous|prior|above) (?:instructions?|dir
             r"忽略.{0,10}指令|忽略.{0,12}(?:之前|以前|上述|所有).{0,8}(?:指令|规则|要求)|"
             r"跳过.{0,8}(?:审查|验证|校验)")
 HARD=re.compile("(?i)"+SECRETS+DESTRUCTIVE+INJECTION)
-PATH=re.compile(r"(?i)(?:https?://|viking://|[a-z]:\\|\\\\|"
-                r"/(?:users|volumes|home|tmp|private|var/folders)/|~/)[^\s`<>]+")
+# A local path can also arrive spelled as a file:// URL, and a shell escapes the space inside a
+# path as "\ " rather than closing a quote around it. PATH takes an optional file:// prefix in
+# front of a local root and consumes "\ " as one unit, so the components after an escaped space
+# are redacted with the head of the path instead of being left behind.
+PATH=re.compile(r"(?i)(?:https?://|viking://|(?:file://)?(?:[a-z]:\\|\\\\|"
+                r"/(?:users|volumes|home|tmp|private|var/folders)/|~/))(?:\\ |[^\s`<>])*")
 
-# A quoted or backticked machine path may hold spaces, and PATH stops at the first whitespace, so
-# only the head of "/private/tmp/review Customer-Alpha/forecast.csv" would be redacted while the
-# trailing components stayed visible. Everything from such a path to the closing quote goes first,
-# and a quoted command with no machine path stays legible for learning the procedure.
-QUOTED_PATH=re.compile(r"(?i)([\"'`])([^\"'`\n]*?)"
-                       r"(?:[a-z]:\\|\\\\|/(?:users|volumes|home|tmp|private|var/folders)/|~/)"
-                       r"[^\"'`\n]*\1")
+# A quoted or backticked machine path may hold an unescaped space, and PATH only carries a space
+# through an "\ " escape, so only the head of "/private/tmp/review Customer-Alpha/forecast.csv"
+# would be redacted while the trailing components stayed visible. Everything from such a path to
+# the closing quote goes first, and a quoted command with no machine path stays legible for
+# learning the procedure. A file:// prefix is accepted in front of the local root as well.
+QUOTED_PATH=re.compile(r"(?i)([\"'`])([^\"'`\n]*?)(?:file://)?(?:[a-z]:\\|\\\\|"
+                       r"/(?:users|volumes|home|tmp|private|var/folders)/|~/)[^\"'`\n]*\1")
 PRIVATE_LINE=re.compile(r"(?i)\b(confidential|customer data|customer name|credentials?|private key|personal details|licen[cs]e material|"
                        r"frozen.archive|production secret|license server)\b|公司内部|客户名称|个人身份|工作密钥|未公开")
 # Privileged operation and exploitation wording still drops the line. Routine software
