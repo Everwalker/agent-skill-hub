@@ -7,12 +7,16 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import hashlib
+import importlib.machinery
+import importlib.util
 
 import usage_tracker as u
 
 SRC=Path(__file__).resolve().parents[1]
 MODULES=("skillctl","hub_v3.py","skill_governance.py","learner_state.py","ov_hub.py",
-         "experience_triage.py","feedback_board.py","turn_review.py","auto_learn.py","usage_tracker.py")
+         "experience_triage.py","feedback_board.py","turn_review.py","auto_learn.py","usage_tracker.py",
+         "hermes_bridge.py")
 AUDIT="learned-audit-coverage"
 BATCH="learned-batch-scheduling"
 STALE="learned-stale-review"
@@ -67,13 +71,24 @@ class ScanTests(unittest.TestCase):
             codex_read("mcp.openviking.read",BATCH,status="failed",error={"message":"denied"}),
             "this line is not json",
             json.dumps({"type":"response_item","payload":{"type":"custom_tool_call","name":"exec",
-                "input":"sed -n 1,40p /root/.agents/skills/"+BATCH+"/SKILL.md"}}),
+                "input":"sed -n 1,40p /root/.agents/skills/"+BATCH+"/SKILL.md","call_id":"c7"}}),
+            json.dumps({"type":"response_item","payload":{"type":"custom_tool_call_output",
+                "call_id":"c7","output":"---\nname: fixture\n"}}),
+            json.dumps({"type":"response_item","payload":{"type":"function_call","call_id":"c6",
+                "name":"exec","input":"cat /root/.agents/skills/"+AUDIT+"/SKILL.md"}}),
+            json.dumps({"type":"response_item","payload":{"type":"function_call_output",
+                "call_id":"c6","is_error":True,"output":"error: no such file"}}),
+            json.dumps({"type":"response_item","payload":{"type":"custom_tool_call","call_id":"c8",
+                "name":"exec","input":"sed -n 1,40p /root/.agents/skills/"+STALE+"/SKILL.md"}}),
             json.dumps({"type":"response_item","payload":{"type":"command_execution","exit_code":1,
-                "command":"cat /root/.agents/skills/"+STALE+"/SKILL.md"}})))+"\n")
+                "command":"cat /root/.agents/skills/"+STALE+"/SKILL.md"}}),
+            json.dumps({"type":"response_item","payload":{"type":"command_execution","exit_code":0,
+                "command":"cat /root/.agents/skills/"+BATCH+"/SKILL.md"}})))+"\n")
         found=u.scan_codex_logs(self.logs/"codex",MANAGED)
         self.assertEqual({x["skill"] for x in found},{AUDIT,BATCH})
         self.assertEqual({x["session_id"] for x in found},
-                         {"rollout-2030-01-01T00-00-00-synthetic"})
+                         {hashlib.sha256("rollout-2030-01-01T00-00-00-synthetic.jsonl".encode())
+                          .hexdigest()[:24]})
         self.assertTrue(all(x["host"]=="codex" and x["observed_at"]>0 for x in found))
     def test_hermes_matches_results_and_whole_session_documents(self):
         self.write("hermes","session.jsonl","\n".join((
@@ -82,7 +97,14 @@ class ScanTests(unittest.TestCase):
             json.dumps({"type":"tool_use","tool_call_id":"c3","name":"viking_read",
                         "input":{"uri":"viking://~/skills/"+STALE+"/SKILL.md","level":"full"}}),
             json.dumps({"type":"tool_result","tool_call_id":"c3","name":"viking_read",
-                        "is_error":False,"output":"text"}),
+                        "is_error":True,"error":"denied"}),
+            json.dumps({"type":"tool_use","tool_call_id":"c6","name":"skill_view",
+                        "input":{"name":STALE}}),
+            json.dumps({"type":"tool_use","tool_call_id":"c7","name":"file_read",
+                        "input":{"path":"/Users/dev/.hermes/skills/learned-group/"
+                            +STALE+"/SKILL.md"}}),
+            json.dumps({"type":"tool_result","tool_call_id":"c7","name":"file_read",
+                        "is_error":False,"output":"---\n"}),
             json.dumps({"type":"tool_use","tool_call_id":"c4","name":"skill_view",
                         "input":{"name":AUDIT,"file_path":"references/extra.md"}})))+"\n")
         self.write("hermes","document.json",json.dumps({"events":[
@@ -90,11 +112,17 @@ class ScanTests(unittest.TestCase):
             {"type":"tool_result","tool_call_id":"c5","name":"skill_view","is_error":False}]}))
         found=u.scan_hermes_logs(self.logs/"hermes",MANAGED)
         self.assertEqual({x["skill"] for x in found},{AUDIT,BATCH,STALE})
-        self.assertEqual({x["session_id"] for x in found},{"session","document"})
+        self.assertEqual({x["session_id"] for x in found},
+                         {hashlib.sha256("session.jsonl".encode()).hexdigest()[:24],
+                          hashlib.sha256("document.json".encode()).hexdigest()[:24]})
     def test_antigravity_reads_native_and_openviking_paths(self):
         self.write("antigravity","turns.jsonl","\n".join((
-            json.dumps({"type":"tool_call","tool":"read_file",
+            json.dumps({"type":"tool_call","status":"completed","tool":"read_file",
                         "args":{"path":"/home/dev/.gemini/config/skills/"+AUDIT+"/SKILL.md"}}),
+            json.dumps({"type":"tool_call","status":"completed","tool":"read_file",
+                        "args":{"path":"/tmp/other/"+STALE+"/SKILL.md"}}),
+            json.dumps({"type":"tool_call","tool":"read_file",
+                        "args":{"path":"/home/dev/.gemini/config/skills/"+BATCH+"/SKILL.md"}}),
             json.dumps({"type":"tool_call","tool_call_id":"r1","tool":"mcp.openviking.read",
                         "arguments":{"uri":"viking://~/skills/"+BATCH+"/SKILL.md"}}),
             json.dumps({"type":"tool_result","tool_call_id":"r1","is_error":False,"text":"ok"}),
@@ -112,11 +140,23 @@ class ScanTests(unittest.TestCase):
         (folder/"linked-dir").symlink_to(self.base,target_is_directory=True)
         self.assertEqual(list(u.log_files(folder,(".jsonl",))),[])
         self.assertEqual(u.scan_codex_logs(folder,MANAGED),[])
+    def test_identically_named_logs_in_different_folders_are_distinct_sessions(self):
+        for folder in ("roll-1","roll-2"):
+            (self.logs/"codex"/folder).mkdir(parents=True,exist_ok=True)
+            self.write("codex",folder+"/rollout-dup.jsonl",codex_read("mcp.openviking.read",AUDIT))
+        self.write("codex","rollout-dup.jsonl",codex_read("mcp.openviking.read",BATCH))
+        found=u.scan_codex_logs(self.logs/"codex",MANAGED)
+        self.assertEqual(len(found),3)
+        self.assertEqual(len({x["session_id"] for x in found}),3)
     def test_oversized_lines_are_skipped(self):
         folder=self.logs/"codex"; folder.mkdir()
-        (folder/"long-line.jsonl").write_text(json.dumps({"type":"response_item","payload":
-            {"type":"custom_tool_call","name":"exec","pad":"x"*4096,
-             "input":"cat .agents/skills/"+AUDIT+"/SKILL.md"}})+"\n",encoding="utf-8")
+        (folder/"long-line.jsonl").write_text("\n".join((
+            json.dumps({"type":"response_item","payload":{"type":"custom_tool_call",
+                "call_id":"c9","name":"exec","pad":"x"*4096,
+                "input":"cat .agents/skills/"+AUDIT+"/SKILL.md"}}),
+            json.dumps({"type":"response_item","payload":{"type":"custom_tool_call_output",
+                "call_id":"c9","output":"---\nname: fixture\n"}})))
+            +"\n",encoding="utf-8")
         self.assertEqual([p.name for p in u.log_files(folder,(".jsonl",))],["long-line.jsonl"])
         self.assertEqual([x["skill"] for x in u.scan_codex_logs(folder,MANAGED)],[AUDIT])
         with patch.object(u,"MAX_LINE_BYTES",200):
@@ -169,6 +209,8 @@ class TelemetryTests(unittest.TestCase):
         self.call(sys.executable,"-c",script)
         self.git("add","--","skills/"+name,"catalog/"+name+".json")
         self.git("commit","--no-gpg-sign","-m","Register "+name,when=when)
+        # A real hub always tags its release; promotion promotes from that tag.
+        self.git("tag","skill-"+name+"-1.0.0")
     def cli(self,*args,ok=True):
         return self.call(sys.executable,"usage_tracker.py","scan","--codex-dir",self.logs/"codex",
                         "--hermes-dir",self.logs/"hermes","--antigravity-dir",self.logs/"antigravity",
@@ -184,7 +226,8 @@ class TelemetryTests(unittest.TestCase):
             hermes_pair("c1","skill_view",{"name":AUDIT})+"\n",encoding="utf-8")
         (self.logs/"antigravity").mkdir(parents=True)
         (self.logs/"antigravity"/"turns.jsonl").write_text("\n".join((
-            json.dumps({"type":"tool_call","tool":"read_file","args":{"path":"/home/dev/.gemini/"
+            json.dumps({"type":"tool_call","status":"completed","tool":"read_file",
+                "args":{"path":"/home/dev/.gemini/"
                 "config/skills/"+AUDIT+"/SKILL.md"}}),
             json.dumps({"type":"tool_call","tool_call_id":"r1","tool":"mcp.openviking.read",
                         "arguments":{"uri":"viking://~/skills/"+BATCH+"/SKILL.md"}}),
@@ -204,22 +247,31 @@ class TelemetryTests(unittest.TestCase):
         head=self.git("rev-parse","HEAD")
         preview=json.loads(self.cli("--promote"))
         self.assertEqual([x["status"] for x in preview["promotions"]],["promote preview"]*2)
+        self.assertEqual([x["version"] for x in preview["promotions"]],["1.0.1","1.0.1"])
         self.assertEqual(self.git("rev-parse","HEAD"),head)
         self.assertEqual(self.git("status","--porcelain"),"")
         applied=json.loads(self.cli("--promote","--apply"))
         self.assertEqual([x["status"] for x in applied["promotions"]],["promoted to verified"]*2)
+        self.assertEqual([x["version"] for x in applied["promotions"]],["1.0.1","1.0.1"])
         for name,loads in ((AUDIT,3),(BATCH,2)):
             meta=json.loads((self.hub/"catalog"/(name+".json")).read_text())
             self.assertEqual((meta["maturity"],meta["promoted_by"],meta["usage_loads"]),
                              ("verified","usage-tracker-v1",loads))
-            self.assertEqual((self.hub/"skills"/name/"SKILL.md").read_text(),BODY.replace("SKILL",name))
+            self.assertEqual(meta["version"],"1.0.1")
+            # Promotion rewrites SKILL.md with the canonical four-line header at the new version.
+            promoted=(self.hub/"skills"/name/"SKILL.md").read_text()
+            self.assertIn("  version: \"1.0.1\"",promoted)
+            self.assertNotIn("maturity",promoted)
+            self.assertIn("## 适用条件",promoted)
+            tags=self.git("tag","--list").split()
+            self.assertIn("skill-"+name+"-1.0.0",tags)
+            self.assertIn("skill-"+name+"-1.0.1",tags)
         self.assertEqual(self.git("status","--porcelain"),"")
-        touched=set()
-        for commit in self.git("log","--format=%H","--grep=Promote").splitlines():
-            files=self.git("diff-tree","--no-commit-id","--name-only","-r",commit).splitlines()
-            self.assertEqual(len(files),1)
-            touched.update(files)
-        self.assertEqual(touched,{f"catalog/{name}.json" for name in (AUDIT,BATCH)})
+        for name in (AUDIT,BATCH):
+            commits=self.git("log","--format=%H","--grep",f"Promote {name} to verified").splitlines()
+            self.assertEqual(len(commits),1)
+            files=self.git("diff-tree","--no-commit-id","--name-only","-r",commits[0]).splitlines()
+            self.assertEqual(set(files),{f"catalog/{name}.json",f"skills/{name}/SKILL.md"})
         self.assertIn("registry validated",self.call(sys.executable,self.hub/"skillctl","validate"))
         again=json.loads(self.cli("--promote","--apply"))
         self.assertEqual(again["new_events"],0)
@@ -227,6 +279,60 @@ class TelemetryTests(unittest.TestCase):
         self.assertEqual((again["promotions"],again["lifecycle"]["promote_candidates"]),([],[]))
         self.assertEqual({x["total_loads"] for x in again["usage"]},{2,3})
         self.assertEqual(len(self.git("log","--format=%H","--grep=Promote").splitlines()),2)
+    def test_hermes_bridge_auto_draft_promotes_by_usage_with_a_fresh_tag(self):
+        # The bridge releases honest auto-drafts; usage promotion turns one into a canonical
+        # verified patch release that validate and tagged governance accept cleanly.
+        loader=importlib.machinery.SourceFileLoader("fixture_registry",str(SRC/"skillctl"))
+        spec=importlib.util.spec_from_loader(loader.name,loader)
+        reg=importlib.util.module_from_spec(spec)
+        loader.exec_module(reg)
+        import hermes_bridge as bridge
+        hermes=self.base/"hermes-src"
+        (hermes/"skills"/"inspect-flow").mkdir(parents=True)
+        (hermes/"skills"/"inspect-flow"/"SKILL.md").write_text(
+            "---\nname: inspect-flow\ndescription: Compare the sample against its baseline.\n---\n"
+            "\n# inspect-flow\n\nCompare the sample against its baseline.\n",encoding="utf-8")
+        class Publisher:
+            def __init__(self): self.files={}
+            identity="fixture"
+            user="fixture-user"
+            def read(self,uri): return self.files.get(uri)
+            def info(self,root,name):
+                prefix=f"{root}/{name}/"
+                found=[{"name":k[len(prefix):]} for k in sorted(self.files) if k.startswith(prefix)]
+                if found: return {"root_uri":root+"/"+name,"files":found}
+            def install(self,root,name,raw,replace):
+                files=raw if isinstance(raw,dict) else {"SKILL.md":raw}
+                for rel,text in files.items(): self.files[f"{root}/{name}/{rel}"]=text
+        with patch.object(reg,"ROOT",self.hub),patch.object(Path,"home",return_value=self.home):
+            actions=bridge.ingest_cycle(reg,hermes,publisher=Publisher(),apply=True)
+        self.assertEqual([a["status"] for a in actions],["released"])
+        draft=json.loads((self.hub/"catalog"/"inspect-flow.json").read_text())
+        self.assertEqual((draft["maturity"],draft["version"]),("auto-draft","1.0.0"))
+        self.assertEqual(draft["evaluation"],{"type":"hermes-native-ingest-v1","passed":True,
+                                              "evidence_kind":"static-sanitized-ingest"})
+        self.assertIn("  maturity: \"auto-draft\"",
+                      (self.hub/"skills"/"inspect-flow"/"SKILL.md").read_text())
+        (self.logs/"hermes").mkdir(parents=True)
+        (self.logs/"hermes"/"session.jsonl").write_text(
+            hermes_pair("c1","skill_view",{"name":"inspect-flow"})+"\n",encoding="utf-8")
+        (self.logs/"codex").mkdir(parents=True)
+        (self.logs/"codex"/"rollout.jsonl").write_text(json.dumps({"type":"response_item","payload":
+            {"type":"command_execution","exit_code":0,
+             "command":"cat /root/.agents/skills/inspect-flow/SKILL.md"}})+"\n",encoding="utf-8")
+        applied=json.loads(self.cli("--promote","--apply"))
+        self.assertEqual([(x["status"],x["version"]) for x in applied["promotions"]],
+                         [("promoted to verified","1.0.1")])
+        promoted=json.loads((self.hub/"catalog"/"inspect-flow.json").read_text())
+        self.assertEqual((promoted["maturity"],promoted["version"]),("verified","1.0.1"))
+        skill=(self.hub/"skills"/"inspect-flow"/"SKILL.md").read_text()
+        self.assertNotIn("maturity",skill)
+        self.assertIn("  version: \"1.0.1\"",skill)
+        with patch.object(reg,"ROOT",self.hub):
+            manifest,_,_=reg.snapshot("skill-inspect-flow-1.0.1","inspect-flow")
+        self.assertEqual(manifest,promoted)
+        self.assertIn("registry validated",self.call(sys.executable,self.hub/"skillctl","validate"))
+
     def test_promotion_requires_a_clean_main_checkout(self):
         self.release(AUDIT); self.write_logs()
         self.cli()

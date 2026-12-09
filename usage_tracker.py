@@ -24,13 +24,14 @@ MANAGED=re.compile(r"learned-[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 REVIEWERS=("automatic-heldout-v1","hermes-bridge-v1")
 COLUMNS={"codex":"codex_loads","hermes":"hermes_loads","antigravity":"antigravity_loads"}
 DEFAULT_LOGS={"codex":".codex/sessions","hermes":".hermes/sessions","antigravity":".gemini/antigravity/brain"}
-RESULTS=("tool_result","function_call_output","custom_tool_call_output","tool_call_output")
-# These are the install roots skillctl publishes to, so a load is only credited
-# for a path the hub itself manages.
-AGENT_SKILL_PATH=".agents/skills/"
-ANTIGRAVITY_SKILL_PATH=".gemini/config/skills/"
-OV_PRIVATE="viking://~/skills"
-SAFE_SESSION=re.compile(r"[A-Za-z0-9_.-]{1,160}\Z")
+OUTPUT_TYPES=("function_call_output","custom_tool_call_output","tool_result","tool_call_output")
+# These are the install roots skillctl publishes to, so a load is only credited for a path
+# the hub itself manages; an unrelated copy of the same file never counts.
+SKILL_NAME=r"[a-z0-9]+(?:-[a-z0-9]+)*"
+VIKING_SKILL=re.compile(r"viking://(?:~|user/[^/\s\"]+)/skills/("+SKILL_NAME+r")/SKILL\.md")
+AGENTS_SKILL=re.compile(r"\.agents/skills/("+SKILL_NAME+r")/SKILL\.md")
+HERMES_SKILL=re.compile(r"\.hermes/skills/(?:[^/\s\"]+/)*("+SKILL_NAME+r")/SKILL\.md")
+ANTIGRAVITY_SKILL=re.compile(r"\.gemini/config/skills/("+SKILL_NAME+r")/SKILL\.md")
 
 def registry():
     import auto_learn as learn
@@ -111,10 +112,11 @@ def whole_json(path):
         if isinstance(row,dict):
             yield row
 
-def session_key(path):
-    # A stable per-file key is what makes repeated scans idempotent.
-    return path.stem if SAFE_SESSION.fullmatch(path.stem) else hashlib.sha256(
-        path.stem.encode()).hexdigest()[:32]
+def session_key(root,path):
+    # The path under the scan root is the stable per-file identity that makes repeated scans
+    # idempotent, so identically named logs in different session directories never collapse
+    # into one session and inflate nothing.
+    return hashlib.sha256(path.relative_to(root).as_posix().encode()).hexdigest()[:24]
 
 def observed_at(event,path):
     stamp=event.get("timestamp") or event.get("ts") or event.get("time")
@@ -127,97 +129,145 @@ def observed_at(event,path):
             return value.timestamp()
     return path.stat().st_mtime
 
-def failed_result(event):
-    if event.get("type") not in RESULTS:
-        return False
-    return event.get("is_error") is True or event.get("isError") is True or bool(event.get("error"))
+def unwrap(event):
+    """The rollout item and payload of one line, or the event itself for flat host logs."""
+    item=event.get("item") if isinstance(event.get("item"),dict) else event
+    payload=item.get("payload") if isinstance(item.get("payload"),dict) else item
+    return item,payload
+
+def confirmed_calls(rows):
+    """call_id -> True only when a matching successful output exists and none of them failed."""
+    seen={}
+    for event in rows:
+        _,payload=unwrap(event)
+        if payload.get("type") not in OUTPUT_TYPES:
+            continue
+        call=payload.get("call_id") or payload.get("tool_call_id")
+        if not isinstance(call,str):
+            continue
+        output=payload.get("output")
+        failed=(payload.get("is_error") is True or payload.get("isError") is True
+                or bool(payload.get("error")) or payload.get("exit_code") not in (None,0)
+                or (isinstance(output,str) and re.match(r"(?i)\s*(?:error|failed|exception)\b",output)))
+        seen[call]=seen.get(call,True) and not failed
+    return seen
+
+def canonical_hits(text,managed,*patterns):
+    """Managed skill names whose canonical managed SKILL.md path appears in the text."""
+    found=set()
+    for pattern in patterns:
+        found.update(name for name in pattern.findall(text) if name in managed)
+    return found
 
 def load_hits(path,managed,detect):
     """Skills a whole log shows being loaded, mapped to the first observation."""
     rows=list(jsonl(path) if path.suffix==".jsonl" else whole_json(path))
-    failed={row.get("tool_call_id") for row in rows if failed_result(row)
-            and isinstance(row.get("tool_call_id"),str)}
     hits={}
-    for row in rows:
-        ident=row.get("tool_call_id")
-        if isinstance(ident,str) and ident in failed:
-            continue
-        for name in detect(row,managed):
-            hits.setdefault(name,observed_at(row,path))
+    for name,row in detect(rows,managed):
+        hits.setdefault(name,observed_at(row,path))
     return hits
 
-def codex_load(event,managed):
-    """Skills an official Codex rollout line shows being read successfully."""
-    item=event.get("item") if isinstance(event.get("item"),dict) else event
-    payload=item.get("payload") if isinstance(item.get("payload"),dict) else item
-    kind=payload.get("type")
-    if kind=="mcp_tool_call":
-        # Same shape and rule as evaluation_contracts.verify_codex_trace.
-        if item.get("status")=="completed" and not item.get("error") and isinstance(
-                payload.get("tool"),str) and payload["tool"].endswith("read"):
-            requested=json.dumps(payload.get("arguments",{}),ensure_ascii=False)
-            return {x for x in managed if "/"+x+"/SKILL.md" in requested}
-        return set()
-    if kind not in ("function_call","custom_tool_call","command_execution"):
-        return set()
-    if kind=="command_execution" and payload.get("exit_code") not in (0,None):
-        return set()
-    text=json.dumps([payload.get("arguments",""),payload.get("input",""),
-                     payload.get("command","")],ensure_ascii=False)
-    return {x for x in managed if AGENT_SKILL_PATH+x+"/SKILL.md" in text
-            or OV_PRIVATE+"/"+x+"/SKILL.md" in text}
+def codex_load(rows,managed):
+    """(skill, event) pairs for skills an official Codex rollout shows read successfully."""
+    confirmed=confirmed_calls(rows)
+    hits=[]
+    for event in rows:
+        item,payload=unwrap(event)
+        kind=payload.get("type")
+        if kind=="mcp_tool_call":
+            # Same shape and rule as evaluation_contracts.verify_codex_trace: the call itself
+            # completed without an error, on a canonical managed path.
+            if (item.get("status")=="completed" and not item.get("error") and isinstance(
+                    payload.get("tool"),str) and payload["tool"].endswith("read")):
+                requested=json.dumps(payload.get("arguments",{}),ensure_ascii=False)
+                hits += [(x,event) for x in canonical_hits(requested,managed,
+                                                           VIKING_SKILL,AGENTS_SKILL)]
+        elif kind in ("function_call","custom_tool_call"):
+            # The call alone proves nothing; it is credited only with its successful output.
+            call=payload.get("call_id")
+            if isinstance(call,str) and confirmed.get(call):
+                text=json.dumps([payload.get("arguments",""),payload.get("input","")],
+                                ensure_ascii=False)
+                hits += [(x,event) for x in canonical_hits(text,managed,
+                                                           AGENTS_SKILL,VIKING_SKILL)]
+        elif kind=="command_execution" and payload.get("exit_code")==0:
+            command=str(payload.get("command",""))
+            hits += [(x,event) for x in canonical_hits(command,managed,AGENTS_SKILL)]
+    return hits
 
-def hermes_load(event,managed):
-    """Skills a Hermes session loaded through skill_view or an OpenViking read."""
-    if event.get("type") not in ("tool_use","tool_result","tool_call"):
-        return set()
-    name=event.get("name") or event.get("tool") or ""
-    args=event.get("input") or event.get("args") or event.get("arguments") or {}
-    if not isinstance(name,str) or event.get("is_error") is True or bool(event.get("error")):
-        return set()
-    if name=="skill_view" and isinstance(args,dict) and not args.get("file_path"):
-        loaded=args.get("name")
-        return {loaded} & managed if isinstance(loaded,str) else set()
-    if name.endswith("read"):
-        text=args if isinstance(args,str) else json.dumps(args,ensure_ascii=False)
-        return {x for x in managed if "/"+x+"/SKILL.md" in text}
-    return set()
+def hermes_load(rows,managed):
+    """(skill, event) pairs for confirmed Hermes skill_view or OpenViking reads."""
+    confirmed=confirmed_calls(rows)
+    hits=[]
+    for event in rows:
+        if event.get("type") not in ("tool_use","tool_call"):
+            continue
+        # A tool_use is credited only with a matching non-error tool_result; a failed or
+        # unconfirmed call is never a load.
+        call=event.get("tool_call_id")
+        if not isinstance(call,str) or not confirmed.get(call):
+            continue
+        name=event.get("name") or event.get("tool") or ""
+        args=event.get("input") or event.get("args") or event.get("arguments") or {}
+        if name=="skill_view" and isinstance(args,dict) and not args.get("file_path"):
+            loaded=args.get("name")
+            if isinstance(loaded,str) and loaded in managed:
+                hits.append((loaded,event))
+        elif isinstance(name,str) and name.endswith("read"):
+            text=args if isinstance(args,str) else json.dumps(args,ensure_ascii=False)
+            hits += [(x,event) for x in canonical_hits(text,managed,VIKING_SKILL,HERMES_SKILL)]
+    return hits
 
-def antigravity_load(event,managed):
-    """Skills loaded in an Antigravity brain log, flat or paired tool events."""
-    call=event.get("tool_call") if isinstance(event.get("tool_call"),dict) else event
-    name=call.get("tool") or call.get("tool_name") or call.get("name") or ""
-    if not isinstance(name,str):
-        return set()
-    args=call.get("args") or call.get("arguments") or call.get("input") or {}
-    text=args if isinstance(args,str) else json.dumps(
-        [args,call.get("path",""),call.get("uri","")],ensure_ascii=False)
-    if name=="read_file":
-        return {x for x in managed if ANTIGRAVITY_SKILL_PATH+x+"/SKILL.md" in text}
-    if name.endswith("read"):
-        return {x for x in managed if "/"+x+"/SKILL.md" in text}
-    return set()
+def antigravity_load(rows,managed):
+    """(skill, event) pairs for confirmed loads in an Antigravity brain log."""
+    confirmed=confirmed_calls(rows)
+    hits=[]
+    for event in rows:
+        call=event.get("tool_call") if isinstance(event.get("tool_call"),dict) else event
+        if call.get("type") in OUTPUT_TYPES:
+            continue
+        name=call.get("tool") or call.get("tool_name") or call.get("name") or ""
+        if not isinstance(name,str):
+            continue
+        ident=call.get("tool_call_id")
+        if isinstance(ident,str):
+            if not confirmed.get(ident):
+                continue
+        elif not (event.get("status")=="completed" and event.get("is_error") is not True
+                  and not event.get("error")):
+            # An unpaired call counts only when the log itself marks it completed without error.
+            continue
+        args=call.get("args") or call.get("arguments") or call.get("input") or {}
+        text=args if isinstance(args,str) else json.dumps(
+            [args,call.get("path",""),call.get("uri","")],ensure_ascii=False)
+        if name=="read_file" or name.endswith("read"):
+            hits += [(x,event) for x in canonical_hits(text,managed,
+                                                       ANTIGRAVITY_SKILL,VIKING_SKILL)]
+    return hits
 
 def scan_codex_logs(codex_dir,managed):
     out=[]
+    root=Path(codex_dir)
     for path in log_files(codex_dir,(".jsonl",)):
-        session=session_key(path)
+        session=session_key(root,path)
         for name,stamp in load_hits(path,managed,codex_load).items():
             out.append({"host":"codex","session_id":session,"skill":name,"observed_at":stamp})
     return out
 
 def scan_hermes_logs(hermes_dir,managed):
     out=[]
+    root=Path(hermes_dir)
     for path in log_files(hermes_dir,(".jsonl",".json")):
-        session=session_key(path)
+        session=session_key(root,path)
         for name,stamp in load_hits(path,managed,hermes_load).items():
             out.append({"host":"hermes","session_id":session,"skill":name,"observed_at":stamp})
     return out
 
 def scan_antigravity_logs(antigravity_dir,managed):
     out=[]
+    root=Path(antigravity_dir)
     for path in log_files(antigravity_dir,(".jsonl",)):
-        session=session_key(path)
+        session=session_key(root,path)
         for name,stamp in load_hits(path,managed,antigravity_load).items():
             out.append({"host":"antigravity","session_id":session,"skill":name,"observed_at":stamp})
     return out
@@ -322,11 +372,22 @@ def evaluate_lifecycle(h,min_loads=2,stale_days=30,now=None):
     return {"now":now,"limits":{"min_loads":min_loads,"stale_days":stale_days},
             "promote_candidates":promote,"stale_candidates":stale}
 
-def apply_promotions(h,candidates,apply=False,now=None):
-    """Raise an observed skill to verified in the Git catalog, leaving its package bytes alone.
+def _tag_exists(h,tag):
+    return h.git("show-ref","--verify","--quiet","refs/tags/"+tag,allow_fail=True).returncode==0
 
-    Candidates come from evaluate_lifecycle. A skill that no longer qualifies,
-    including one that is already verified, is reported instead of committed.
+def _bump(version):
+    major,minor,patch=(int(part) for part in version.split("."))
+    return f"{major}.{minor}.{patch + 1}"
+
+def apply_promotions(h,candidates,apply=False,now=None):
+    """Raise an observed skill to verified as a new patch release of its package.
+
+    A release tag must always point at the exact catalog metadata and package bytes it
+    describes, so a promotion bumps the patch version, rebuilds SKILL.md without the draft
+    marker, commits the catalog and package together, and cuts the new skill-<name>-<version>
+    tag; the previous tag stays a faithful record of what it released. Candidates come from
+    evaluate_lifecycle. A skill that no longer qualifies, including one that is already
+    verified, is reported instead of committed.
     """
     now=time.time() if now is None else now
     if apply:
@@ -353,28 +414,55 @@ def apply_promotions(h,candidates,apply=False,now=None):
         if total<1:
             planned.append({"skill":name,"status":"no usage recorded","total_loads":total})
             continue
-        updated=dict(meta,maturity="verified",promoted_by="usage-tracker-v1",usage_loads=total)
+        version=meta.get("version")
+        q.must(isinstance(version,str) and h.VERSION.fullmatch(version)
+               and _tag_exists(h,f"skill-{name}-{version}"),
+               "the current version has no release tag to promote from")
+        new_version=_bump(version)
+        while _tag_exists(h,f"skill-{name}-{new_version}"):
+            new_version=_bump(new_version)
         if not apply:
-            planned.append({"skill":name,"version":meta.get("version"),"total_loads":total,
+            planned.append({"skill":name,"version":new_version,"total_loads":total,
                             "status":"promote preview"})
             continue
+        tag=f"skill-{name}-{new_version}"
         with h.lock(q.state(h),"usage-promote"):
-            # Only the catalog entry changes, so the released package bytes must still match.
+            # The base must still be the exact tagged release, so the old tag stays truthful
+            # and skill_governance/hub_v3 snapshot lookups keep working after the bump.
+            old_catalog=catalog.read_bytes()
             q.must(h.digest(h.collect_dir(package))==meta.get("package_sha256"),
                    "package no longer matches the release digest")
-            rel="catalog/"+name+".json"
-            before=catalog.read_bytes()
+            pinned,_,_=h.snapshot(f"skill-{name}-{version}",name)
+            q.must(pinned==meta,"catalog no longer matches its release tag")
+            files=h.collect_dir(package)
+            old_skill=files["SKILL.md"]
+            _,body=h.portable_body(old_skill.decode())
+            # Promotion drops the draft marker, restoring the canonical four-line header.
+            files["SKILL.md"]=(h.header(name,meta["description"],new_version)
+                               +"\n"+body.rstrip()+"\n").encode()
+            h.check_package(files,name)
+            updated=dict(meta,version=new_version,maturity="verified",
+                         promoted_by="usage-tracker-v1",usage_loads=total,
+                         package_sha256=h.digest(files))
+            paths=["catalog/"+name+".json",*[f"skills/{name}/{rel}" for rel in sorted(files)]]
+            before=h.git("rev-parse","HEAD")
             try:
+                for rel,data in files.items():
+                    q.atomic(package/rel,data)
                 q.atomic(catalog,h.dump(updated).encode())
-                h.git("add","--",rel)
+                h.git("add","--",*paths)
                 h.git("diff","--cached","--check")
                 h.git("commit","--no-gpg-sign","-m",
-                      f"Promote {name} to verified by observed usage","--",rel)
+                      f"Promote {name} to verified at {new_version} by observed usage","--",*paths)
+                h.git("tag",tag)
+                h.snapshot(tag,name)
             except Exception:
-                h.git("reset","-q","HEAD","--",rel)
-                q.atomic(catalog,before)
+                if h.git("rev-parse","HEAD")==before:
+                    h.git("reset","-q","HEAD","--",*paths)
+                    q.atomic(catalog,old_catalog)
+                    q.atomic(package/"SKILL.md",old_skill)
                 raise
-        planned.append({"skill":name,"version":meta.get("version"),"total_loads":total,
+        planned.append({"skill":name,"version":new_version,"tag":tag,"total_loads":total,
                         "status":"promoted to verified"})
     return {"applied":bool(apply),"promotions":planned}
 

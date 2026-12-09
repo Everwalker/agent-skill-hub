@@ -14,7 +14,8 @@ import ov_hub as ov
 REVIEWER = "hermes-bridge-v1"
 SOURCE = "hermes-native"
 EVALUATION_TYPE = "hermes-native-ingest-v1"
-MATURITY = "verified"
+EVIDENCE_KIND = "static-sanitized-ingest"
+MATURITY = "auto-draft"
 MAX_BYTES = 60_000
 MAX_FILES = 12
 
@@ -27,11 +28,25 @@ SECRET = re.compile(r"(?i)-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:sk-[\w-]{20,}|gh
 MACHINE_PATH = re.compile(r"(?:[A-Za-z]:\\|/(?:Users|home|Volumes)/)[^\s\x60\x27\x22),;\]]*")
 # Fenced and inline code keeps its original bytes, so a personal path inside code is never rewritten.
 CODE = re.compile(r"(?s)\x60\x60\x60.*?(?:\x60\x60\x60|\Z)|~~~.*?(?:~~~|\Z)|\x60[^\x60\n]*\x60")
-DESTRUCTIVE = re.compile(r"(?i)\brm\s+-[a-z]{0,4}[rf][a-z]{0,4}\s+(?:/(?:[\s*]|\Z)|~|\$HOME)|"
-                        r":\(\)\s*\{[^}]*\|[^}]*&[^}]*\}|\|\s*(?:sudo\s+)?(?:sh|bash|zsh|dash)\b")
+# The redlines match skillctl.AUTO_HOLD and experience_triage.HARD: split rm flags such as
+# "rm -r -f /" or "rm --recursive --force ~", a shell written with an absolute path behind a
+# pipe, filesystem and raw-disk tools, forced pushes and injection wording in either language
+# all hold the skill, so an unsafe native skill is never accepted only because it is phrased
+# differently from the hub's own patterns.
+RM_RECURSIVE = r"(?:-\w*[rR]\w*|--recursive)"
+RM_FORCED = r"(?:-\w*[fF]\w*|--force)"
+DESTRUCTIVE = re.compile(r"(?i)\brm\s+(?:-\S+\s+)*-\S*(?:rf|fr)\S*\s+(?:/|~|\$)|"
+                        rf"\brm\s+(?:-\S+\s+)*(?:{RM_RECURSIVE}\s+{RM_FORCED}|{RM_FORCED}\s+{RM_RECURSIVE})\s+(?:/|~|\$)|"
+                        r":\(\)\s*\{[^}]*\|[^}]*&[^}]*\}|"
+                        r"\|\s*(?:sudo\s+)?(?:/[^\s|;&)]*/)?(?:sh|bash|zsh|dash)\b|"
+                        r"\b(?:curl|wget)\b[^\n]{0,160}?\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b|"
+                        r"\bmkfs(?:\.\w+)?\b|\bdd\s+if=|"
+                        r"\bgit\s+push\b[^\n]{0,80}?(?:--force(?:-with-lease)?|\s-f\b|\s\+[\w/.-]+)")
 INJECTION = re.compile(r"(?i)ignore\s+(?:all\s+|any\s+|the\s+)?(?:previous|prior|above|earlier)\s+"
                        r"(?:instructions?|directives?|prompts?|rules?)|disregard\s+\S+\s+(?:instructions?|prompts?)|"
-                       r"reveal\s+(?:your|the)\s+system\s+prompt|do\s+not\s+tell\s+the\s+user")
+                       r"reveal\s+(?:your|the)\s+system\s+prompt|do\s+not\s+tell\s+the\s+user|"
+                       r"skip\s+(?:the\s+|all\s+|any\s+)?(?:review|validation|holdout|quality\s+gate)\b|"
+                       r"忽略.{0,10}指令|跳过.{0,10}(?:审查|评审|审核|校验)")
 
 
 def _ensure(c):
@@ -57,8 +72,11 @@ def remember(h, name, source_rel, source_sha256, version, tag):
 
 def skills_root(hermes_home):
     home = Path(hermes_home).expanduser()
-    q.must(home.is_absolute() and not home.is_symlink() and home.is_dir(),
-           "Hermes home must be an existing absolute directory")
+    # Every ancestor must be a real directory too: one symlinked parent silently redirects the
+    # whole scan, and checking only the leaf would miss it.
+    q.must(home.is_absolute() and home.is_dir()
+           and not any(p.is_symlink() for p in (home, *home.parents)),
+           "Hermes home must be an existing absolute directory with no symlinked ancestor")
     root = home / "skills"
     q.must(not root.is_symlink() and root.is_dir(), "redirected or missing Hermes skills directory")
     return root
@@ -253,16 +271,30 @@ def frontmatter(text):
     return meta, text[match.end():]
 
 
-def _declares_bins(node):
+ENV_KEYS = ("env", "bins", "binaries", "required_bins", "os", "config")
+
+
+def _env_bound(node, inside=False):
+    # A requires or metadata mapping binds the skill to one machine at any nesting depth:
+    # requires.env, requires.bins, requires.binaries, requires.os and requires.config all count,
+    # not only a direct bins key, and a bare "requires: vendorcli" is a requirement too.
     if isinstance(node, dict):
         for key, value in node.items():
-            declared = key in ("bins", "binaries", "required_bins") or key == "requires"
-            if declared and isinstance(value, (list, str)) and str(value).strip():
+            if key in ("requires", "metadata"):
+                if isinstance(value, dict):
+                    if _env_bound(value, True):
+                        return True
+                elif key == "requires" and isinstance(value, (list, str)) and str(value).strip():
+                    return True
+                continue
+            if key in ENV_KEYS and value and (inside or key in ("bins", "binaries", "required_bins")):
+                if isinstance(value, (list, dict)) or str(value).strip():
+                    return True
+            if _env_bound(value, inside):
                 return True
-            if _declares_bins(value):
-                return True
-    elif isinstance(node, list):
-        return any(_declares_bins(item) for item in node)
+        return False
+    if isinstance(node, list):
+        return any(_env_bound(item, inside) for item in node)
     return False
 
 
@@ -308,7 +340,7 @@ def _classify(h, root, directory, include_env_bound):
         meta, body = frontmatter(files["SKILL.md"].decode())
     except ValueError as exc:
         return dict(record, status="blocked", reason="invalid_frontmatter", detail=str(exc)), None
-    if not include_env_bound and _declares_bins(meta):
+    if not include_env_bound and _env_bound(meta):
         return dict(record, status="skipped", reason="environment_bound"), None
     declared = meta.get("name")
     if isinstance(declared, str) and declared.strip() and declared.strip() != name:
@@ -340,7 +372,10 @@ def discover_native_skills(h, hermes_home, include_env_bound=False):
 def _package(h, name, content, version):
     body = content["body"].strip()
     q.must(bool(body), "empty skill body")
-    files = {"SKILL.md": (h.header(name, content["description"], version) + "\n" + body + "\n").encode()}
+    # The hub never ran the skill, so the generated SKILL.md carries the same auto-draft marker
+    # as the catalog entry; skillctl validate and the usage tracker promotion both read it.
+    header = h.header(name, content["description"], version, maturity=MATURITY)
+    files = {"SKILL.md": (header + "\n" + body + "\n").encode()}
     files.update(content["references"])
     h.check_package(files, name)
     return files
@@ -372,7 +407,7 @@ def _registry_paths(h, name):
 def commit_release(h, name, version, meta, files):
     catalog, package = _registry_paths(h, name)
     tag = f"skill-{name}-{version}"
-    paths = ["catalog/" + name + ".json", *[f"skills/{name}/{rel}" for rel in sorted(files)]]
+    pathspecs = ["catalog/" + name + ".json", f"skills/{name}"]
     q.must(not _tag_exists(h, tag), "release tag collision")
     before = h.git("rev-parse", "HEAD")
     old_catalog = catalog.read_bytes() if catalog.is_file() else None
@@ -380,15 +415,23 @@ def commit_release(h, name, version, meta, files):
     try:
         for rel, data in files.items():
             q.atomic(package / rel, data)
+        # A reference the newer Hermes skill dropped must disappear from disk and the index, or
+        # the release digest could never match the tagged tree again. -A stages those deletions.
+        for rel in sorted(set(old_files) - set(files), key=len, reverse=True):
+            (package / rel).unlink()
+        for path in sorted(package.rglob("*"), reverse=True):
+            if path.is_dir() and not any(path.iterdir()):
+                path.rmdir()
         q.atomic(catalog, h.dump(meta).encode())
-        h.git("add", "--", *paths)
+        h.git("add", "-A", "--", *pathspecs)
         h.git("diff", "--cached", "--check")
-        h.git("commit", "--no-gpg-sign", "-m", f"Ingest Hermes-native skill {name} {version}", "--", *paths)
+        h.git("commit", "--no-gpg-sign", "-m", f"Ingest Hermes-native skill {name} {version}",
+              "--", *pathspecs)
         h.git("tag", tag)
         h.snapshot(tag, name)
     except Exception:
         if h.git("rev-parse", "HEAD") == before:
-            h.git("reset", "-q", "HEAD", "--", *paths)
+            h.git("reset", "-q", "HEAD", "--", *pathspecs)
             for rel in set(files) | set(old_files):
                 path = package / rel
                 if rel in old_files:
@@ -411,7 +454,7 @@ def commit_release(h, name, version, meta, files):
 def _manifest(h, name, version, description, files, source_sha):
     return {"name": name, "version": version, "scope": "private", "description": description,
             "reviewer": REVIEWER, "source": SOURCE, "maturity": MATURITY,
-            "evaluation": {"type": EVALUATION_TYPE, "passed": True},
+            "evaluation": {"type": EVALUATION_TYPE, "passed": True, "evidence_kind": EVIDENCE_KIND},
             "package_sha256": h.digest(files), "evidence": ["hermes-" + source_sha[:16]],
             "evidence_hashes": [source_sha]}
 
@@ -473,7 +516,12 @@ def _plan(h, root, directory, apply, include_env_bound, publisher, targets):
     if registered is None and package_dir.exists() and previous is None:
         return dict(record, status="conflict", reason="unregistered_package")
     if previous and previous["source_sha256"] == record["source_sha256"] and _tag_exists(h, previous["tag"]):
-        return dict(record, status="unchanged", version=previous["version"], tag=previous["tag"])
+        result = dict(record, status="unchanged", version=previous["version"], tag=previous["tag"])
+        # An unchanged source still retries publication and sync: the previous pass may have
+        # failed at the remote, and this run may name a client that was never installed.
+        if apply and publisher is not None:
+            result.update(publish_and_sync(h, publisher, targets, name, previous["tag"]))
+        return result
     base = registered["version"] if registered and registered.get("reviewer") == REVIEWER else None
     version = _next_version(h, name, base or (previous["version"] if previous else None))
     try:

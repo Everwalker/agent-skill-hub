@@ -78,6 +78,14 @@ class ScoringTests(unittest.TestCase):
             verdict=bs.score_memory("viking://~/memories/experiences/x.md",text)
             self.assertFalse(verdict["eligible"],label)
         self.assertIn("secret",bs.score_memory("u",SECRETIZED)["reason"])
+    def test_key_value_credentials_are_rejected(self):
+        # Ordinary key=value spellings join the experience_triage hard lines.
+        for label,text in (("api key",PLAIN+"export api_key = A1b2C3d4E5f6G7h8\n"),
+                           ("password",GOOD+"password: hunter2\n"),
+                           ("bearer",GOOD+"Authorization = Bearer "+"Z1q9W8e7R6t5Y4u3I2o9P0s8\n")):
+            verdict=bs.score_memory("u",text)
+            self.assertFalse(verdict["eligible"],label)
+            self.assertIn("secret",verdict["reason"],label)
         self.assertIn("shorter than 80",bs.score_memory("u",SHORT)["reason"])
         self.assertIn("no procedural structure",bs.score_memory("u",PROSE)["reason"])
     def test_noise_lowers_the_score(self):
@@ -126,6 +134,17 @@ class BacklogTests(unittest.TestCase):
                           self.preferences+"/dawei/审计存量.md"])
         self.assertEqual({x["root"] for x in found["candidates"]},{"preferences"})
         self.assertEqual(found["scanned"],2)
+    def test_uris_outside_the_ov_hub_segment_grammar_are_never_queued(self):
+        rows=[row("experiences","plain audit.md"),
+              row("experiences","weird%20name.md"),
+              row("experiences","bad trailing space .md")]
+        api=self.api(experiences=rows)
+        api.contents={self.experiences+"/"+r["rel_path"]:GOOD for r in rows}
+        found=bs.scan_backlog(api,("experiences",))
+        # A URI ov_hub would reject is dropped before scoring, not queued and retried later.
+        self.assertEqual(found["scanned"],1)
+        self.assertEqual([x["uri"] for x in found["candidates"]],
+                         [self.experiences+"/plain audit.md"])
     def test_unreadable_memory_is_counted_and_skipped(self):
         rows=[row("experiences","missing.md"),row("experiences","present.md")]
         api=self.api(experiences=rows,contents={self.experiences+"/present.md":GOOD})
@@ -143,6 +162,23 @@ class BacklogTests(unittest.TestCase):
         self.assertEqual([x["uri"] for x in found["candidates"]],
                          [self.preferences+"/dawei/审计存量.md"])
         self.assertEqual(found["scanned"],2)
+    def test_apply_adds_the_seeded_column_to_an_older_queue(self):
+        rows=[row("experiences","audit-notes.md",stamp=LATER)]
+        uri=self.experiences+"/audit-notes.md"
+        api=self.api(experiences=rows,contents={uri:GOOD})
+        with ls.store(self.h) as c:
+            # Rebuild the schema exactly as an older checkout stored it: no source, no seeded.
+            c.execute("DROP TABLE auto_jobs")
+            c.execute("""CREATE TABLE auto_jobs (id TEXT PRIMARY KEY, uri TEXT NOT NULL,
+                      stamp REAL NOT NULL, status TEXT NOT NULL DEFAULT 'discovered',
+                      attempts INTEGER NOT NULL DEFAULT 0, retry_at REAL NOT NULL DEFAULT 0,
+                      error_code TEXT NOT NULL DEFAULT '', content_sha TEXT)""")
+        applied=bs.seed_queue(self.h,api,limit=5,apply=True)
+        self.assertEqual(applied["queued"],1)
+        self.assertEqual(applied["jobs"][0]["status"],"queued")
+        with ls.store(self.h) as c:
+            self.assertEqual(c.execute("SELECT seeded,source FROM auto_jobs").fetchone(),
+                             (1,api.identity))
     def test_dry_run_never_writes_and_never_mutates_openviking(self):
         rows=[row("experiences","audit-notes.md",stamp=LATER)]
         api=self.api(experiences=rows,contents={self.experiences+"/audit-notes.md":GOOD})
@@ -164,8 +200,9 @@ class BacklogTests(unittest.TestCase):
         stamp=learn.epoch(LATER)
         key=ls.key(uri,stamp,api.identity)
         with ls.store(self.h) as c:
-            self.assertEqual(c.execute("SELECT uri,stamp,source,status FROM auto_jobs").fetchone(),
-                             (uri,stamp,api.identity,"discovered"))
+            self.assertEqual(c.execute(
+                "SELECT uri,stamp,source,status,seeded FROM auto_jobs").fetchone(),
+                (uri,stamp,api.identity,"discovered",1))
             c.execute("INSERT INTO auto_seen VALUES (?,'duplicate',NULL)",(ls.key(uri,stamp),))
             c.execute("DELETE FROM auto_jobs WHERE id=?",(key,))
         again=bs.seed_queue(self.h,api,limit=5,apply=True)
