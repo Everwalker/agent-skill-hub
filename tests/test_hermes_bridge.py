@@ -39,12 +39,16 @@ class Publisher:
         return self.files.get(uri)
 
     def info(self, root, name):
-        if f"{root}/{name}/SKILL.md" in self.files:
-            return {"root_uri": root + "/" + name, "files": [{"name": "SKILL.md"}]}
+        prefix = f"{root}/{name}/"
+        found = [{"name": k[len(prefix):]} for k in sorted(self.files) if k.startswith(prefix)]
+        if found:
+            return {"root_uri": root + "/" + name, "files": found}
 
     def install(self, root, name, raw, replace):
         self.calls.append(("put" if replace else "post", root, name))
-        self.files[f"{root}/{name}/SKILL.md"] = raw
+        files = raw if isinstance(raw, dict) else {"SKILL.md": raw}
+        for rel, text in files.items():
+            self.files[f"{root}/{name}/{rel}"] = text
 
 
 class HermesBridge(unittest.TestCase):
@@ -306,7 +310,7 @@ class HermesBridge(unittest.TestCase):
         self.assertEqual(h.read_json(self.hub / "catalog" / "dev-hub-evidence-check.json")["reviewer"],
                          "Bootstrap synthetic canary review")
 
-    def test_references_ship_in_git_while_openviking_publishing_stays_text_only(self):
+    def test_references_ship_in_git_and_openviking_while_scripts_are_excluded(self):
         directory = self.add_skill("with-references")
         (directory / "references").mkdir()
         (directory / "references" / "checklist.md").write_text("Compare each line against the baseline.\n",
@@ -318,8 +322,8 @@ class HermesBridge(unittest.TestCase):
         self.assertEqual(action["excluded_files"], ["scripts/run.sh"])
         self.assertTrue((self.hub / "skills" / "with-references" / "references" / "checklist.md").is_file())
         self.assertFalse((self.hub / "skills" / "with-references" / "scripts").exists())
-        self.assertEqual(action["publication"], "blocked; remote left unchanged")
-        self.assertIn("text-only", action["publication_detail"])
-        self.assertEqual(self.publisher.calls, [])
+        self.assertEqual(action["publication"], "published and verified")
+        self.assertIn(f"{h.PRIVATE}/with-references/references/checklist.md", self.publisher.files)
+        self.assertEqual(self.publisher.calls, [("post", h.PRIVATE, "with-references")])
         self.assertEqual(q.validate(h), "registry validated")
         self.assertEqual(bridge.lookup(h, "with-references")["source_sha256"], action["source_sha256"])
