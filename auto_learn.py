@@ -399,6 +399,14 @@ def main():
                    help="admit drafts by the structural quality gate or by closed-book replay")
     p.add_argument("--update-mode",choices=("rewrite","append"),default="rewrite",
                    help="rewrite the managed sections of a patched skill or append to the released ones")
+    p.add_argument("--reviewer",choices=("standalone","single-shot","hermes"),default="standalone",
+                   help="triage reviewer: standalone tool loop, single-shot JSON, or detached Hermes")
+    p.add_argument("--ingest-hermes-home",type=Path,
+                   help="also ingest new/updated native Hermes skills from this profile into Git/OpenViking/clients")
+    p.add_argument("--scan-usage",action="store_true",
+                   help="scan Codex/Hermes/Antigravity session logs for passive skill usage telemetry")
+    p.add_argument("--promote-by-usage",action="store_true",
+                   help="scan usage and promote auto-draft skills with sufficient verified loads")
     a=p.parse_args(); h=registry()
     if a.queue_status or a.retry_job:
         print(json.dumps(ls.summary(h) if a.queue_status else ls.revive(h,a.retry_job),ensure_ascii=False))
@@ -416,9 +424,12 @@ def main():
         # /v1/chat/completions endpoint and any valid model ID is accepted, and no remote endpoint
         # is ever reachable from this learner.
         q.json_oracle(a.endpoint,a.model,5,"policy",8)
-    if a.native_hermes_root is not None:
-        q.must(a.model_gateway_socket and a.native_hermes_root.is_absolute(),
-               "native Hermes review requires the owner-managed model gateway")
+    if a.native_hermes_root is not None or a.reviewer=="hermes":
+        q.must(a.model_gateway_socket and a.native_hermes_root is not None and a.native_hermes_root.is_absolute(),
+               "native Hermes review requires the owner-managed model gateway and --native-hermes-root")
+    if a.ingest_hermes_home is not None:
+        q.must(a.ingest_hermes_home.is_absolute() and a.ingest_hermes_home.is_dir(),
+               "--ingest-hermes-home must be an existing absolute Hermes profile")
     if a.sync_hermes_home is not None:
         q.must(a.publish_private and a.sync_hermes_home.is_absolute() and a.sync_hermes_home.is_dir(),
                "Hermes sync requires private publication and an existing absolute profile")
@@ -445,10 +456,12 @@ def main():
             if items:
                 q.must(h.git("symbolic-ref","--short","HEAD")=="main" and not h.git("status","--porcelain"),
                        "automatic learning requires a clean main checkout")
+            gateway_route=None
             if items and (a.follow_openviking or a.model_gateway_socket):
                 if a.model_gateway_socket:
                     from model_gateway import GatewayFollow
                     route=GatewayFollow(a.model_gateway_socket)
+                    gateway_route=route
                 else:
                     from ov_model_follow import Follow
                     route=Follow(a.ov_python,a.ov_account)
@@ -457,9 +470,15 @@ def main():
             else:
                 a.model_factory=None
             choice,bench,review=model_prompts(a,a.model_factory or q.json_oracle) if items else (None,None,None)
-            if items and a.native_hermes_root is not None:
+            if items and (a.native_hermes_root is not None or a.reviewer=="hermes"):
                 from native_hermes_review import choose as hermes_choose
                 choice=lambda projected: hermes_choose(h,a.model_gateway_socket,a.native_hermes_root,projected)
+            elif items and a.reviewer=="standalone":
+                import skill_reviewer
+                if gateway_route is not None:
+                    choice=lambda projected: skill_reviewer.choose(h,projected,gateway_client=gateway_route)
+                elif not a.follow_openviking:
+                    choice=lambda projected: skill_reviewer.choose(h,projected,endpoint=a.endpoint,model=a.model)
             for item_reader,(event_id,uri,ts) in items:
                 try:
                     r=process(h,item_reader,uri,ts,choice,bench,review,a,event_id)
@@ -482,6 +501,22 @@ def main():
                     results.append({"status":state,"reason":"input or model output rejected"})
             if publisher:
                 results.extend(publish_managed(h,publisher,a.sync_hermes_home,a.sync_native))
+            if a.only is None and a.ingest_hermes_home is not None:
+                import hermes_bridge
+                ingested=hermes_bridge.ingest_cycle(h,a.ingest_hermes_home,publisher=publisher,
+                    sync_clients=tuple(a.sync_native),apply=True)
+                for row in ingested:
+                    if row.get("status") not in ("unchanged","managed_unchanged","skipped"):
+                        results.append(dict(row,job="hermes-ingest"))
+            if a.only is None and (a.scan_usage or a.promote_by_usage):
+                import usage_tracker
+                scanned=usage_tracker.scan_all(h)
+                if scanned.get("new_events"):
+                    results.append({"job":"usage-scan","new_events":scanned["new_events"]})
+                if a.promote_by_usage:
+                    life=usage_tracker.evaluate_lifecycle(h)
+                    promoted=usage_tracker.apply_promotions(h,life["promote_candidates"],apply=True)
+                    results.extend(dict(row,job="usage-promote") for row in promoted.get("promotions",[]))
         except (ValueError,OSError,KeyError,q.Offline,subprocess.SubprocessError):
             results.append({"status":"cycle unavailable; will retry"})
         output=json.dumps(results,ensure_ascii=False,sort_keys=True)

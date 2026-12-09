@@ -22,8 +22,9 @@ TOOLS={
     "skills_list":schema("skills_list","List available approved private skills.",{}),
     "skill_view":schema("skill_view","Read a named approved private skill.",{"name":{"type":"string"}},("name",)),
     "skillhub_propose":schema("skillhub_propose","Record one private skill proposal, scope question or no-change result.",{
+      "action":{"enum":["create","patch","skip","ask_scope"]},
       "route":{"enum":["candidate","needs_evidence","project_only","not_reusable"]},
-      "reason":{"enum":["verified_observations","no_observed_outcome","mixed_scope","insufficient_evidence",
+      "reason":{"enum":["verified_observations","structured_experience","no_observed_outcome","mixed_scope","insufficient_evidence",
                          "unconfirmed_boundary","environment_specific","permission_bound","one_off_fact","no_transferable_procedure"]},
       "evidence_lines":{"type":"array","items":{"type":"integer"},"maxItems":5},
       "procedure":{"anyOf":[PROC,{"type":"null"}]},

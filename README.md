@@ -1,21 +1,24 @@
 # Agent Skill Hub
 
-让 Codex、Antigravity 和 Hermes 复用同一套经过评测的技能。Skill Hub 接收 OpenViking 经验与支持的 Agent 收尾记录，自动生成或更新 `SKILL.md`。可选接入 Hermes 1.0 的原生后台复盘，让它提出技能候选；原来的校验和私有分发继续由 Skill Hub 负责。
+让 Codex、Antigravity 和 Hermes 复用同一套经过评测的技能。Skill Hub 以 OpenViking 为统一上下文与语义检索总线，结合本地 Git 版本库，自动从 OpenViking 经验、Hermes 原生自学技能和 Codex/Antigravity 会话收尾中提炼、校验并三端同步 `SKILL.md`。
 
 **Git 保存版本，OpenViking 提供检索。** 开启自动发布后，技能只写入自己的 OpenViking 私有库，不把技能公开给整个账号，也不把会话记录推到 GitHub。
+
+- [V2 架构与 P0–P2 运行说明](docs/architecture-v2.md)
 
 ## 从经验到技能
 
 ```text
-新会话提交 → OpenViking 提取经验 → Skill Hub 生成候选
-                                      ↓
-                 盲测：不使用技能 / 使用旧版 / 使用候选
-                                      ↓
-             通过：写入 Git → 发布到私有库 → 其他 Agent 检索
-             未通过：不发布，保留旧版
+新会话提交 / Hermes 自学回流 / 存量挖掘 → 独立 Tool-Calling 复盘与语义去重
+                                                  ↓
+                 质量门禁（结构/触发/安全，或可选闭卷 replay）
+                                                  ↓
+            通过：写入 Git（支持 rewrite 原地修补）→ OpenViking 私有库 → 三端原生同步
+                                                  ↓
+                      被动日志遥测：自动晋升（auto-draft → verified）与过期提醒
 ```
 
-OpenViking 负责**提取经验**，Skill Hub 负责**把经验变成技能**。后台轮询只检查是否有新经验；没有新输入时不会调用模型。自动学习不回填启动水位之前的经验记录。扫描位置和待处理任务会落盘，临时故障不丢任务。
+OpenViking 负责**提取经验与跨端检索**，Skill Hub 负责**把经验变成受管技能、双向同步并追踪真实复用**。后台轮询只检查是否有新经验；没有新输入时不会调用模型。自动学习不回填启动水位之前的经验记录（存量盘活请使用 `backlog_seed.py` / `skillctl ov-seed`）。扫描位置和待处理任务会落盘，临时故障不丢任务。
 
 ## 快速上手
 

@@ -545,6 +545,57 @@ def main():
     p = sub.add_parser("doctor")
     p.add_argument("--online", action="store_true")
     p.set_defaults(fn=doctor)
+    def run_hermes_ingest(a):
+        import hermes_bridge, ov_hub
+        publisher = ov_hub.api_from_env("PUBLISHER") if a.publish_private else None
+        actions = hermes_bridge.ingest_cycle(sys.modules[__name__], a.hermes_home, publisher,
+                                             tuple(a.sync_native), a.apply, a.include_env_bound)
+        return dump({"apply": a.apply, "hermes_home": str(a.hermes_home),
+                     "discovered": len(actions), "actions": actions}).strip()
+    p = sub.add_parser("hermes-ingest", help="ingest native Hermes skills into Git/OpenViking/clients")
+    p.add_argument("--hermes-home", required=True, type=Path)
+    p.add_argument("--include-env-bound", action="store_true")
+    p.add_argument("--publish-private", action="store_true")
+    p.add_argument("--sync-native", action="append", choices=("codex", "antigravity"), default=[])
+    p.add_argument("--apply", action="store_true")
+    p.set_defaults(fn=run_hermes_ingest)
+    def run_usage_report(a):
+        import usage_tracker
+        if a.scan or a.promote:
+            out = usage_tracker.scan_all(sys.modules[__name__], a.codex_dir, a.hermes_dir, a.antigravity_dir)
+            life = usage_tracker.evaluate_lifecycle(sys.modules[__name__], a.min_loads, a.stale_days)
+            if a.promote:
+                out["promotions"] = usage_tracker.apply_promotions(
+                    sys.modules[__name__], life["promote_candidates"], a.apply)["promotions"]
+            out["lifecycle"] = life
+        else:
+            out = usage_tracker.evaluate_lifecycle(sys.modules[__name__], a.min_loads, a.stale_days)
+            out["usage"] = usage_tracker.usage(sys.modules[__name__])
+        return dump(out).strip()
+    p = sub.add_parser("usage-report", help="scan or report cross-agent skill usage and lifecycle")
+    p.add_argument("--scan", action="store_true")
+    p.add_argument("--codex-dir", type=Path)
+    p.add_argument("--hermes-dir", type=Path)
+    p.add_argument("--antigravity-dir", type=Path)
+    p.add_argument("--min-loads", type=int, default=2)
+    p.add_argument("--stale-days", type=int, default=30)
+    p.add_argument("--promote", action="store_true")
+    p.add_argument("--apply", action="store_true")
+    p.set_defaults(fn=run_usage_report)
+    def run_ov_seed(a):
+        import backlog_seed, ov_hub
+        roots = tuple(dict.fromkeys(x.strip() for x in a.roots.split(",") if x.strip()))
+        check(roots and set(roots) <= set(backlog_seed.ROOTS), "choose roots from experiences, preferences")
+        check(1 <= a.limit <= 50 and 1 <= a.min_chars <= 4000, "invalid backlog limits")
+        return dump(backlog_seed.seed_queue(sys.modules[__name__], ov_hub.api_from_env("READER"),
+                                           roots, a.limit, a.min_chars, a.query, a.apply)).strip()
+    p = sub.add_parser("ov-seed", help="rank and optionally queue existing OpenViking memories")
+    p.add_argument("--roots", default="experiences,preferences")
+    p.add_argument("--limit", type=int, default=10)
+    p.add_argument("--min-chars", type=int, default=80)
+    p.add_argument("--query")
+    p.add_argument("--apply", action="store_true")
+    p.set_defaults(fn=run_ov_seed)
     args = cli.parse_args()
     try:
         result = args.fn(args)

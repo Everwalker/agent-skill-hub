@@ -18,7 +18,8 @@ def command(root,cfg):
     need(isinstance(cfg,dict) and cfg.get("version")==1,"runtime config version must be 1")
     mode=cfg.get("workflow")
     if mode=="automatic":
-        need(set(cfg)<={"version","workflow","since","interval","model","targets","native_hermes_root"}
+        need(set(cfg)<={"version","workflow","since","interval","model","targets","native_hermes_root",
+                       "gate_mode","reviewer","update_mode","ingest_hermes_home","scan_usage","promote_by_usage"}
              and isinstance(cfg.get("since"),str),"invalid automatic workflow")
         model=cfg.get("model",{})
         targets=cfg.get("targets",[])
@@ -39,6 +40,28 @@ def command(root,cfg):
         if "native_hermes_root" in cfg:
             need(selection=="gateway","native Hermes review requires the model gateway")
             args+=["--native-hermes-root",absolute(cfg["native_hermes_root"])]
+        if "gate_mode" in cfg:
+            need(cfg["gate_mode"] in ("quality","replay"),"unsupported gate_mode")
+            args+=["--gate-mode",cfg["gate_mode"]]
+        if "reviewer" in cfg:
+            need(cfg["reviewer"] in ("standalone","single-shot","hermes"),"unsupported reviewer")
+            if cfg["reviewer"]=="hermes":
+                need("native_hermes_root" in cfg and selection=="gateway",
+                     "hermes reviewer requires native_hermes_root and gateway model")
+            args+=["--reviewer",cfg["reviewer"]]
+        if "update_mode" in cfg:
+            need(cfg["update_mode"] in ("rewrite","append"),"unsupported update_mode")
+            args+=["--update-mode",cfg["update_mode"]]
+        if "ingest_hermes_home" in cfg:
+            args+=["--ingest-hermes-home",absolute(cfg["ingest_hermes_home"])]
+        if cfg.get("scan_usage") is True:
+            args+=["--scan-usage"]
+        elif "scan_usage" in cfg:
+            need(type(cfg["scan_usage"]) is bool,"scan_usage must be a boolean")
+        if cfg.get("promote_by_usage") is True:
+            args+=["--promote-by-usage"]
+        elif "promote_by_usage" in cfg:
+            need(type(cfg["promote_by_usage"]) is bool,"promote_by_usage must be a boolean")
         interval=cfg.get("interval")
         if interval is not None:
             need(type(interval) is int and interval>=120,"interval must be at least 120 seconds")

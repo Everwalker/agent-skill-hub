@@ -9,7 +9,8 @@ PROGRAMS=("skillctl","auto_learn.py","daily.py","hub_v3.py","learner_state.py",
           "ov_hub.py","ov_model_follow.py","ov_vlm_bridge.py","model_gateway.py",
           "skill_governance.py","skill_retire.py","evaluation_contracts.py","runtime_dispatch.py",
           "experience_triage.py","feedback_board.py","turn_review.py","native_review_protocol.py",
-          "native_hermes_gateway.py","native_hermes_review.py","provision_runtime.py")
+          "native_hermes_gateway.py","native_hermes_review.py","skill_reviewer.py",
+          "hermes_bridge.py","usage_tracker.py","backlog_seed.py","provision_runtime.py")
 
 def git(cwd,*args,check=True):
     return subprocess.run(["git","-C",str(cwd),*args],capture_output=True,check=check,timeout=45)

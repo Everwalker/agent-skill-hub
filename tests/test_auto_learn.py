@@ -258,5 +258,23 @@ The comparison was not run and its outcome is unverified.
             run("--endpoint","http://127.0.0.1:4321/v1/chat/completions","--model","omlx/Any-Model")
         self.assertIn("OpenViking",str(caught.exception))
 
+    def test_v2_runtime_dispatch_and_skillctl_wiring(self):
+        import provision_runtime, runtime_dispatch
+        for mod in ("skill_reviewer.py","hermes_bridge.py","usage_tracker.py","backlog_seed.py"):
+            self.assertIn(mod,provision_runtime.PROGRAMS)
+        cfg={"version":1,"workflow":"automatic","since":"2030-01-01T00:00:00Z",
+             "model":{"type":"local","endpoint":"http://127.0.0.1:8000/v1/chat/completions","name":"omlx/Qwen3.8"},
+             "gate_mode":"quality","reviewer":"standalone","update_mode":"rewrite",
+             "ingest_hermes_home":"/tmp/hermes","scan_usage":True,"promote_by_usage":True,
+             "targets":[{"type":"openviking-private"},{"type":"codex"}]}
+        argv=runtime_dispatch.command(self.hub,cfg)
+        for flag in ("--gate-mode","--reviewer","--update-mode","--ingest-hermes-home","--scan-usage","--promote-by-usage"):
+            self.assertIn(flag,argv)
+        for subcmd in ("hermes-ingest","usage-report","ov-seed"):
+            p=subprocess.run([sys.executable,str(self.hub/"skillctl"),subcmd,"--help"],capture_output=True,text=True)
+            if not (self.hub/"skillctl").exists():
+                p=subprocess.run([sys.executable,str(Path(a.__file__).resolve().with_name("skillctl")),subcmd,"--help"],capture_output=True,text=True)
+            self.assertEqual(p.returncode,0,p.stderr)
+
 if __name__=="__main__":
     unittest.main()
