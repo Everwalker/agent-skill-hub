@@ -8,7 +8,8 @@ ID=re.compile(r"[A-Za-z0-9_-]{1,120}\Z")
 TEXT_FIELDS=("description","goal","verification")
 LIST_FIELDS=("steps","applies_when","does_not_apply")
 PROC={"type":"object","properties":{
-    "name":{"type":"string"},
+    "name":{"type":"string","minLength":8,"maxLength":80,"pattern":"^learned-[a-z0-9]+(?:-[a-z0-9]+)*$",
+            "description":"Stable lowercase kebab-case slug including the learned- prefix."},
     **{n:{"type":"string"} for n in TEXT_FIELDS},
     **{n:{"type":"array","items":{"type":"string"}} for n in LIST_FIELDS}
 },"required":["name",*TEXT_FIELDS,*LIST_FIELDS],"additionalProperties":False}

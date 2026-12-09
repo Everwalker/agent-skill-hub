@@ -27,7 +27,9 @@ def event(raw):
 @contextmanager
 def local_bridge(gateway):
     token=secrets.token_urlsafe(32)
-    request_count=[0]
+    class Attempts(list):
+        error=None
+    request_count=Attempts([0])
     class Handler(BaseHTTPRequestHandler):
         def log_message(self,*_args):
             return
@@ -43,6 +45,7 @@ def local_bridge(gateway):
             supplied=self.headers.get("Authorization","")
             if self.path!="/v1/chat/completions" or not hmac.compare_digest(supplied,"Bearer "+token):
                 self.deliver(403,{"error":{"message":"isolated review request denied"}}); return
+            stage="request"
             try:
                 n=int(self.headers.get("Content-Length","0"))
                 if not 0<n<=protocol.MAX_BODY or request_count[0]>=15:
@@ -56,8 +59,10 @@ def local_bridge(gateway):
                     raise ValueError("native review advertised an unexpected tool surface")
                 messages=scrub_messages(body["messages"])
                 request_count[0]+=1
+                stage="selected-model"
                 ans=gateway.call({"action":"review_complete","snapshot":gateway.route["snapshot"],
                                   "messages":messages,"tool_names":names,"tokens":2500})["message"]
+                stage="reply"
                 message=protocol.sdk_message(ans,protocol.NAMES)
                 reason="tool_calls" if message.get("tool_calls") else "stop"
                 header={"id":"chatcmpl-"+str(request_count[0]),"created":int(time.time()),"model":gateway.model}
@@ -73,7 +78,8 @@ def local_bridge(gateway):
                     self.deliver(200,{**header,"object":"chat.completion",
                         "choices":[{"index":0,"message":message,"finish_reason":reason}],
                         "usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}})
-            except Exception:
+            except Exception as e:
+                request_count.error=stage+":"+type(e).__name__
                 self.deliver(502,{"error":{"message":"native review unavailable; selected route not changed"}})
     server=ThreadingHTTPServer(("127.0.0.1",0),Handler)
     server.daemon_threads=True

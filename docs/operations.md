@@ -134,4 +134,4 @@ python3 tooling/native_hermes_smoke.py \
   --hermes-root "$HERMES_AGENT_ROOT"
 ```
 
-预期能走通原生复盘，但没有正式发布。该检查证明模型网关和 Hermes 工具轮次可以通信，不是两版学习效果的对照数据。
+默认反例没有执行结果，不应产生可发布候选。为同一命令加 `--exercise verified` 可运行有明确观察结果的正例，预期得到引用证据的候选。两个样例都不会正式发布。该检查证明模型网关和 Hermes 工具轮次可以通信，不是两版学习效果的对照数据。

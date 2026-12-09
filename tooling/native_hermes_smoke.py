@@ -18,6 +18,7 @@ def main():
     p.add_argument("--gateway-python",type=Path,required=True)
     p.add_argument("--gateway-policy",type=Path,required=True)
     p.add_argument("--hermes-root",type=Path,required=True)
+    p.add_argument("--exercise",choices=["no-outcome","verified"],default="no-outcome")
     a=p.parse_args()
     if not all(x.is_absolute() for x in (a.gateway_python,a.gateway_policy,a.hermes_root)):
         p.error("installation paths must be absolute")
@@ -36,16 +37,23 @@ def main():
                 if server.poll() is not None:raise ValueError("disposable gateway failed to start")
                 time.sleep(.05)
             else:raise ValueError("disposable gateway startup timeout")
-            verdict=native.choose(auto_learn.registry(),sock,a.hermes_root,{
-                "experience_lines":[
+            cases={
+                "no-outcome":[
                     {"line":1,"text":"Hypothetical example only: a fictional project would compare two sorting recipes."},
-                    {"line":2,"text":"No implementation or test outcome was observed."}
-                ],
+                    {"line":2,"text":"No implementation or test outcome was observed."}],
+                "verified":[
+                    {"line":1,"text":"Fictional task: verify the number of unique report identifiers without changing any files. Normalize case, remove duplicate identifiers, and cross-check the count with an independent set-based method."},
+                    {"line":2,"text":"Observed result: both independent counts matched, at 3 unique identifiers in the first fixture and 7 in the second fixture. The input files were unchanged."}],
+            }
+            verdict=native.choose(auto_learn.registry(),sock,a.hermes_root,{
+                "experience_lines":cases[a.exercise],
                 "existing_private_skills":{},
             })
             route=verdict.get("route")
-            if route not in ("needs_evidence","project_only","not_reusable"):
+            if a.exercise=="no-outcome" and route not in ("needs_evidence","project_only","not_reusable"):
                 raise ValueError("unverified synthetic note is not an eligible outcome")
+            if a.exercise=="verified" and (route!="candidate" or 2 not in verdict.get("evidence_lines",[]) or not native.safe_name((verdict.get("procedure") or {}).get("name"))):
+                raise ValueError("verified synthetic note did not produce a sourced candidate")
             print(json.dumps({"native_tool_review":True,"route":route,"published":False}))
         finally:
             if server.poll() is None:
