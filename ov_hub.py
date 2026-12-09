@@ -20,6 +20,9 @@ import hub_v3 as hub
 # .overview.md, and any ? # % or control character outside the accepted URI.
 SEGMENT = r"[^\W_](?:[\w .()-]*[\w()-])?"
 EXPERIENCE = re.compile(r"viking://~/memories/experiences/(?:" + SEGMENT + r"/)*" + SEGMENT + r"\.md\Z")
+# A learner also reads owner preferences, which sit beside Experiences under the same bounded
+# path grammar. Only this wider form is accepted for a memory read.
+MEMORY_URI = re.compile(r"viking://~/memories/(?:experiences|preferences)/(?:" + SEGMENT + r"/)*" + SEGMENT + r"\.md\Z")
 FIELDS = {"description", "goal", "steps", "verification", "applies_when", "does_not_apply"}
 
 def same_machine_http(host):
@@ -98,6 +101,13 @@ class API:
         hub.must(EXPERIENCE.fullmatch(uri), "provide one exact private Experience Markdown URI")
         raw = self.read(uri)
         hub.must(raw and len(raw.encode()) <= 32000, "missing or oversized Experience")
+        return raw
+
+    def memory(self, uri):
+        """Read one private memory, accepting the preference root as well as experiences."""
+        hub.must(MEMORY_URI.fullmatch(uri), "provide one exact private memory Markdown URI")
+        raw = self.read(uri)
+        hub.must(raw and len(raw.encode()) <= 32000, "missing or oversized memory")
         return raw
 
     def info(self, root, name):

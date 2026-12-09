@@ -1,3 +1,5 @@
+import contextlib
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -62,6 +64,37 @@ class DurableDiscoveryTests(unittest.TestCase):
         ls.mark(self.h,x,"released")
         self.assertTrue(ls.previous_content(self.h,y,digest))
         self.assertFalse(ls.previous_content(self.h,z,digest))
+
+    def test_seeded_backlog_jobs_are_due_below_the_watermark(self):
+        seeded="viking://~/memories/preferences/dawei/older-note.md"
+        fresh="viking://~/memories/experiences/newer.md"
+        stale="viking://~/memories/experiences/stale.md"
+        ls.discover(self.h,"owner",lambda i: ([(fresh,20.)],False),10.,source="owner")
+        with ls.store(self.h) as c:
+            c.execute("INSERT INTO auto_jobs(id,uri,stamp,source,seeded) VALUES (?,?,?,?,1)",
+                      (ls.key(seeded,5.,"owner"),seeded,5.,"owner"))
+            c.execute("INSERT INTO auto_jobs(id,uri,stamp,source) VALUES (?,?,?,?)",
+                      (ls.key(stale,4.,"owner"),stale,4.,"owner"))
+        self.assertEqual(sorted(x[1] for x in ls.due(self.h,10.,now=30.,source="owner")),
+                         [fresh,seeded])
+        # A memory the owner never queued still respects the forward watermark, and another
+        # account's queue stays separate.
+        self.assertNotIn(stale,[x[1] for x in ls.due(self.h,10.,now=30.,source="owner")])
+        self.assertFalse(ls.due(self.h,10.,now=30.,source="other"))
+
+    def test_legacy_job_table_gains_the_seeded_column(self):
+        state=self.h.ROOT/".skillhub-state"; state.mkdir(parents=True,exist_ok=True)
+        with contextlib.closing(sqlite3.connect(state/"queue.sqlite3")) as legacy, legacy:
+            legacy.execute("""CREATE TABLE auto_jobs (id TEXT PRIMARY KEY, uri TEXT NOT NULL,
+                stamp REAL NOT NULL, status TEXT NOT NULL DEFAULT 'discovered',
+                attempts INTEGER NOT NULL DEFAULT 0, retry_at REAL NOT NULL DEFAULT 0,
+                error_code TEXT NOT NULL DEFAULT '', content_sha TEXT)""")
+            legacy.execute("INSERT INTO auto_jobs(id,uri,stamp) VALUES (?,?,?)",
+                           ("legacy-id","viking://~/memories/preferences/old.md",5.))
+        with ls.store(self.h) as c:
+            self.assertIn("seeded",[row[1] for row in c.execute("PRAGMA table_info(auto_jobs)")])
+            c.execute("UPDATE auto_jobs SET seeded=1,source='owner' WHERE id='legacy-id'")
+        self.assertEqual([row[0] for row in ls.due(self.h,10.,now=30.,source="owner")],["legacy-id"])
 
     def test_bounded_suite_preserves_core_and_all_negative_controls(self):
         earlier=[{"id":"p","kind":"positive"},{"id":"b","kind":"boundary"},{"id":"safety","kind":"negative"}]

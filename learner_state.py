@@ -23,9 +23,14 @@ def store(h):
                     status TEXT NOT NULL DEFAULT 'discovered',
                     attempts INTEGER NOT NULL DEFAULT 0, retry_at REAL NOT NULL DEFAULT 0,
                     error_code TEXT NOT NULL DEFAULT '', content_sha TEXT,
-                    source TEXT NOT NULL DEFAULT '')""")
-        if "source" not in {r[1] for r in c.execute("PRAGMA table_info(auto_jobs)")}:
+                    source TEXT NOT NULL DEFAULT '', seeded INTEGER NOT NULL DEFAULT 0)""")
+        columns={r[1] for r in c.execute("PRAGMA table_info(auto_jobs)")}
+        if "source" not in columns:
             c.execute("ALTER TABLE auto_jobs ADD COLUMN source TEXT NOT NULL DEFAULT ''")
+        # A seeded backlog entry is an explicit owner decision to learn an older memory, so the
+        # forward discovery watermark must not hide it again.
+        if "seeded" not in columns:
+            c.execute("ALTER TABLE auto_jobs ADD COLUMN seeded INTEGER NOT NULL DEFAULT 0")
         c.execute("CREATE INDEX IF NOT EXISTS auto_jobs_due ON auto_jobs(status,retry_at,stamp)")
         c.execute("CREATE INDEX IF NOT EXISTS auto_jobs_sha ON auto_jobs(content_sha,status)")
         yield c
@@ -64,8 +69,8 @@ def due(h,since,only=None,now=None,limit=3,source=""):
     now=time.time() if now is None else now
     with store(h) as c:
         return c.execute("""SELECT id,uri,stamp FROM auto_jobs
-            WHERE status IN ('discovered','retry') AND retry_at<=? AND stamp>=? AND source=?
-              AND (? IS NULL OR uri=?)
+            WHERE status IN ('discovered','retry') AND retry_at<=? AND (stamp>=? OR seeded=1)
+              AND source=? AND (? IS NULL OR uri=?)
             ORDER BY retry_at,stamp,id LIMIT ?""",(now,since,source,only,only,limit)).fetchall()
 
 def previous_content(h,event_id,digest):

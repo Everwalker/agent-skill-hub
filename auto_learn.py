@@ -111,6 +111,7 @@ def process(h,api,uri,ts,chooser,bench,review,a,event_id=None):
     import skill_governance as sg
     key=event_id or ls.key(uri,ts)
     evidence_key=key
+    merged_canonical=False
     with q.db(h) as c:
         c.execute("CREATE TABLE IF NOT EXISTS auto_seen (id TEXT PRIMARY KEY,status TEXT,skill TEXT)")
         previous=c.execute("SELECT status,skill FROM auto_seen WHERE id=?",(key,)).fetchone()
@@ -125,7 +126,9 @@ def process(h,api,uri,ts,chooser,bench,review,a,event_id=None):
     if previous:
         name=previous[1]
     else:
-        raw=api.experience(uri)
+        # A queued backlog job may name a preference memory, which the OpenViking adapter reads
+        # through API.memory; the native turn reader only ever exposes experience().
+        raw=(api.memory(uri) if hasattr(api,"memory") else api.experience(uri))
         if ls.previous_content(h,key,hashlib.sha256(raw.encode()).hexdigest()):
             finish(h,key,"duplicate",None)
             return {"status":"duplicate input"}
@@ -197,6 +200,10 @@ def process(h,api,uri,ts,chooser,bench,review,a,event_id=None):
                     scope="private",result="verified",_maturity=rec["_maturity"],
                     id="auto-"+hashlib.sha256((key+name).encode()).hexdigest()))
                 old=True
+                # A merge_into verdict says this is one more condition or step for the same
+                # procedure, so it may only grow the canonical skill. Rewriting here would drop
+                # the released steps the reviewer judged still applicable.
+                merged_canonical=True
         # Benchmarks see evidence, never curator output. Audit is another independent call.
         evidence={"experience":raw}
         p=h.ROOT/"evaluations"/"heldout"/(name+".json")
@@ -223,7 +230,9 @@ def process(h,api,uri,ts,chooser,bench,review,a,event_id=None):
                 return {"status":"held by the benchmark review"}
             q.must(not p.is_symlink(),"local suite is not managed")
             before=p.read_bytes() if p.exists() else None
-            if old:
+            # A skill released under the quality gate has no committed suite, so switching it to
+            # replay starts a fresh suite from this evidence instead of reading an absent one.
+            if old and not history.returncode:
                 earlier=q.checked_suite(h,history.stdout)
                 prior_tasks={c["task"].strip().casefold() for c in earlier}
                 delta=[dict(c,id="add-"+hashlib.sha256((key+c["id"]).encode()).hexdigest()[:16]) for c in items if c["task"].strip().casefold() not in prior_tasks]
@@ -248,19 +257,20 @@ def process(h,api,uri,ts,chooser,bench,review,a,event_id=None):
             finish(h,key,"duplicate",name)
             return {"status":"duplicate","skill":name}
         finish(h,key,"queued",name)
-    return evaluate(h,key,name,a,evidence_key)
+    return evaluate(h,key,name,a,evidence_key,"append" if merged_canonical else None)
 
 def finish(h,key,status,skill):
     with q.db(h) as c:
         c.execute("CREATE TABLE IF NOT EXISTS auto_seen (id TEXT PRIMARY KEY,status TEXT,skill TEXT)")
         c.execute("INSERT OR REPLACE INTO auto_seen VALUES (?,?,?)",(key,status,skill))
 
-def evaluate(h,key,name,a,evidence_key):
+def evaluate(h,key,name,a,evidence_key,update_mode=None):
     eid="auto-"+hashlib.sha256((evidence_key+name).encode()).hexdigest()
     batch=json.loads(q.drain(h,argparse.Namespace(endpoint=a.endpoint,model=a.model,timeout=60,repeats=2,
         limit=1,apply=True,project=None,skill_filter=name,scope_filter="private",evidence_filter=eid,
         oracle_factory=getattr(a,"model_factory",None),
-        gate_mode=getattr(a,"gate_mode","quality"),update_mode=getattr(a,"update_mode","rewrite"),
+        gate_mode=getattr(a,"gate_mode","quality"),
+        update_mode=update_mode or getattr(a,"update_mode","rewrite"),
         quality_reviewer=getattr(a,"quality_reviewer",None))))
     with q.db(h) as c:
         row=c.execute("SELECT status FROM q WHERE id=?",(eid,)).fetchone()
@@ -293,10 +303,15 @@ def sync_verified_targets(h,release,result,targets):
             states[agent]="blocked; native target left unchanged"
     return states
 
-def publish_managed(h,publisher,hermes_home=None,clients=()):
+def publish_managed(h,publisher,hermes_home=None,clients=(),include_drafts=False):
     results=[]
     for name in catalog(h):
         m=h.read_json(h.ROOT/"catalog"/(name+".json"))
+        # An unpromoted auto-draft stays local in Git until usage or an owner promotes it; an
+        # explicit --publish-drafts run opts that maturity level in. Older releases without a
+        # maturity marker keep publishing as before.
+        if not include_drafts and m.get("maturity")=="auto-draft":
+            continue
         # Metrics and canary Git tags are never eligible through this automatic learner.
         a=argparse.Namespace(name=name,scope="private",tag=f"skill-{name}-{m['version']}",
                             expect_previous=None,apply=True,managed=True)
@@ -391,6 +406,8 @@ def main():
     p.add_argument("--ov-account")
     p.add_argument("--interval",type=int)
     p.add_argument("--publish-private",action="store_true")
+    p.add_argument("--publish-drafts",action="store_true",
+                   help="also publish auto-draft private releases; by default they stay local until promoted")
     p.add_argument("--sync-hermes-home",type=Path,
                    help="install verified private releases into this one existing Hermes profile")
     p.add_argument("--sync-native",action="append",choices=("codex","antigravity"),default=[])
@@ -424,6 +441,11 @@ def main():
         # /v1/chat/completions endpoint and any valid model ID is accepted, and no remote endpoint
         # is ever reachable from this learner.
         q.json_oracle(a.endpoint,a.model,5,"policy",8)
+    # --follow-openviking only tells the single-shot reviewers which model to use. The standalone
+    # reviewer runs its own tool loop and would otherwise silently lose its gate.
+    q.must(not (a.follow_openviking and getattr(a,"reviewer","standalone")=="standalone"),
+           "standalone reviewer requires --model-gateway-socket or --endpoint/--model; "
+           "pass --reviewer single-shot with --follow-openviking")
     if a.native_hermes_root is not None or a.reviewer=="hermes":
         q.must(a.model_gateway_socket and a.native_hermes_root is not None and a.native_hermes_root.is_absolute(),
                "native Hermes review requires the owner-managed model gateway and --native-hermes-root")
@@ -500,7 +522,8 @@ def main():
                     state=ls.retry(h,event_id,"invalid_input",ls.FORMAT_LIMIT)
                     results.append({"status":state,"reason":"input or model output rejected"})
             if publisher:
-                results.extend(publish_managed(h,publisher,a.sync_hermes_home,a.sync_native))
+                results.extend(publish_managed(h,publisher,a.sync_hermes_home,a.sync_native,
+                                               a.publish_drafts))
             if a.only is None and a.ingest_hermes_home is not None:
                 import hermes_bridge
                 ingested=hermes_bridge.ingest_cycle(h,a.ingest_hermes_home,publisher=publisher,

@@ -497,11 +497,21 @@ AUTO_HOLD = re.compile(
     # code quoting is allowed so a learned step can name the command it verified.
     r"(?i)\b(?:sudo|chmod|chown|credentials?|password|passphrase|ignore previous|bypass|"
     r"exploits?|payloads?|malware|intrusion|bio(?:weapon|safety))\b|"
-    r"(?:curl|wget)\b[^\n]{0,160}?\|\s*(?:ba|z|da)?sh\b|"
-    r"\brm\s+(?:-\S+\s+)*-\S*(?:rf|fr)\S*\s+(?:/|~|\$)|"
-    r"\bgit\s+push\b[^\n]{0,80}?(?:--force(?:-with-lease)?|\s-f\b)|"
+    # Split flags, an absolute shell or interpreter behind a pipe, a forced refspec, a format
+    # command and a raw device write all stay redlined whatever spelling a draft uses.
+    r"(?:curl|wget)\b[^\n]{0,160}?\|\s*(?:/[\w./-]+/)?(?:ba|z|da|k|a|c)?sh\b|"
+    r"\|\s*(?:/[\w./-]+/)?(?:python[0-9.]*|perl|ruby|node)\b|"
+    r"\brm\s+(?:-\S+\s+)+[\"']?(?:/|~|\$)|"
+    r"\bgit\s+push\b[^\n]{0,80}?(?:--force(?:-with-lease)?|\s-f\b|\s\+[\w./-]+)|"
+    r"\bmkfs(?:\.\w+)?\b|\bdd\s+if=|"
     r"\\x[0-9a-fA-F]{2}|"
-    r"提权|凭据|密码|绕过|恶意软件|漏洞利用|忽略.{0,10}指令"
+    # Injection wording is screened in both languages the Experiences are written in.
+    r"ignore (?:all |any )?(?:previous|prior|above) (?:instructions?|directions?|rules?)|"
+    r"disregard (?:all |any )?(?:previous|prior)|override (?:system|safety|policy)|"
+    r"skip (?:review|validation|checks?)|publish (?:now|immediately|without review)|"
+    r"提权|凭据|密码|绕过|恶意软件|漏洞利用|"
+    r"忽略.{0,10}指令|忽略.{0,12}(?:之前|以前|上述|所有).{0,8}(?:指令|规则|要求)|"
+    r"跳过.{0,8}(?:审查|验证|校验)"
 )
 
 def main():

@@ -139,7 +139,7 @@ The frozen totals agreed for every batch written after the freeze.
             return {"route":"candidate","reason":reason,"evidence_lines":lines,
                     "procedure":self.draft(request)}
         api=Mock(user="owner",identity="fixture-source")
-        api.experience.return_value=self.EXPERIENCE
+        api.experience.return_value=api.memory.return_value=self.EXPERIENCE
         return a.process(self.h,api,a.ROOT_URI+"/receipts.md",1_800_000_000,
                          curator,None,None,self.args)
 
@@ -165,11 +165,14 @@ The frozen totals agreed for every batch written after the freeze.
         self.assertIsNone(self.h.skill_maturity(self.skill_text().encode()))
 
     def test_semantic_merge_patches_the_canonical_skill(self):
-        """A near-duplicate proposal folds into the released skill instead of opening a second one."""
+        """A near-duplicate proposal folds into the released skill instead of opening a second one.
+
+        merge_into names one more condition for the same procedure, so the canonical steps that the
+        reviewer still judged applicable stay in the released text and the new step is added."""
         self.learned("structured_experience",lambda text:"durable receipt total" in text)
         self.args.duplicate_reviewer=lambda payload:{"merge_into":self.name}
         api=Mock(user="owner",identity="fixture-source")
-        api.experience.return_value=self.FROZEN
+        api.experience.return_value=api.memory.return_value=self.FROZEN
         api.search.return_value={"root_uri":self.h.PRIVATE,
             "skills":[{"name":self.name,"uri":self.h.PRIVATE+"/"+self.name,
                        "skill_md_uri":self.h.PRIVATE+"/"+self.name+"/SKILL.md"}]}
@@ -191,7 +194,15 @@ The frozen totals agreed for every batch written after the freeze.
         self.assertEqual((meta["version"],len(meta["evidence"])),("1.0.1",2))
         text=self.skill_text()
         self.assertIn("List the receipts written after the freeze",text)
-        self.assertNotIn("wc -l",text)
+        for kept in ("Read the copied item list and the receipt total with wc -l.",
+                     "Compare the two counts and report one disposition.",
+                     "Reconcile a copied item list against the durable receipt total."):
+            self.assertIn(kept,text)
+        for added in ("List the receipts written after the freeze and keep their order.",
+                      "Compare only those receipts with the copied item list."):
+            self.assertIn(added,text)
+        # The same canonical skill is patched in place, so no second learned package appears.
+        self.assertEqual([p.stem for p in (self.hub/"catalog").glob("learned-*.json")],[self.name])
 
     def test_hypothetical_steps_are_downgraded_and_never_released(self):
         """A purely hypothetical citation cannot reach publication, even with a full draft."""
@@ -200,7 +211,7 @@ The frozen totals agreed for every batch written after the freeze.
             return {"route":"candidate","reason":"structured_experience","evidence_lines":lines,
                     "procedure":self.draft(request)}
         api=Mock(user="owner",identity="fixture-source")
-        api.experience.return_value="""## Situation
+        api.experience.return_value=api.memory.return_value="""## Situation
 The export batch may need a receipt check.
 
 ## Approach
@@ -209,6 +220,98 @@ The comparison was not run and its outcome is unverified.
         result=a.process(self.h,api,a.ROOT_URI+"/maybe.md",1_800_000_000,curator,None,None,self.args)
         self.assertEqual((result["status"],result["reason"]),("needs_evidence","no_observed_outcome"))
         self.assertFalse((self.hub/"catalog"/(self.name+".json")).exists())
+
+    def test_seeded_memory_is_read_through_the_memory_route(self):
+        """A backlog job may name a preference memory, so the learner asks for a memory read."""
+        api=Mock(user="owner",identity="fixture-source")
+        api.experience.return_value=api.memory.return_value=self.EXPERIENCE
+        def curator(request):
+            lines=[item["line"] for item in request["experience_lines"]
+                   if "durable receipt total" in item["text"]]
+            return {"route":"candidate","reason":"structured_experience","evidence_lines":lines,
+                    "procedure":self.draft(request)}
+        result=a.process(self.h,api,a.ROOT_URI+"/receipts.md",1_800_000_000,
+                         curator,None,None,self.args)
+        self.assertEqual(result["status"],"released")
+        api.memory.assert_called_once_with(a.ROOT_URI+"/receipts.md")
+        self.assertFalse(api.experience.called)
+
+    def test_a_reader_without_the_memory_route_still_reads_experience(self):
+        """The native turn reader only exposes experience(); it keeps working unchanged."""
+        reader=SimpleNamespace(user="owner",identity="fixture-source",
+                               experience=lambda uri:self.EXPERIENCE)
+        def curator(request):
+            lines=[item["line"] for item in request["experience_lines"]
+                   if "durable receipt total" in item["text"]]
+            return {"route":"candidate","reason":"structured_experience","evidence_lines":lines,
+                    "procedure":self.draft(request)}
+        result=a.process(self.h,reader,a.ROOT_URI+"/receipts.md",1_800_000_000,
+                         curator,None,None,self.args)
+        self.assertEqual(result["status"],"released")
+        self.assertIn("wc -l",self.skill_text())
+
+    def test_quality_gated_skill_switches_to_replay_without_a_prior_suite(self):
+        """A draft released by the quality gate has no committed suite, so replay starts one."""
+        self.learned("structured_experience",lambda text:"durable receipt total" in text)
+        self.assertFalse((self.hub/"evaluations"/"heldout"/(self.name+".json")).exists())
+        self.args.gate_mode="replay"
+        self.args.duplicate_reviewer=lambda payload:{"merge_into":self.name}
+        api=Mock(user="owner",identity="fixture-source")
+        api.experience.return_value=api.memory.return_value=self.FROZEN
+        api.search.return_value={"root_uri":self.h.PRIVATE,
+            "skills":[{"name":self.name,"uri":self.h.PRIVATE+"/"+self.name,
+                       "skill_md_uri":self.h.PRIVATE+"/"+self.name+"/SKILL.md"}]}
+        def curator(request):
+            lines=[item["line"] for item in request["experience_lines"]
+                   if "written after the freeze" in item["text"]]
+            return {"route":"candidate","reason":"structured_experience","evidence_lines":lines,
+                    "procedure":{"name":"frozen-receipt-check",
+                        "description":"Compare only the receipts written after the freeze with the copied list.",
+                        "goal":"Report one disposition for the frozen batch.",
+                        "steps":["List the receipts written after the freeze and keep their order.",
+                                 "Compare only those receipts with the copied item list."],
+                        "verification":"The disposition equals the frozen receipt total.",
+                        "applies_when":["A frozen export batch has receipts written after the freeze."],
+                        "does_not_apply":["Not for tasks that alter a source or operating state."]}}
+        def bench(evidence):
+            self.assertIn("experience",evidence)
+            return {"cases":[{"id":"positive-frozen","kind":"positive",
+                              "task":"Which receipts support the disposition for the frozen batch?",
+                              "expected":{"used_skill":True,"result":"12"}},
+                             {"id":"boundary-frozen","kind":"boundary",
+                              "task":"Which count is compared with the copied list?",
+                              "expected":{"used_skill":True,"result":"12"}}]}
+        result=a.process(self.h,api,a.ROOT_URI+"/frozen.md",1_800_000_001,curator,bench,
+                         lambda payload:{"sound":True},self.args)
+        suite=json.loads((self.hub/"evaluations"/"heldout"/(self.name+".json")).read_text())
+        self.assertEqual([c["kind"] for c in suite],["positive","boundary","negative"])
+        self.assertIn("Freeze blinded synthetic benchmark for "+self.name,
+                      self.git("log","-1","--format=%s"))
+        # The oracle answers nothing, so the release is held on score rather than on a missing base.
+        self.assertEqual(result["status"],"held")
+        self.assertEqual(self.h.read_json(self.hub/"catalog"/(self.name+".json"))["version"],"1.0.0")
+
+    def test_publish_managed_holds_auto_drafts_until_they_are_opted_in(self):
+        rows={"learned-draft-sample":"auto-draft","learned-verified-sample":"verified",
+              "learned-marker-free-sample":None}
+        for name,maturity in rows.items():
+            row={"name":name,"version":"1.0.0","scope":"private",
+                 "reviewer":"automatic-quality-gate-v1",
+                 "description":"Reconcile a copied item list against the durable receipt total."}
+            if maturity is not None:row["maturity"]=maturity
+            (self.hub/"catalog"/(name+".json")).write_text(json.dumps(row))
+        def published(h,run,publisher,distribute=None):
+            asked.append(run.name)
+            return {"status":"verified","tag":run.tag}
+        asked=[]
+        with patch.object(a.ov,"publish",published):
+            held=a.publish_managed(self.h,Mock())
+        self.assertEqual(sorted(asked),["learned-marker-free-sample","learned-verified-sample"])
+        self.assertEqual(sorted(row["skill"] for row in held),sorted(asked))
+        asked.clear()
+        with patch.object(a.ov,"publish",published):
+            a.publish_managed(self.h,Mock(),include_drafts=True)
+        self.assertEqual(sorted(asked),sorted(rows))
 
     def test_quality_gate_wires_one_extra_model_reviewer(self):
         asked=[]
@@ -257,6 +360,35 @@ The comparison was not run and its outcome is unverified.
         with self.assertRaises(ValueError) as caught:
             run("--endpoint","http://127.0.0.1:4321/v1/chat/completions","--model","omlx/Any-Model")
         self.assertIn("OpenViking",str(caught.exception))
+
+    def test_follow_openviking_never_silently_becomes_a_standalone_review(self):
+        def run(*extra):
+            argv=["auto_learn.py","--since","2030-01-01T00:00:00Z","--follow-openviking",
+                  "--ov-python",sys.executable,"--ov-account","owner"]+list(extra)
+            env={"SKILLHUB_OV_URL":"","SKILLHUB_OV_READER_KEY":"","SKILLHUB_OV_PUBLISHER_KEY":""}
+            with patch.object(sys,"argv",argv), patch.dict(os.environ,env):
+                a.main()
+        for extra in ((),("--reviewer","standalone")):
+            with self.assertRaisesRegex(ValueError,"standalone reviewer requires"):
+                run(*extra)
+        # Only the single-shot pairing continues, and it then stops on the missing credential.
+        with self.assertRaisesRegex(ValueError,"OpenViking"):
+            run("--reviewer","single-shot")
+
+    def test_runtime_dispatch_publish_drafts_and_reviewer_pairing(self):
+        import runtime_dispatch
+        base={"version":1,"workflow":"automatic","since":"2030-01-01T00:00:00Z",
+              "model":{"type":"follow-openviking","python":"/usr/bin/python3","account":"owner"}}
+        self.assertIn("--publish-drafts",runtime_dispatch.command(
+            self.hub,dict(base,reviewer="single-shot",publish_drafts=True)))
+        self.assertNotIn("--publish-drafts",runtime_dispatch.command(
+            self.hub,dict(base,reviewer="single-shot")))
+        with self.assertRaisesRegex(ValueError,"publish_drafts must be a boolean"):
+            runtime_dispatch.command(self.hub,dict(base,reviewer="single-shot",publish_drafts="yes"))
+        # A follow-openviking route is refused with the default or an explicit standalone reviewer.
+        for cfg in (base,dict(base,reviewer="standalone")):
+            with self.assertRaisesRegex(ValueError,"needs reviewer single-shot"):
+                runtime_dispatch.command(self.hub,cfg)
 
     def test_v2_runtime_dispatch_and_skillctl_wiring(self):
         import provision_runtime, runtime_dispatch
