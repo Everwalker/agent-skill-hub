@@ -39,6 +39,9 @@ def check(ok,reason):
 def digest(data):
     if isinstance(data,str): data=data.encode()
     return hashlib.sha256(data).hexdigest()
+def project_capture():
+    # Opt-in only: project workspaces are never captured unless the owner set this explicitly.
+    return os.environ.get("SKILLHUB_ALLOW_PROJECT_CAPTURE")=="1"
 def stamp():
     return int(time.time())
 
@@ -73,9 +76,9 @@ def scoped(event,agent):
         return digest(agent+":"+raw)
     if not isinstance(cwd,str) or not Path(cwd).is_absolute(): return None
     if agent=="antigravity" and event.get("workspacePaths")!=[]:
-        return None
+        return digest(agent+":"+raw) if project_capture() else None
     if agent=="codex" and (event.get("workspacePaths") or event.get("project_root")):
-        return None
+        return digest(agent+":"+raw) if project_capture() else None
     # Unknown working roots never fall back to standalone. This does not inspect the workspace.
     allowed={HOME}
     if agent=="antigravity":
@@ -217,15 +220,14 @@ def hook(agent):
             # Preserve the existing staged proposal path. Probe only the current
             # finished turn; the capture never blocks the host on an inference.
             procedure=()
-            if agent=="codex" and event.get("transcript_path"):
-                # The already-normalized MCP handoff contains no raw transcript.
-                # Bound it to a freshly staged proposal from this session.
-                with db() as d:
-                    row=d.execute("SELECT note FROM queue WHERE agent=? AND session=? AND state='staged' AND created>=? ORDER BY created DESC LIMIT 1",
-                                  (agent,sid,stamp()-180)).fetchone()
-                if row:
-                    note=json.loads(row[0])
-                    procedure=(note["goal"],*note["steps"],*note["applies_when"],*note["does_not_apply"])
+            # The already-normalized MCP handoff contains no raw transcript. Bind the
+            # sanitized handoff to a freshly staged proposal from this session, for either host.
+            with db() as d:
+                row=d.execute("SELECT note FROM queue WHERE agent=? AND session=? AND state='staged' AND created>=? ORDER BY created DESC LIMIT 1",
+                              (agent,sid,stamp()-180)).fetchone()
+            if row:
+                note=json.loads(row[0])
+                procedure=(note["goal"],*note["steps"],*note["applies_when"],*note["does_not_apply"])
             turn_review.capture(event,agent,HOME,procedure)
             promote(agent,sid)
         return {}

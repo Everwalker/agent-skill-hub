@@ -7,6 +7,7 @@ its existing model/evaluation/publication policy remain responsible for writing.
 from contextlib import closing
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -35,8 +36,26 @@ SCHEMA="""CREATE TABLE IF NOT EXISTS turn_signals (
  id TEXT PRIMARY KEY, stamp REAL NOT NULL, agent TEXT NOT NULL, topic TEXT NOT NULL,
  summary TEXT NOT NULL)"""
 
+# General, portable workflow-preference shapes; only the bounded owner sentence is carried.
+GENERIC_PREFERENCES = (
+    re.compile(r"(?:以后|每次|下次|遇到.{1,20}(?:都|应该|先|不要))"),
+    re.compile(r"(?i)(?:always|never|make sure to) .{4,80}(?:before|when|instead of)"),
+)
+INSTRUCTION_PREFIX = "Owner-confirmed standing instruction: "
+OWNED_NOTE = "Owner explicitly confirmed a reusable workflow preference; this is not an execution or test result."
+
 def root():
+    configured=os.environ.get("SKILLHUB_STATE_DB")
+    if configured:
+        # An explicit state database is a full path; a relative value is a misconfiguration.
+        path=Path(configured)
+        if not path.is_absolute():
+            raise ValueError("SKILLHUB_STATE_DB must be an absolute path")
+        return path
     return Path.home()/"Library/Application Support/AgentSkillHub/OpenViking/registry/.skillhub-state/queue.sqlite3"
+
+def fingerprint(*parts):
+    return hashlib.sha256(":".join(parts).encode()).hexdigest()
 
 def canonical(text):
     if not isinstance(text,str) or not 8<=len(text)<=180 or "\n" in text or RISK.search(text):
@@ -44,6 +63,8 @@ def canonical(text):
     for regex,rule,topic in RULES:
         if regex.search(text):
             return rule,topic
+    if any(regex.search(text) for regex in GENERIC_PREFERENCES):
+        return INSTRUCTION_PREFIX+re.sub(r"\s+"," ",text).strip(),"workflow-preference"
     return None
 
 def raw_events(path,sid,home):
@@ -77,6 +98,8 @@ def raw_events(path,sid,home):
 
 def collect(event,agent,home,procedure=()):
     """Return only one local handoff, tied to the latest started turn."""
+    if agent=="antigravity":
+        return antigravity(event,procedure)
     if agent!="codex":
         return None
     rows=raw_events(event.get("transcript_path"),event.get("session_id"),home)
@@ -124,14 +147,40 @@ def collect(event,agent,home,procedure=()):
         return None
     if correction:
         rule,topic=correction
-        lines=["## Approach",rule,"Owner explicitly confirmed a reusable workflow preference; this is not an execution or test result."]
+        lines=["## Approach",rule,OWNED_NOTE]
     else:
         topic="verified-procedure"
         lines=["## Approach",*procedure]
         lines.append(f"Trace evidence: the matching terminal invocation exited successfully with a positive test count of {max(outcome)}. Do not infer those tests covered the entire proposal.")
     # A correction is not converted into fabricated observed execution. The learner can draft,
     # update an existing matching managed skill via its usual evidence path, or ask about scope.
-    return hashlib.sha256(("codex:"+turn).encode()).hexdigest(),topic,"\n".join(lines)
+    summary="\n".join(lines)
+    return fingerprint("codex",turn,summary),topic,summary
+
+def antigravity(event,procedure):
+    """Bounded Antigravity handoff from host-supplied fields; the hub reads no transcript."""
+    conversation=event.get("conversationId")
+    if not isinstance(conversation,str) or not SAFE_ID.fullmatch(conversation):
+        return None
+    turn=event.get("turn_id")
+    if not isinstance(turn,str) or not SAFE_ID.fullmatch(turn):
+        turn=conversation
+    if procedure:
+        topic="verified-procedure"
+        lines=["## Approach",*procedure,"Procedure handoff from a staged note; no test count is claimed."]
+    else:
+        import experience_triage as triage
+        text=next((event[k] for k in ("summary","lastAssistantMessage","userMessage")
+                    if isinstance(event.get(k),str) and event[k].strip()),None)
+        if not isinstance(text,str) or len(text.encode())>1600:
+            return None
+        if triage.HARD.search(text) or triage.PRIVATE_LINE.search(text):
+            return None
+        topic="host-summary"
+        lines=["## Approach",triage.PATH.sub("[本机路径]",text).strip(),
+               "Host-supplied turn summary; the hub read neither the transcript nor a model."]
+    summary="\n".join(lines)
+    return fingerprint("antigravity",turn,summary),topic,summary
 
 def capture(event,agent,home,procedure=(),at=None):
     # If rejected/unsupported, never break the host's successful Stop.
@@ -150,6 +199,16 @@ def capture(event,agent,home,procedure=(),at=None):
     except (OSError,ValueError,sqlite3.Error):
         return False
 
+def correction_proposal(name,description,rule):
+    return {
+        "name":name,"description":description,
+        "goal":"Preserve an explicitly confirmed scope-specific workflow preference.",
+        "steps":[rule],
+        "verification":"For a matching request, check that the reply follows the owner-confirmed workflow preference.",
+        "applies_when":["The request is of the same class and the owner confirmed this workflow preference."],
+        "does_not_apply":["Other classes of work or requests that explicitly call for a different workflow."],
+    }
+
 def existing_correction(raw,catalog):
     """An exact safe, owner-confirmed rule may update its existing managed skill.
 
@@ -159,16 +218,16 @@ def existing_correction(raw,catalog):
     """
     for _,rule,topic in RULES:
         name="learned-"+topic
-        expected="## Approach\n"+rule+"\nOwner explicitly confirmed a reusable workflow preference; this is not an execution or test result."
-        if name in catalog and raw==expected:
-            return {
-                "name":name,"description":catalog[name],
-                "goal":"Preserve an explicitly confirmed scope-specific workflow preference.",
-                "steps":[rule],
-                "verification":"For a matching request, check that the reply follows the owner-confirmed workflow preference.",
-                "applies_when":["The request is of the same class and the owner confirmed this workflow preference."],
-                "does_not_apply":["Other classes of work or requests that explicitly call for a different workflow."],
-            }
+        if name in catalog and raw=="## Approach\n"+rule+"\n"+OWNED_NOTE:
+            return correction_proposal(name,catalog[name],rule)
+    lines=raw.split("\n")
+    name="learned-workflow-preference"
+    instruction=lines[1] if len(lines)==3 and lines[0]=="## Approach" and lines[2]==OWNED_NOTE else ""
+    if name in catalog and instruction.startswith(INSTRUCTION_PREFIX):
+        detail=instruction[len(INSTRUCTION_PREFIX):]
+        # Only the same bounded, risk-screened owner sentence may update the shared preference skill.
+        if 8<=len(detail)<=180 and not RISK.search(detail):
+            return correction_proposal(name,catalog[name],instruction)
     return None
 
 def discover(learner_state,h,since):

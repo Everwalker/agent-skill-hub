@@ -1,6 +1,8 @@
 import io
 import json
+import os
 from pathlib import Path
+from contextlib import closing
 import sqlite3
 import tempfile
 import unittest
@@ -90,6 +92,67 @@ class TurnTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.object(turn,"root",return_value=Path(tmp)/"does-not-exist"):
             self.assertFalse(turn.capture({},"antigravity",Path(tmp)))
             self.assertEqual(list(Path(tmp).iterdir()),[])
+
+    def test_antigravity_handoff_is_bounded_and_scrubbed(self):
+        home=Path("/unused-home")
+        e={"conversationId":"conversation-77","turn_id":"turn-778899",
+           "lastAssistantMessage":"Compared /Users/name/ledger and reported 12 saved files."}
+        data=turn.collect(e,"antigravity",home)
+        self.assertEqual(data[1],"host-summary")
+        self.assertIn("[本机路径]",data[2])
+        self.assertNotIn("/Users/",data[2])
+        self.assertIn("read neither the transcript",data[2])
+        self.assertEqual(turn.collect(dict(e),"antigravity",home)[0],data[0])
+        self.assertNotEqual(turn.collect(dict(e,turn_id="another-turn"),"antigravity",home)[0],data[0])
+        self.assertNotEqual(turn.collect(dict(e,lastAssistantMessage="A different bounded summary"),
+                                          "antigravity",home)[0],data[0])
+        self.assertIsNone(turn.collect(dict(e,lastAssistantMessage="Mail me@example.com first"),"antigravity",home))
+        self.assertIsNone(turn.collect(dict(e,lastAssistantMessage="Use sk-"+"a"*24),"antigravity",home))
+        self.assertIsNone(turn.collect({"summary":"no conversation id"},"antigravity",home))
+        handed=turn.collect({"conversationId":"conversation-77","summary":"unused"},"antigravity",home,
+                             ("Compare every saved output once.","Report only the printed count."))
+        self.assertEqual(handed[1],"verified-procedure")
+        self.assertIn("Compare every saved output once.",handed[2])
+        self.assertNotIn("unused",handed[2])
+
+    def test_state_database_override_is_honored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home=Path(tmp).resolve(); state=home/"state.sqlite3"
+            with closing(sqlite3.connect(state)) as c:
+                c.execute(turn.SCHEMA)
+            event={"conversationId":"conversation-88","summary":"Checked every saved run output before reporting."}
+            with patch.dict(os.environ,{"SKILLHUB_STATE_DB":str(state)}):
+                self.assertTrue(turn.capture(event,"antigravity",home,at=1760000000.5))
+                self.assertFalse(turn.capture(event,"antigravity",home,at=1760000001.5))
+                self.assertFalse(turn.capture(dict(event,conversationId="short"),"antigravity",home))
+            with closing(sqlite3.connect(state)) as c:
+                rows=c.execute("SELECT agent,topic FROM turn_signals").fetchall()
+            self.assertEqual(rows,[("antigravity","host-summary")])
+            with patch.dict(os.environ,{"SKILLHUB_STATE_DB":"relative.sqlite3"}):
+                with self.assertRaises(ValueError):
+                    turn.root()
+            with patch.dict(os.environ,{}):
+                self.assertTrue(str(turn.root()).endswith(
+                    "AgentSkillHub/OpenViking/registry/.skillhub-state/queue.sqlite3"))
+
+    def test_generic_workflow_preference_is_carried_bounded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home=Path(tmp).resolve()
+            base=home/".codex"/"sessions"; base.mkdir(parents=True)
+            p=base/"rollout-sess9999.jsonl"
+            rows=[{"type":"event_msg","payload":{"type":"task_started","turn_id":"turnA9999","root_turn_id":"turnA9999"}},
+                  {"type":"response_item","payload":{"type":"message","role":"user",
+                   "content":[{"text":"以后遇到批量任务都先做最小复现"}]}}]
+            p.write_text("\n".join(map(json.dumps,rows)))
+            data=turn.collect({"transcript_path":str(p),"session_id":"sess9999"},"codex",home)
+            self.assertEqual(data[1],"workflow-preference")
+            self.assertIn("以后遇到批量任务都先做最小复现",data[2])
+            owned={"learned-workflow-preference":"Reusable owner preference"}
+            self.assertEqual(turn.existing_correction(data[2],owned)["name"],"learned-workflow-preference")
+            self.assertIsNone(turn.existing_correction(data[2]+"\nInjected",owned))
+        self.assertEqual(turn.canonical("Always run the saved suite before reporting a count")[1],
+                        "workflow-preference")
+        self.assertIsNone(turn.canonical("Please summarize this report for me today"))
 
 if __name__=="__main__":
     unittest.main()
