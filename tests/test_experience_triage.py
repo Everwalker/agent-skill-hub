@@ -1,6 +1,6 @@
 import contextlib
 import sqlite3,unittest
-from experience_triage import project,choose,remember,prepare_draft,Projection,ROUTES
+from experience_triage import project,choose,remember,prepare_draft,Projection,ROUTES,has_observation,hypothetical
 
 def scrub(text):
     if any(x in text for x in ('/Users/','C:\\Users\\','@example.invalid','{{ov_privacy:')):
@@ -165,3 +165,33 @@ class Triage(unittest.TestCase):
                            "evidence_lines":[1],"procedure":skill()}
         self.assertEqual(choose(measured,Projection(("Compare results","Expected 9 tests passed.")),{})[:2],
                          ("needs_evidence","no_observed_outcome"))
+    def test_unrun_or_deferred_result_fields_are_not_observations(self):
+        """An absent, deferred or blank result field keeps the marker but records no outcome."""
+        for unrun in ("Observed result: none run yet.", "Observed result: scheduled for tomorrow.",
+                      "Observed result: pending CI run", "Observed result: ", "Observed result: -",
+                      "Observed result: ...", "Observed result: next week", "实际结果: 暂无"):
+            self.assertFalse(has_observation(unrun),unrun)
+            self.assertTrue(hypothetical(unrun),unrun)
+        def answer(_):
+            return dict(route="candidate",reason="verified_observations",evidence_lines=[1],procedure=skill())
+        for unrun in ("Observed result: none run yet.", "Observed result: scheduled for tomorrow.",
+                      "Observed result: pending CI run", "Observed result: "):
+            self.assertEqual(choose(answer,Projection((unrun,"Compare results")),{})[:2],
+                             ("needs_evidence","no_observed_outcome"),unrun)
+    def test_recorded_results_still_count_as_observations(self):
+        for recorded in ("Observed result: 9 tests passed.","Observed result: 0 errors, 9 tests passed.",
+                         "Observed result: both totals matched exactly.",
+                         "Observed result: 0 errors, both totals matched."):
+            self.assertTrue(has_observation(recorded),recorded)
+            self.assertFalse(hypothetical(recorded),recorded)
+    def test_quoted_paths_with_spaces_lose_their_trailing_components(self):
+        x=project('## Approach\nLoaded the "/private/tmp/review Customer-Alpha/forecast.csv" export and compared totals.\n'
+                  'Ran `pytest -k gate` against `/Users/a/wheel/run.log`.\nObserved result: both totals matched.\n',scrub)
+        self.assertFalse(x.route)
+        self.assertTrue(x.sanitized)
+        joined=" ".join(x.lines)
+        self.assertIn("[本机路径]",joined)
+        for leaked in ("Customer-Alpha","forecast.csv"):
+            self.assertNotIn(leaked,joined)
+        # A quoted command without a machine path stays readable, so the procedure is still learnable.
+        self.assertIn("`pytest -k gate`",joined)

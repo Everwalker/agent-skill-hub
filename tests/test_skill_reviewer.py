@@ -306,6 +306,24 @@ class CatalogTest(unittest.TestCase):
         verdict = reviewer.run_tool_loop(informed, PROJECTED, reader)
         self.assertEqual(verdict["procedure"]["name"], "learned-alias-notes")
 
+    def test_a_locked_alias_table_fails_closed_instead_of_reading_no_aliases(self):
+        """An alias table that cannot be read is never an absent alias."""
+        self.reserve_alias("learned-alias-notes", "learned-audit-coverage")
+        # A waiting writer is the ordinary case, and the reviewer must not rewrite the canonical
+        # skill whose reserved alias it failed to read.
+        lock = sqlite3.connect(self.h.ROOT / ".skillhub-state" / "queue.sqlite3", isolation_level=None)
+        lock.execute("BEGIN EXCLUSIVE")
+        try:
+            attempts = (lambda: reviewer.read_aliases(self.h),
+                        lambda: reviewer.choose(self.h, PROJECTED,
+                                                endpoint="http://127.0.0.1:9/v1", model="local-planner"))
+            for attempt in attempts:
+                with self.assertRaises(Offline) as refused:
+                    attempt()
+                self.assertIn("skill alias table unavailable", str(refused.exception))
+        finally:
+            lock.close()
+
 
 class GatewayBackendTest(unittest.TestCase):
     def test_choose_uses_gateway_review_complete_round_trip(self):

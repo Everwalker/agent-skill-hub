@@ -80,17 +80,29 @@ class Catalog:
 def read_aliases(h):
     """Reserved learned-name aliases from the queue database, read without touching the writer."""
     path = h.ROOT / ".skillhub-state" / "queue.sqlite3"
-    if not (path.is_file() and not path.is_symlink()):
+    if path.is_symlink():
+        # The queue database is only ever a regular file, so a symlink would point this read at
+        # some other file on the machine.
+        raise Offline("skill alias table unavailable: symlinked queue database")
+    if not path.exists():
         return {}
+    if not path.is_file():
+        raise Offline("skill alias table unavailable: invalid queue database")
     aliases = {}
     try:
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)) as c:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as c:
             for alias, canonical in c.execute("SELECT alias, canonical FROM skill_alias"):
                 if safe_name(alias) and safe_name(canonical) and alias != canonical:
                     aliases[alias] = canonical
-    except sqlite3.OperationalError:
-        # The table only appears with the first reserved alias.
-        pass
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            # The table only appears with the first reserved alias.
+            return {}
+        # A locked or unreadable alias table cannot show that a proposed alias is free, and an
+        # alias read as absent would let a proposal rewrite its canonical skill unchecked.
+        raise Offline(f"skill alias table unavailable: {exc}") from exc
+    except sqlite3.Error as exc:
+        raise Offline(f"skill alias table unavailable: {exc}") from exc
     return aliases
 
 def read_catalog(h, existing):

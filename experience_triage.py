@@ -25,6 +25,14 @@ INJECTION=(r"|ignore (?:all |any )?(?:previous|prior|above) (?:instructions?|dir
 HARD=re.compile("(?i)"+SECRETS+DESTRUCTIVE+INJECTION)
 PATH=re.compile(r"(?i)(?:https?://|viking://|[a-z]:\\|\\\\|"
                 r"/(?:users|volumes|home|tmp|private|var/folders)/|~/)[^\s`<>]+")
+
+# A quoted or backticked machine path may hold spaces, and PATH stops at the first whitespace, so
+# only the head of "/private/tmp/review Customer-Alpha/forecast.csv" would be redacted while the
+# trailing components stayed visible. Everything from such a path to the closing quote goes first,
+# and a quoted command with no machine path stays legible for learning the procedure.
+QUOTED_PATH=re.compile(r"(?i)([\"'`])([^\"'`\n]*?)"
+                       r"(?:[a-z]:\\|\\\\|/(?:users|volumes|home|tmp|private|var/folders)/|~/)"
+                       r"[^\"'`\n]*\1")
 PRIVATE_LINE=re.compile(r"(?i)\b(confidential|customer data|customer name|credentials?|private key|personal details|licen[cs]e material|"
                        r"frozen.archive|production secret|license server)\b|公司内部|客户名称|个人身份|工作密钥|未公开")
 # Privileged operation and exploitation wording still drops the line. Routine software
@@ -36,13 +44,28 @@ MUTATING=re.compile(r"(?i)\b(?:sudo|chmod|chown|bypass|exploits?|payloads?|malwa
 # A structured Experience states its own Situation/Approach/Steps, so redaction alone is enough
 # to make it shareable. Free-form imported project history is not, even after redaction.
 STRUCTURED=re.compile(r"(?im)^[ \t]*##[ \t]*(?:situation|approach|reflect|steps|场景|方法|步骤|反思)(?:[ \t:：]|$)")
-MARKER=re.compile(r"(?i)(^\s*(?:observed (?:result|outcome)|actual result|verification result|test result|实测结果|实际结果|验收结果)\s*[:：])|"
+# The leading field an outcome is written into. MARKER and has_observation share it, so a result
+# field is recognised the same way in both places.
+RESULT_MARKER=r"^\s*(?:observed (?:result|outcome)|actual result|verification result|test result|实测结果|实际结果|验收结果)\s*[:：]"
+MARKER=re.compile(r"(?i)("+RESULT_MARKER+r")|"
                   r"\b(?:[1-9]\d*\s+(?:tests?\s+)?passed|[1-9]\d*/[1-9]\d* (?:tests?|files?|checks?) (?:passed|verified))\b|"
                   r"(?:实测|测得|实际)\s*[:：].{0,45}\d")
-NEGATIVE=re.compile(r"(?i)\b(?:never|should|must|will|would|require\w*|expect\w*|unverified|hypothetical|not|unknown|fixture only|example only|not run|blocked)\b|未|待|尚|预计|应当|示例")
+MARKER_PREFIX=re.compile(RESULT_MARKER,re.I)
+# A colon only records an outcome when quotable text follows it: nothing at all, "-", "—" or
+# "..." leaves no observed result behind.
+MARKER_CONTENT=re.compile(r"[0-9A-Za-z\u4e00-\u9fff]")
+# Unrun, absent, deferred and future wording names a schedule rather than a recorded outcome, in
+# either language, so a result field written that way is never evidence.
+UNRUN=(r"\b(?:none|nothing|no\s+(?:tests?|runs?|checks?|results?|output|verification|evidence)\b|"
+       r"yet|pending|scheduled|tomorrow|next\s+(?:week|day|month|run|cycle)|later|upcoming|tbd|n/a|"
+       r"deferred|postponed|unexecuted|skipped|untested)\b|"
+       r"暂无|无结果|尚未|明天|明日|下次|下周|稍后|计划中|待执行|待运行|待验证|未运行|未执行|未测试|未验证|跳过")
+NEGATIVE=re.compile(r"(?i)\b(?:never|should|must|will|would|require\w*|expect\w*|unverified|"
+                    r"hypothetical|not|unknown|fixture only|example only|not run|blocked)\b|"+UNRUN+
+                    r"|未|待|尚|预计|应当|示例")
 # An intention, a plan or an explicitly unrun check is not an outcome, in either language.
-HYPOTHETICAL=re.compile(r"(?i)\b(?:would|should|planned|expected|hypothetical|not run|unverified|todo)\b|"
-                        r"假设|预计|未运行|未验证")
+HYPOTHETICAL=re.compile(r"(?i)\b(?:would|should|planned|expected|hypothetical|not run|unverified|"
+                        r"todo)\b|"+UNRUN+r"|假设|预计|未运行|未验证")
 ROUTES={
  "candidate":{"verified_observations","structured_experience"},
  "needs_evidence":{"no_observed_outcome","mixed_scope","insufficient_evidence","unconfirmed_boundary"},
@@ -74,7 +97,8 @@ def project(raw,scrub_check):
             continue
         # Fence markers and inline code spans stay so a verified command remains legible, while
         # machine paths and IPv4 addresses are still removed, including inside code.
-        line=PATH.sub("[本机路径]",original)
+        line=QUOTED_PATH.sub(r"\1\2[本机路径]\1",original)
+        line=PATH.sub("[本机路径]",line)
         line=re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b","[地址]",line)
         line=line.strip()
         if line and len(line)<=480:
@@ -97,11 +121,20 @@ def project(raw,scrub_check):
 def has_observation(line):
     # A planned or unverified run still prints an observation marker, so the wording around the
     # count decides whether a result was actually recorded.
-    return bool(MARKER.search(line) and not NEGATIVE.search(line) and not HYPOTHETICAL.search(line))
+    if NEGATIVE.search(line) or HYPOTHETICAL.search(line):
+        return False
+    marker=MARKER_PREFIX.match(line)
+    if marker:
+        # The marker names the field an outcome is written into, never the outcome itself.
+        return bool(MARKER_CONTENT.search(line[marker.end():]))
+    return bool(MARKER.search(line))
 
 def hypothetical(line):
     """True when a line states an intention or estimate instead of a recorded outcome."""
-    return bool(NEGATIVE.search(line) or HYPOTHETICAL.search(line)) and not has_observation(line)
+    # An empty or punctuation-only result field records nothing either, so it belongs beside the
+    # hypothetical wording rather than counting as an outcome.
+    return not has_observation(line) and bool(NEGATIVE.search(line) or HYPOTHETICAL.search(line)
+                                             or MARKER_PREFIX.match(line))
 
 def choose(curator,projection,catalog,owner_guidance=None):
     """Return (route, reason, proposed candidate) without evaluating or publishing.
