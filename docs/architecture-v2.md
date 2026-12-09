@@ -1,0 +1,111 @@
+# Skill Hub V2 架构与运行指南
+
+V2 把「经验进来、技能出去、用得怎么样再回来」连成一条闭环。Git 仍是技能真源和版本记录，OpenViking 仍是检索与记忆层，三端原生目录只是已验证版本的落点。本文给出 P0 到 P2 的完整数据流、各层职责、迁移步骤和日常运行命令。所有会写入的命令都默认先预览，确认后再加 `--apply`。
+
+## 1. 数据流总览
+
+```text
+OpenViking Experiences ─┐
+Hermes 原生复盘回流     ├─→ 统一评审（分类 → 出题 → 核题 → 盲测回放）─→ Git 真源
+Codex / Antigravity     │                                              │
+Stop 信号（本轮证据）  ─┘                                              ├─→ OpenViking 私有库
+                                                                     └─→ 三端原生技能目录
+                                                                            │
+三端会话日志（只读被动扫描）←─────────────────────────────────────────────┘
+        │
+        └─→ 使用计数 → 晋升试用版 / 过期告警 → 下一次评审与退役决策
+```
+
+- 采集与学习是分开的。Agent 收尾只交出本轮的有界事实，经验正文由 OpenViking 提取，学习器只读取归属于当前账号的私有经验。
+- 评审由多次互相隔离的模型调用组成，盲测比较「无技能 / 旧版 / 候选」三组结果，只有候选严格更好才写入 Git。
+- 写入顺序固定为先 Git 提交与标签，再发布到 OpenViking 私有库，最后同步三端原生目录。任何一步失败都不推进到下一步，也不会改写已经成功的 Git 记录。
+- P2 的使用遥测把「技能有没有真的被加载」带回来，成为晋升和退役的证据，不再依赖人工回忆。
+
+## 2. P0 分级信任与质量门禁
+
+| 机制 | 责任 |
+| --- | --- |
+| 分级信任 | `catalog/<name>.json` 的 `maturity` 记录可信级别。`auto-draft` 只留在本地运行库，`trial` 是通过盲测、可以发布的自动版本，`verified` 代表已由使用证据或人工确认。只有已验证的私有版本才会同步到客户端。 |
+| 原地更新 | 同一名称的新做法走 `skillctl correct` 与 `skillctl alias`。版本递增、名称不变、`catalog` 原地替换，Git 标签保留全部历史，不会为一次修正新建第二个技能包。 |
+| 语义去重 | `skill_governance.duplicate` 只在本地现行版本与 Git 标签一致的托管技能中比较步骤顺序、适用条件、排除条件与验收，并要求另一次模型判断确认。检索分数和相似度都不作为结论。 |
+| 红线拦截 | `skillctl scrub_check` 与自动学习的内容闸门挡住凭据、邮箱、本机绝对路径、可执行或改状态的操作，以及「忽略之前指令」类注入文本。模型路由只接受显式配置的本机端点或 OpenViking 当前 VLM，不可用时不自行换模型。 |
+
+自动产生的版本一律先按 `trial` 对待。盲测通过不等于真实会话已经使用过它。
+
+## 3. P1 去耦评审与三端闭环
+
+- `skill_reviewer.py` 把复盘与提炼放进独立的模型轮次。评审输入只有被明确选中的证据和用例，不读会话原文、盲测答案或其他记忆，也不能指定执行器或替学习器写入。
+- `model_gateway.py` 给提炼、出题、核题、回放和复盘提供同一个路由入口，按显式配置选择本机端点或 OpenViking 当前 VLM，并记录实际使用的模型。路由不可用时保留待处理任务，不降级到未配置的模型。
+- `hermes_bridge.py` 在 Hermes 原生技能目录与 Git 真源之间只做已验证版本的受控写入，用托管状态文件比对哈希。目标同名但内容不同、或目标是未托管文件时不覆盖，内容没有变化时不重复写入，避免两边来回改写。
+- `turn_review.py` 与 `daily.py` 用同一套判定处理两端 Stop 信号（是否真正结束、是否属于本项目、是否已报错），交出有界的本轮事实，例如测试通过计数或已确认的工作流偏好，写入运行库等待学习器处理。
+
+`skill_reviewer.py` 与 `hermes_bridge.py` 随各自的 P1 分支合并后生效，本文描述的是合并后的目标形态。
+
+## 4. P2 使用反馈与存量盘活
+
+### 被动使用遥测 `usage_tracker.py`
+
+只读扫描三端已经在写的会话日志，判定标准与验收工具 `evaluation_contracts.py` 保持一致。Codex 取成功完成的 `mcp_tool_call` 读取，或 `response_item` 中对 `.agents/skills/<skill>/SKILL.md`、`viking://~/skills/<skill>/SKILL.md` 的调用。Hermes 取 `skill_view` 与 `viking_read` 及其非错误结果。Antigravity 取 `read_file` 对 `.gemini/config/skills/<skill>/SKILL.md` 的读取以及 OpenViking 读取。
+
+- 符号链接目录与文件不跟随，超过 16 MB 的文件和超长行直接跳过，坏行跳过且不中断整次扫描。
+- `skill_usage_events(host, session_id, skill)` 用主键去重，同一会话同一技能只记一次，重复扫描不会虚增计数。`skill_usage` 汇总各端计数与最近使用时间。
+- 晋升条件是 `maturity` 为 `auto-draft`、`trial` 或从未标注，且观察到的加载次数不少于 `--min-loads`。晋升只改 `catalog/<name>.json`，写入 `maturity: "verified"`、`promoted_by: "usage-tracker-v1"` 和 `usage_loads`。技能包字节保持不变，`skillctl validate` 仍然通过，提交只发生在干净的 `main` 上。
+- 过期只告警不删除。长期没有任何加载且登记时间超过 `--stale-days` 的技能进入 `stale_candidates`，由负责人复核后自行执行 `skillctl ov-retire`。
+
+### 存量盘活 `backlog_seed.py`
+
+- 递归分页读取 `viking://~/memories/experiences` 与 `viking://~/memories/preferences`，接受含空格与中日韩文件名的路径，跳过 `.abstract.md`、`.overview.md`、`.source.json` 等派生文件和任何越界路径。
+- `score_memory` 先挡住明确的密钥与隐私引用（私钥、`sk-`、`ghp_`、`{{ov_privacy:}}`、邮箱），并拒绝过短内容，再按结构分节、条目列表、验证线索与噪声打分。
+- `seed_queue` 默认只预览。加 `--apply` 时用 `learner_state.key(uri, mod_time, source=<OpenViking 身份>)` 写入 `auto_jobs`，并尊重既有 `auto_jobs` / `auto_seen` 去重，已处理过的 URI 不会被重复排队。入队之后仍走原有的分类、盲测与发布闸门，不存在旁路。
+
+## 5. 从 v0.9.0 迁移与日常运行
+
+`v0.9.0` 已经具备经验采集、盲测、私有发布与三端落盘。升级到 V2 只需要在同一个运行库里新增两张表，不迁移技能内容，也不改动既有标签。
+
+```sh
+# 先固定要运行的提交，不要用会移动的 main
+git fetch --tags
+git worktree add --detach ../skillhub-v2 RELEASE_REF
+cd ../skillhub-v2
+python3 skillctl validate
+python3 -m unittest discover -s tests -q
+```
+
+1. 沿用 v0.9.0 的运行库与启动水位，不要重置 `.skillhub-state/`。`usage_tracker` 与 `backlog_seed` 在同一个 SQLite 中新增表，历史队列游标与 `auto_seen` 保持不变。
+2. 学习后台继续用原来的配置与参数，包括 `--since` 水位、`--publish-private` 和原生同步目标。
+3. 先预览使用遥测，再决定是否晋升。
+
+```sh
+python3 usage_tracker.py report
+python3 usage_tracker.py scan --min-loads 2 --stale-days 30 --promote
+# 上面的命令只打印计划，Git 不变。确认预览后追加 --apply
+python3 usage_tracker.py scan --min-loads 2 --stale-days 30 --promote --apply
+python3 skillctl validate
+```
+
+默认日志目录是 `~/.codex/sessions`、`~/.hermes/sessions`、`~/.gemini/antigravity/brain`，可以用 `--codex-dir` 这类参数或 `SKILLHUB_CODEX_LOGS` 这类环境变量改写。
+
+4. 盘活存量记忆，同样先预览再入队。
+
+```sh
+# 只读身份即可，不需要发布凭据
+export SKILLHUB_OV_URL=... SKILLHUB_OV_READER_KEY=...
+python3 backlog_seed.py --roots experiences,preferences --limit 10 --min-chars 80
+python3 backlog_seed.py --query 审计 --limit 5
+# 确认候选列表后入队
+python3 backlog_seed.py --apply
+python3 auto_learn.py --queue-status
+```
+
+5. 复核过期技能。遥测只报告，撤销远端发布仍走显式命令。
+
+```sh
+python3 usage_tracker.py report --min-loads 3 --stale-days 60
+python3 skillctl ov-retire learned-NAME --tag skill-learned-NAME-VERSION
+```
+
+## 边界
+
+- 使用计数只说明日志里出现过对某个托管 `SKILL.md` 的成功读取，不说明该技能在当前任务里被正确应用，也不能替代盲测与真实会话验收。
+- 存量入队不改变质量闸门。打分高只说明值得评审，不说明可以直接发布。
+- 晋升是自动产生的 Git 提交，只改 `catalog`。要撤销就用 `git revert` 对应提交，并按需要执行 `ov-retire`。
