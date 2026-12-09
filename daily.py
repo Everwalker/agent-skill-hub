@@ -24,6 +24,7 @@ def load_hub():
     return m
 H=load_hub()
 import hub_v3
+import turn_review
 
 AGENTS=("codex","antigravity")
 TTL=30*86400
@@ -213,13 +214,26 @@ def hook(agent):
     if not sid: return {}
     if key=="Stop":
         if hub_v3.terminal_stop(event,agent):
+            # Preserve the existing staged proposal path. Probe only the current
+            # finished turn; the capture never blocks the host on an inference.
+            procedure=()
+            if agent=="codex" and event.get("transcript_path"):
+                # The already-normalized MCP handoff contains no raw transcript.
+                # Bound it to a freshly staged proposal from this session.
+                with db() as d:
+                    row=d.execute("SELECT note FROM queue WHERE agent=? AND session=? AND state='staged' AND created>=? ORDER BY created DESC LIMIT 1",
+                                  (agent,sid,stamp()-180)).fetchone()
+                if row:
+                    note=json.loads(row[0])
+                    procedure=(note["goal"],*note["steps"],*note["applies_when"],*note["does_not_apply"])
+            turn_review.capture(event,agent,HOME,procedure)
             promote(agent,sid)
         return {}
     token=grant(agent,sid)
     instruction=("Skill Hub is enabled for this standalone session. For a verified, reusable, low-risk procedure, "
-        "use tool skillhub_save from local MCP server skillhub_local once immediately before your final answer. Skip simple Q&A, unknown outcomes, "
+        "use tool skillhub_save from local MCP server skillhub_local once immediately before your final answer. First check if an existing managed learned-* skill covers the same class; reuse its unprefixed name for the update. Skip simple Q&A, unknown outcomes, "
         "private details, security work, destructive operations, or if user opts out. Only send original, "
-        "sanitized generic procedure, with 2–8 steps, when to apply, when not to apply, and concrete verification. "
+        "sanitized generic procedure, with 2–8 steps, when to apply, when not to apply, and a specific observed result from the tool or verification actually performed. Never substitute an expected result or a plan. "
         "Never include file names, paths, identifiers, third-party pasted content, or workflow permissions. "
         "Use this session grant as the grant argument: "+token+
         ". Do not print it. Learn only what was actually verified. Normal final answer remains unchanged.")

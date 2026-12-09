@@ -74,13 +74,16 @@ def project(raw,scrub_check):
 def has_observation(line):
     return bool(MARKER.search(line) and not NEGATIVE.search(line))
 
-def choose(curator,projection,catalog):
+def choose(curator,projection,catalog,owner_guidance=None):
     """Return (route, reason, proposed candidate) without evaluating or publishing."""
     if projection.route:return projection.route,projection.reason,None
     # String line numbers give the consumer exact source provenance without
     # trusting a generated quote or persisting it.
-    verdict=curator({"experience_lines":[{"line":i,"text":v} for i,v in enumerate(projection.lines,1)],
-                     "existing_private_skills":catalog})
+    request={"experience_lines":[{"line":i,"text":v} for i,v in enumerate(projection.lines,1)],
+             "existing_private_skills":catalog}
+    if owner_guidance:
+        request["owner_scope_guidance_not_evidence"]=owner_guidance
+    verdict=curator(request)
     if not isinstance(verdict,dict) or set(verdict)!={"route","reason","evidence_lines","procedure"}:
         raise ValueError("invalid triage envelope")
     route,reason,selected,procedure=(verdict[k] for k in ("route","reason","evidence_lines","procedure"))
