@@ -8,6 +8,7 @@ import subprocess
 import time
 
 import auto_learn as auto
+import experience_triage as triage
 import hub_v3 as q
 import ov_hub as ov
 
@@ -25,9 +26,11 @@ KEY = re.compile(r"(?P<key>[A-Za-z][A-Za-z0-9_.-]*)(?:[ \t]*:(?P<val>[ \t].*)?)?
 SECRET = re.compile(r"(?i)-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:sk-[\w-]{20,}|gh[pousr]_[\w]{20,})|"
                     r"(?:api[_ -]?key|password|secret|token|bearer)[ \t]*[=:][ \t]*[\w/-]{16,}|"
                     r"[\w.+-]+@[\w.-]+\.[a-z]{2,}|\{\{ov_privacy:")
-MACHINE_PATH = re.compile(r"(?:[A-Za-z]:\\|/(?:Users|home|Volumes)/)[^\s\x60\x27\x22),;\]]*")
-# Fenced and inline code keeps its original bytes, so a personal path inside code is never rewritten.
-CODE = re.compile(r"(?s)\x60\x60\x60.*?(?:\x60\x60\x60|\Z)|~~~.*?(?:~~~|\Z)|\x60[^\x60\n]*\x60")
+# MACHINE_PATH covers the same private locations as experience_triage.PATH: every home-rooted
+# absolute path, a Windows drive path and a "~" shortcut. _redact applies it to prose and to code
+# spans alike, so a scratch directory named inside a command can never reach a published skill.
+MACHINE_PATH = re.compile(r"(?:[A-Za-z]:\\|/(?:Users|home|root|Volumes|tmp|private|var/folders)/|~/)"
+                          r"[^\s\x60\x27\x22),;\]]*")
 # The redlines match skillctl.AUTO_HOLD and experience_triage.HARD: split rm flags such as
 # "rm -r -f /" or "rm --recursive --force ~", a shell written with an absolute path behind a
 # pipe, filesystem and raw-disk tools, forced pushes and injection wording in either language
@@ -299,24 +302,23 @@ def _env_bound(node, inside=False):
 
 
 def _redact(text):
-    out, last = [], 0
-    for span in CODE.finditer(text):
-        out.append(MACHINE_PATH.sub("[本机路径]", text[last:span.start()]))
-        out.append(span.group(0))
-        last = span.end()
-    out.append(MACHINE_PATH.sub("[本机路径]", text[last:]))
-    return "".join(out)
+    return MACHINE_PATH.sub("[本机路径]", text)
 
 
 def _one_line(value):
     return "" if not isinstance(value, str) else re.sub(r"\s+", " ", value).strip()[:900].strip()
 
 
-def _gate(text):
+def _gate(h, text):
+    # Parity with the hub's own admission policy: hub_v3 screens every automatic release against
+    # skillctl.AUTO_HOLD and experience_triage.HARD, so a native note spelled differently from the
+    # patterns above is still held here instead of reaching a release on a technicality.
     if SECRET.search(text):
         return "sensitive_material"
-    if DESTRUCTIVE.search(text) or INJECTION.search(text):
+    if DESTRUCTIVE.search(text) or INJECTION.search(text) or h.AUTO_HOLD.search(text):
         return "destructive_content"
+    if triage.HARD.search(text):
+        return "sensitive_material"
     return None
 
 def _classify(h, root, directory, include_env_bound):
@@ -349,7 +351,7 @@ def _classify(h, root, directory, include_env_bound):
     if not description:
         return dict(record, status="blocked", reason="missing_description"), None
     for data in files.values():
-        reason = _gate(data.decode())
+        reason = _gate(h, data.decode())
         if reason:
             return dict(record, status="blocked", reason=reason), None
     content = {"description": _redact(description), "body": _redact(body),
@@ -398,9 +400,13 @@ def _next_version(h, name, base):
 
 
 def _registry_paths(h, name):
-    catalog, package = h.ROOT / "catalog" / (name + ".json"), h.ROOT / "skills" / name
-    q.must(not catalog.is_symlink() and not package.is_symlink() and not package.parent.is_symlink(),
-           "redirected skill package")
+    catalog_dir, skills_dir = h.ROOT / "catalog", h.ROOT / "skills"
+    catalog, package = catalog_dir / (name + ".json"), skills_dir / name
+    # A symlinked registry directory would send a package or catalog write outside the hub, so the
+    # directories themselves are checked here, before commit_release() touches the working tree.
+    q.must(not catalog_dir.is_symlink() and not skills_dir.is_symlink()
+           and not catalog.is_symlink() and not package.is_symlink()
+           and not package.parent.is_symlink(), "redirected skill package")
     return catalog, package
 
 
@@ -474,7 +480,8 @@ def publish_and_sync(h, publisher, targets, name, tag):
     return state
 
 
-def ingest_cycle(h, hermes_home, publisher=None, sync_clients=(), apply=False, include_env_bound=False):
+def ingest_cycle(h, hermes_home, publisher=None, sync_clients=(), apply=False, include_env_bound=False,
+                 include_drafts=True):
     targets = list(sync_clients)
     q.must(set(targets) <= {"codex", "antigravity"} and len(set(targets)) == len(targets),
            "unknown native sync target")
@@ -496,14 +503,15 @@ def ingest_cycle(h, hermes_home, publisher=None, sync_clients=(), apply=False, i
                             "status": "conflict", "reason": "duplicate_skill_name"})
             continue
         try:
-            results.append(_plan(h, root, directory, apply, include_env_bound, publisher, targets))
+            results.append(_plan(h, root, directory, apply, include_env_bound, publisher, targets,
+                                 include_drafts))
         except (ValueError, OSError, KeyError, TypeError) as exc:
             results.append({"skill": directory.name, "status": "blocked",
                             "reason": "ingest_error", "detail": str(exc)[:200]})
     return results
 
 
-def _plan(h, root, directory, apply, include_env_bound, publisher, targets):
+def _plan(h, root, directory, apply, include_env_bound, publisher, targets, include_drafts=True):
     record, content = _classify(h, root, directory, include_env_bound)
     if content is None:
         return record
@@ -516,12 +524,23 @@ def _plan(h, root, directory, apply, include_env_bound, publisher, targets):
     if registered is None and package_dir.exists() and previous is None:
         return dict(record, status="conflict", reason="unregistered_package")
     if previous and previous["source_sha256"] == record["source_sha256"] and _tag_exists(h, previous["tag"]):
-        result = dict(record, status="unchanged", version=previous["version"], tag=previous["tag"])
-        # An unchanged source still retries publication and sync: the previous pass may have
-        # failed at the remote, and this run may name a client that was never installed.
-        if apply and publisher is not None:
-            result.update(publish_and_sync(h, publisher, targets, name, previous["tag"]))
-        return result
+        # The catalog, not the ingest record, says which release is active: a usage promotion may
+        # have cut a newer patch tag since this source hash was first ingested, and the stale tag
+        # must never be what gets retried against the remote.
+        active_ver = (registered["version"] if registered and isinstance(registered.get("version"), str)
+                      else previous["version"])
+        active_tag = f"skill-{name}-{active_ver}"
+        if _tag_exists(h, active_tag):
+            active_maturity = registered.get("maturity") if registered else MATURITY
+            result = dict(record, status="unchanged", version=active_ver, tag=active_tag)
+            # An unchanged source still retries publication and sync: the previous pass may have
+            # failed at the remote, and this run may name a client that was never installed.
+            if apply and publisher is not None:
+                if not include_drafts and active_maturity == MATURITY:
+                    result["publication"] = "held (auto-draft)"
+                else:
+                    result.update(publish_and_sync(h, publisher, targets, name, active_tag))
+            return result
     base = registered["version"] if registered and registered.get("reviewer") == REVIEWER else None
     version = _next_version(h, name, base or (previous["version"] if previous else None))
     try:
@@ -534,12 +553,17 @@ def _plan(h, root, directory, apply, include_env_bound, publisher, targets):
         action["excluded_files"] = content["ignored"]
     if not apply:
         return dict(action, status="create_preview" if registered is None else "update_preview")
-    commit_release(h, name, version, _manifest(h, name, version, content["description"],
-                                              files, record["source_sha256"]), files)
+    manifest = _manifest(h, name, version, content["description"], files, record["source_sha256"])
+    commit_release(h, name, version, manifest, files)
     remember(h, name, record["source_rel"], record["source_sha256"], version, action["tag"])
     action["status"] = "released"
     if publisher is not None:
-        action.update(publish_and_sync(h, publisher, targets, name, action["tag"]))
+        # A fresh bridge release is an honest auto-draft, so unless the operator asked for drafts it
+        # stays in the local Git source, exactly as auto_learn.publish_managed holds it back.
+        if not include_drafts and manifest["maturity"] == MATURITY:
+            action["publication"] = "held (auto-draft)"
+        else:
+            action.update(publish_and_sync(h, publisher, targets, name, action["tag"]))
     return action
 
 

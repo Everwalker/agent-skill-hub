@@ -37,10 +37,11 @@ python3 -m unittest discover -s tests -q
 python3 auto_learn.py \
   --since "$SKILLHUB_START_UTC" \
   --only 'viking://~/memories/experiences/example.md' \
-  --follow-openviking --ov-python "$OV_SERVER_PYTHON" --ov-account "$OV_ACCOUNT"
+  --follow-openviking --reviewer single-shot \
+  --ov-python "$OV_SERVER_PYTHON" --ov-account "$OV_ACCOUNT"
 ```
 
-`SKILLHUB_START_UTC` 是早于该合成经验修改时间的 UTC 时间，格式如 `2026-12-02T07:00:00Z`。示例 URI 需替换成实际记录。此命令可能在本地 Git 保存通过评测的技能，但**没有**开启远端发布。
+`SKILLHUB_START_UTC` 是早于该合成经验修改时间的 UTC 时间，格式如 `2026-12-02T07:00:00Z`。示例 URI 需替换成实际记录。跟随 OpenViking 选模时评审轮要用 `--reviewer single-shot`，默认的 `standalone` 评审需要自己的模型路由（`--endpoint`/`--model` 或 `--model-gateway-socket`）。此命令可能在本地 Git 保存通过评测的技能，但**没有**开启远端发布。
 
 **3. 开启日常运行。** 在正式运行库中保存一次上线时间，去掉 `--only`，加 `--interval 300`，再交给系统服务管理器。需要把通过评测的技能发到私有库时，明确加上 `--publish-private`。需要自动同步到本机客户端时，加上一个或两个原生目标（例如 `--sync-native codex --sync-native antigravity`），或用 `--sync-hermes-home` 指向已有的 Hermes 配置目录。这些目标都必须与 `--publish-private` 一起启用。日常任务不需要人工提交、审核、同步或点名技能。
 
