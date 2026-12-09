@@ -6,7 +6,7 @@ V2 把「经验进来、技能出去、用得怎么样再回来」连成一条�
 
 ```text
 OpenViking Experiences ─┐
-Hermes 原生复盘回流     ├─→ 统一评审（分类 → 出题 → 核题 → 盲测回放）─→ Git 真源
+Hermes 原生复盘回流     ├─→ 统一评审（默认质量门 / 可选盲测回放）─→ Git 真源
 Codex / Antigravity     │                                              │
 Stop 信号（本轮证据）  ─┘                                              ├─→ OpenViking 私有库
                                                                      └─→ 三端原生技能目录
@@ -36,7 +36,7 @@ Stop 信号（本轮证据）  ─┘                                           
 
 - `skill_reviewer.py` 把复盘与提炼放进独立的模型轮次。评审输入只有被明确选中的证据和用例，不读会话原文、盲测答案或其他记忆，也不能指定执行器或替学习器写入。
 - `model_gateway.py` 给提炼、出题、核题、回放和复盘提供同一个路由入口，按显式配置选择本机端点或 OpenViking 当前 VLM，并记录实际使用的模型。路由不可用时保留待处理任务，不降级到未配置的模型。
-- `hermes_bridge.py` 把 Hermes 原生技能吸进 Git 真源。放行前先过与 `skillctl.AUTO_HOLD`、`experience_triage.HARD` 同级的红线：拆开的 `rm -r -f /`、`rm --recursive --force ~`、管道到绝对路径 shell、`mkfs`/`dd if=`、`git push --force` 与 `+ref`、以及中英文注入措辞（忽略指令、跳过审查）一律拦下。通过的技能按 `auto-draft` 发布，评测证据标明 `static-sanitized-ingest`，防护不依赖英文措辞，行为验证仍未发生。声明 `requires.env/bins/binaries/os/config` 等嵌套环境要求的技能默认按环境绑定跳过。源目录的每个祖先都会做符号链接检查，`catalog/` 或 `skills/` 目录本身被符号链接替换时在写任何文件之前失败关闭。机器私有路径（`/Users/…`、`/private/…`、`/var/folders/…`、`/tmp/…`、`~/…`、盘符路径）在正文与代码块内一律替换成 `[本机路径]`。新版本失去某个引用时，发布同时从磁盘与 Git 树删除旧引用，标签、目录与摘要始终一致。内容未变的技能不再写 Git，但仍按 `catalog` 记录的当前版本重试发布与原生同步，使用遥测晋升出的补丁版本因此被补发，不会回退到吸收记录里仍指向旧版本的标签。调用方传入 `include_drafts=False` 时，`auto-draft` 只留在本地 Git 真源，晋升为 `verified` 后才进入私有库与三端目录。
+- `hermes_bridge.py` 把 Hermes 原生技能吸进 Git 真源。放行前先过与 `skillctl.AUTO_HOLD`、`experience_triage.HARD` 同级的红线：拆开的 `rm -r -f /`、`rm --recursive --force ~`、管道到绝对路径 shell、`mkfs`/`dd if=`、`git push --force` 与 `+ref`、以及中英文注入措辞（忽略指令、跳过审查）一律拦下。通过的技能按 `auto-draft` 发布，评测证据标明 `static-sanitized-ingest`，防护不依赖英文措辞，行为验证仍未发生。声明 `requires.env/bins/binaries/os/config` 等嵌套环境要求的技能默认按环境绑定跳过。源目录的每个祖先都会做符号链接检查，`catalog/` 或 `skills/` 目录本身被符号链接替换时在写任何文件之前失败关闭。机器私有路径（`/Users/…`、`/private/…`、`/var/folders/…`、`/tmp/…`、`~/…`、盘符路径）在正文与代码块内一律替换成 `[本机路径]`。新版本失去某个引用时，发布同时从磁盘与 Git 树删除旧引用，标签、目录与摘要始终一致。内容未变的技能不再写 Git，但仍按 `catalog` 记录的当前版本重试发布与原生同步，使用遥测晋升出的补丁版本因此被补发，不会回退到吸收记录里仍指向旧版本的标签。`hermes_bridge.py` 与 `skillctl hermes-ingest` 默认 `include_drafts=False`：`auto-draft` 只留在本地 Git 真源，直到被使用遥测晋升为 `verified`，或操作员用 `--publish-drafts` 显式选择发布草稿后，才进入私有库与三端目录。
 - `turn_review.py` 与 `daily.py` 用同一套判定处理两端 Stop 信号（是否真正结束、是否属于本项目、是否已报错），交出有界的本轮事实，例如测试通过计数或已确认的工作流偏好，写入运行库等待学习器处理。
 
 `skill_reviewer.py` 与 `hermes_bridge.py` 随各自的 P1 分支合并后生效，本文描述的是合并后的目标形态。

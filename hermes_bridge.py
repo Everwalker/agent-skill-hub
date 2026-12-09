@@ -29,8 +29,12 @@ SECRET = re.compile(r"(?i)-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:sk-[\w-]{20,}|gh
 # MACHINE_PATH covers the same private locations as experience_triage.PATH: every home-rooted
 # absolute path, a Windows drive path and a "~" shortcut. _redact applies it to prose and to code
 # spans alike, so a scratch directory named inside a command can never reach a published skill.
-MACHINE_PATH = re.compile(r"(?:[A-Za-z]:\\|/(?:Users|home|root|Volumes|tmp|private|var/folders)/|~/)"
-                          r"[^\s\x60\x27\x22),;\]]*")
+# QUOTED_MACHINE_PATH runs first so a private path quoted around a space ("...review Customer-
+# Alpha/...") is replaced whole instead of leaking everything after the first space, and
+# MACHINE_PATH itself consumes backslash-escaped spaces the same way. Both accept an optional
+# file:// prefix and match regardless of the path-root spelling (e.g. /users/ vs /Users/).
+QUOTED_MACHINE_PATH = re.compile(r"""(?i)(["'\x60])(?:file://)?(?:[A-Za-z]:\\|/(?:Users|home|root|Volumes|tmp|private|var/folders)/|~/)[^"'\x60\n]+\1""")
+MACHINE_PATH = re.compile(r"""(?i)(?:file://)?(?:[A-Za-z]:\\|/(?:Users|home|root|Volumes|tmp|private|var/folders)/|~/)(?:\\ |[^\s\x60\x27\x22),;\]])*""")
 # The redlines match skillctl.AUTO_HOLD and experience_triage.HARD: split rm flags such as
 # "rm -r -f /" or "rm --recursive --force ~", a shell written with an absolute path behind a
 # pipe, filesystem and raw-disk tools, forced pushes and injection wording in either language
@@ -302,6 +306,9 @@ def _env_bound(node, inside=False):
 
 
 def _redact(text):
+    # The quoted form goes first: a whole quoted private path becomes one placeholder, and the
+    # unquoted pass then only sees what is left over.
+    text = QUOTED_MACHINE_PATH.sub(r"\1[本机路径]\1", text)
     return MACHINE_PATH.sub("[本机路径]", text)
 
 
@@ -481,7 +488,7 @@ def publish_and_sync(h, publisher, targets, name, tag):
 
 
 def ingest_cycle(h, hermes_home, publisher=None, sync_clients=(), apply=False, include_env_bound=False,
-                 include_drafts=True):
+                 include_drafts=False):
     targets = list(sync_clients)
     q.must(set(targets) <= {"codex", "antigravity"} and len(set(targets)) == len(targets),
            "unknown native sync target")
@@ -511,7 +518,7 @@ def ingest_cycle(h, hermes_home, publisher=None, sync_clients=(), apply=False, i
     return results
 
 
-def _plan(h, root, directory, apply, include_env_bound, publisher, targets, include_drafts=True):
+def _plan(h, root, directory, apply, include_env_bound, publisher, targets, include_drafts=False):
     record, content = _classify(h, root, directory, include_env_bound)
     if content is None:
         return record
@@ -573,13 +580,14 @@ def main():
     cli.add_argument("--include-env-bound", action="store_true")
     cli.add_argument("--publish-private", action="store_true")
     cli.add_argument("--sync-native", action="append", choices=("codex", "antigravity"), default=[])
+    cli.add_argument("--publish-drafts", action="store_true")
     cli.add_argument("--apply", action="store_true")
     a = cli.parse_args()
     h = auto.registry()
     publisher = ov.api_from_env("PUBLISHER") if a.publish_private else None
     try:
         actions = ingest_cycle(h, a.hermes_home, publisher, tuple(a.sync_native),
-                               a.apply, a.include_env_bound)
+                               a.apply, a.include_env_bound, a.publish_drafts)
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError, q.Offline) as exc:
         print(json.dumps({"status": "cycle unavailable", "detail": str(exc)}, ensure_ascii=False))
         return 1

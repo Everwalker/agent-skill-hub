@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import sys
 import time
 
@@ -30,17 +31,19 @@ OUTPUT_TYPES=("function_call_output","custom_tool_call_output","tool_result","to
 # These are the install roots skillctl publishes to, so a load is only credited for a path
 # the hub itself manages; an unrelated copy of the same file never counts.
 SKILL_NAME=r"[a-z0-9]+(?:-[a-z0-9]+)*"
-VIKING_SKILL=re.compile(r"viking://(?:~|user/[^/\s\"]+)/skills/("+SKILL_NAME+r")/SKILL\.md")
-# Every managed install root sits directly under a home directory, so the path must start there.
-# A copy of the same file under /tmp or another scratch directory is never credited as a load.
-AGENTS_SKILL=re.compile(r"(?:^|[\s\"'=])(?:~|/(?:Users|home|root)(?:/[^/\s\"]+)?)/\.agents/skills/("+SKILL_NAME+r")/SKILL\.md")
-HERMES_SKILL=re.compile(r"(?:^|[\s\"'=])(?:~|/(?:Users|home|root)(?:/[^/\s\"]+)?)/\.hermes/skills/(?:[^/\s\"]+/)*("+SKILL_NAME+r")/SKILL\.md")
-ANTIGRAVITY_SKILL=re.compile(r"(?:^|[\s\"'=])(?:~|/(?:Users|home|root)(?:/[^/\s\"]+)?)/\.gemini/config/skills/("+SKILL_NAME+r")/SKILL\.md")
+# Every pattern is anchored (^...\Z) and matched only against whole path tokens, so a missing
+# user segment (/Users/.agents/...), a /tmp scratch copy, a ../ traversal hop or a .bak suffix
+# never matches; only the exact canonical install path does. Hermes category directories are
+# matched one segment at a time so a ../ or ./ hop can never slide the match onto a managed name.
+VIKING_SKILL=re.compile(r"^viking://(?:~|user/[A-Za-z0-9._-]+)/skills/("+SKILL_NAME+r")/SKILL\.md\Z")
+AGENTS_SKILL=re.compile(r"^(?:~|/(?:Users|home)/[A-Za-z0-9._-]+|/root)/\.agents/skills/("+SKILL_NAME+r")/SKILL\.md\Z")
+HERMES_SKILL=re.compile(r"^(?:~|/(?:Users|home)/[A-Za-z0-9._-]+|/root)/\.hermes/skills/(?:(?!(?:\.\.?)(?:/|\Z))[A-Za-z0-9._-]+/)*("+SKILL_NAME+r")/SKILL\.md\Z")
+ANTIGRAVITY_SKILL=re.compile(r"^(?:~|/(?:Users|home)/[A-Za-z0-9._-]+|/root)/\.gemini/config/skills/("+SKILL_NAME+r")/SKILL\.md\Z")
 # Naming a path is not loading a skill. A shell-shaped call only counts when it runs a command
-# that reads a file, so echo, printf, ls or stat of the managed SKILL.md never credits a load,
-# and any other tool has to be a reader.
+# that really opens a file, so echo, printf, ls or stat of the managed SKILL.md never credits a
+# load, and any other tool has to be a reader whose argument value names the exact path.
 SHELL_TOOLS=("exec","exec_command","terminal","shell","shell_command")
-READ_COMMAND=re.compile(r"\b(?:cat|head|tail|sed|nl|awk|bat|less|more|grep|rg)\b")
+READ_BINARIES=frozenset({"cat","head","tail","sed","nl","awk","bat","less","more","grep","rg"})
 
 def registry():
     import auto_learn as learn
@@ -157,36 +160,175 @@ def confirmed_calls(rows):
         output=payload.get("output")
         failed=(payload.get("is_error") is True or payload.get("isError") is True
                 or bool(payload.get("error")) or payload.get("exit_code") not in (None,0)
-                or output_reports_failure(output))
+                or payload.get("returncode") not in (None,0)
+                or payload.get("return_code") not in (None,0)
+                or payload.get("exitCode") not in (None,0)
+                or str(payload.get("status","")).lower() in ("error","failed","failure")
+                or _value_reports_failure(output))
         seen[call]=seen.get(call,True) and not failed
     return seen
 
-def output_reports_failure(output):
-    """True when the tool body itself says the call failed, as text or as a JSON object.
+# A host that only marks the envelope as successful still writes its own failure into the
+# output, at any nesting depth: {"result": {"ok": false}}, "Process exited with code 2",
+# "returncode: 2" and an "error:" first line all cancel the load. Bounded recursion keeps a
+# hostile or cyclic log payload from stalling the scan.
+FAILURE_TEXT=(re.compile(r"(?i)\b(?:process\s+exited\s+with\s+code|exited?\s+with\s+(?:exit\s+)?code"
+                         r"|exit[\s_-]?code|return[\s_-]?code|returncode)\s*[:=]?\s*[1-9]\d*\b"),
+              re.compile(r"(?i)\bstatus\s*[:=]\s*(?:error|failed|failure|[1-9]\d*)\b"),
+              re.compile(r"(?im)^\s*(?:error|failed|exception|traceback|fatal)\b"))
+FAILURE_STATUS=("error","failed","failure")
 
-    A host that only marks the envelope as successful still writes its own failure into the
-    output, so {"ok": false}, "Exit code: 1" and an "error:" first line all cancel the load.
-    """
-    if isinstance(output,str):
-        if (re.search(r"(?:Exit code|Process exited with code):?[ \t]*[1-9]",output)
-                or re.match(r"(?i)\s*(?:error|failed|exception)\b",output)):
+def _value_reports_failure(value,depth=0):
+    """True when a tool output value, or anything nested inside it, says the call failed."""
+    if depth>6:
+        return False
+    if isinstance(value,str):
+        if any(pattern.search(value) for pattern in FAILURE_TEXT):
             return True
-        try:
-            output=json.loads(output)
-        except ValueError:
-            return False
-    if isinstance(output,dict):
-        return (output.get("ok") is False or output.get("success") is False
-                or output.get("is_error") is True or output.get("isError") is True
-                or bool(output.get("error")) or output.get("status") in ("error","failed")
-                or output.get("exit_code") not in (None,0))
+        if value.lstrip().startswith(("{","[")):
+            try:
+                return _value_reports_failure(json.loads(value),depth+1)
+            except ValueError:
+                return False
+        return False
+    if isinstance(value,dict):
+        if (value.get("ok") is False or value.get("success") is False
+                or value.get("is_error") is True or value.get("isError") is True
+                or bool(value.get("error"))
+                or str(value.get("status","")).lower() in FAILURE_STATUS
+                or any(value.get(key) not in (None,0,"0") for key in
+                       ("exit_code","exitCode","returncode","return_code"))):
+            return True
+        return any(_value_reports_failure(item,depth+1) for item in value.values())
+    if isinstance(value,list):
+        return any(_value_reports_failure(item,depth+1) for item in value)
     return False
 
-def canonical_hits(text,managed,*patterns):
-    """Managed skill names whose canonical managed SKILL.md path appears in the text."""
-    found=set()
+def _exact_canonical_hit(value,managed,*patterns):
+    """The managed skill name when this single value is exactly one canonical SKILL.md path.
+
+    Only whole path tokens are considered, surrounding whitespace or one pair of matching
+    quotes is trimmed, and any path containing a . or .. segment is refused, so a /tmp scratch
+    copy, a /Users/.agents/... path with no user segment, a ../ traversal or a .bak suffix
+    never credits a load.
+    """
+    if not isinstance(value,str):
+        return None
+    candidate=value.strip()
+    if len(candidate)>1 and candidate[0]==candidate[-1] and candidate[0] in "\"'\x60":
+        candidate=candidate[1:-1]
+    if any(part in (".","..") for part in candidate.split("/")):
+        return None
     for pattern in patterns:
-        found.update(name for name in pattern.findall(text) if name in managed)
+        match=pattern.fullmatch(candidate)
+        if match and match.group(1) in managed:
+            return match.group(1)
+    return None
+
+def canonical_hits(text,managed,*patterns):
+    """Managed skills whose name appears in the text as a whole canonical SKILL.md token."""
+    found=set()
+    for token in re.split(r"[^\S\r\n\"'\x60,;()\[\]{}]+",text):
+        name=_exact_canonical_hit(token,managed,*patterns)
+        if name is not None:
+            found.add(name)
+    return found
+
+def _arg_string_values(obj):
+    """String leaves of a tool-call argument structure, JSON-decoding nested string args.
+
+    Structured calls (mcp_tool_call, read_file, view_file, *.read) are inspected by parameter
+    value, never by scanning arbitrary serialized text, so a path can only credit a load when
+    it is an actual argument value.
+    """
+    if isinstance(obj,dict):
+        for value in obj.values():
+            yield from _arg_string_values(value)
+    elif isinstance(obj,list):
+        for value in obj:
+            yield from _arg_string_values(value)
+    elif isinstance(obj,str):
+        try:
+            parsed=json.loads(obj)
+        except ValueError:
+            parsed=None
+        if isinstance(parsed,(dict,list)):
+            yield from _arg_string_values(parsed)
+        else:
+            yield obj
+
+def _shell_segments(command):
+    """Command segments split on ; | && || and newlines outside quotes; None if a quote is open."""
+    segments,current,quote=[],[],None
+    index=0
+    while index<len(command):
+        char=command[index]
+        if quote:
+            if char=="\\" and quote=='"' and index+1<len(command):
+                current.append(char)
+                current.append(command[index+1])
+                index+=2
+                continue
+            current.append(char)
+            if char==quote:
+                quote=None
+            index+=1
+            continue
+        if char in "\"'\x60":
+            quote=char
+            current.append(char)
+            index+=1
+            continue
+        if char=="\\" and index+1<len(command):
+            current.append(char)
+            current.append(command[index+1])
+            index+=2
+            continue
+        pair=command[index:index+2]
+        if char in ";\n" or pair in ("&&","||") or char=="|":
+            segments.append("".join(current))
+            current=[]
+            index+=2 if pair in ("&&","||") else 1
+            continue
+        current.append(char)
+        index+=1
+    if quote is not None:
+        return None
+    segments.append("".join(current))
+    return segments
+
+def shell_read_hits(command,managed,*patterns):
+    """Managed skills whose canonical SKILL.md a shell command really opens for reading.
+
+    The command is parsed per pipeline segment with shlex, leading VAR=val assignments and an
+    optional env or command wrapper are skipped, and credit needs a real read binary as the
+    program (echo, printf, sh, bash and python never qualify) plus one non-flag argument that
+    is exactly a canonical managed SKILL.md path.
+    """
+    found=set()
+    segments=_shell_segments(command)
+    if segments is None:
+        return found
+    for segment in segments:
+        try:
+            tokens=shlex.split(segment)
+        except ValueError:
+            continue
+        index=0
+        while index<len(tokens) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*",tokens[index]):
+            index+=1
+        if index<len(tokens) and tokens[index] in ("env","command"):
+            index+=1
+            while index<len(tokens) and tokens[index].startswith("-"):
+                index+=1
+        if index>=len(tokens) or Path(tokens[index]).name not in READ_BINARIES:
+            continue
+        for token in tokens[index+1:]:
+            if token.startswith("-"):
+                continue
+            name=_exact_canonical_hit(token,managed,*patterns)
+            if name is not None:
+                found.add(name)
     return found
 
 def load_hits(path,managed,detect):
@@ -196,12 +338,6 @@ def load_hits(path,managed,detect):
     for name,row in detect(rows,managed):
         hits.setdefault(name,observed_at(row,path))
     return hits
-
-def call_reads_a_file(name,text):
-    """True when the call really opens a file instead of naming one in passing."""
-    if name in SHELL_TOOLS:
-        return READ_COMMAND.search(text) is not None
-    return isinstance(name,str) and (name in ("read_file","view_file") or name.endswith("read"))
 
 def codex_load(rows,managed):
     """(skill, event) pairs for skills an official Codex rollout shows read successfully."""
@@ -215,23 +351,48 @@ def codex_load(rows,managed):
             # completed without an error, on a canonical managed path.
             if (item.get("status")=="completed" and not item.get("error") and isinstance(
                     payload.get("tool"),str) and payload["tool"].endswith("read")):
-                requested=json.dumps(payload.get("arguments",{}),ensure_ascii=False)
-                hits += [(x,event) for x in canonical_hits(requested,managed,
-                                                           VIKING_SKILL,AGENTS_SKILL)]
+                for value in _arg_string_values(payload.get("arguments",{})):
+                    x=_exact_canonical_hit(value,managed,VIKING_SKILL,AGENTS_SKILL)
+                    if x is not None:
+                        hits.append((x,event))
         elif kind in ("function_call","custom_tool_call"):
             # The call alone proves nothing; it is credited only with its successful output.
             call=payload.get("call_id")
             if isinstance(call,str) and confirmed.get(call):
-                text=json.dumps([payload.get("arguments",""),payload.get("input","")],
-                                ensure_ascii=False)
-                if call_reads_a_file(payload.get("name"),text):
-                    hits += [(x,event) for x in canonical_hits(text,managed,
-                                                               AGENTS_SKILL,VIKING_SKILL)]
+                if payload.get("name") in SHELL_TOOLS:
+                    # A shell-shaped call counts only through parsed command parsing, never by
+                    # scanning the serialized payload, so echo 'cat <path>' credits nothing.
+                    command=payload.get("arguments",payload.get("input",""))
+                    hits += [(x,event) for x in shell_read_hits(_shell_command_text(command),
+                                                                managed,AGENTS_SKILL,VIKING_SKILL)]
+                elif isinstance(payload.get("name"),str) and (
+                        payload["name"] in ("read_file","view_file")
+                        or payload["name"].endswith("read")):
+                    for value in _arg_string_values([payload.get("arguments",""),
+                                                    payload.get("input","")]):
+                        x=_exact_canonical_hit(value,managed,AGENTS_SKILL,VIKING_SKILL)
+                        if x is not None:
+                            hits.append((x,event))
         elif kind=="command_execution" and payload.get("exit_code")==0:
-            command=str(payload.get("command",""))
-            if READ_COMMAND.search(command) is not None:
-                hits += [(x,event) for x in canonical_hits(command,managed,AGENTS_SKILL)]
+            hits += [(x,event) for x in shell_read_hits(str(payload.get("command","")),
+                                                        managed,AGENTS_SKILL,VIKING_SKILL)]
     return hits
+
+def _shell_command_text(command):
+    """The shell string a function/custom call runs, from the usual keys or the raw value."""
+    if isinstance(command,str):
+        try:
+            command=json.loads(command)
+        except ValueError:
+            return command
+    if isinstance(command,dict):
+        for key in ("cmd","command","CommandLine"):
+            if isinstance(command.get(key),str):
+                return command[key]
+        return ""
+    if command is None:
+        return ""
+    return str(command)
 
 def hermes_load(rows,managed):
     """(skill, event) pairs for confirmed Hermes skill_view or OpenViking reads."""
@@ -251,9 +412,16 @@ def hermes_load(rows,managed):
             loaded=args.get("name")
             if isinstance(loaded,str) and loaded in managed:
                 hits.append((loaded,event))
+        elif name in SHELL_TOOLS:
+            # A Hermes-side shell call is credited only through parsed command parsing, the
+            # same rule as on Codex, so naming the path in echo or printf credits nothing.
+            command=_shell_command_text(args) if isinstance(args,(str,dict)) else ""
+            hits += [(x,event) for x in shell_read_hits(command,managed,HERMES_SKILL,VIKING_SKILL)]
         elif isinstance(name,str) and name.endswith("read"):
-            text=args if isinstance(args,str) else json.dumps(args,ensure_ascii=False)
-            hits += [(x,event) for x in canonical_hits(text,managed,VIKING_SKILL,HERMES_SKILL)]
+            for value in _arg_string_values(args):
+                x=_exact_canonical_hit(value,managed,VIKING_SKILL,HERMES_SKILL)
+                if x is not None:
+                    hits.append((x,event))
     return hits
 
 def antigravity_load(rows,managed):
@@ -276,11 +444,15 @@ def antigravity_load(rows,managed):
             # An unpaired call counts only when the log itself marks it completed without error.
             continue
         args=call.get("args") or call.get("arguments") or call.get("input") or {}
-        text=args if isinstance(args,str) else json.dumps(
-            [args,call.get("path",""),call.get("uri","")],ensure_ascii=False)
-        if name=="read_file" or name.endswith("read"):
-            hits += [(x,event) for x in canonical_hits(text,managed,
-                                                       ANTIGRAVITY_SKILL,VIKING_SKILL)]
+        if name in SHELL_TOOLS:
+            command=_shell_command_text(args) if isinstance(args,(str,dict)) else ""
+            hits += [(x,event) for x in shell_read_hits(command,managed,
+                                                        ANTIGRAVITY_SKILL,VIKING_SKILL)]
+        elif name=="read_file" or name.endswith("read"):
+            for value in _arg_string_values([args,call.get("path",""),call.get("uri","")]):
+                x=_exact_canonical_hit(value,managed,ANTIGRAVITY_SKILL,VIKING_SKILL)
+                if x is not None:
+                    hits.append((x,event))
     return hits
 
 def scan_codex_logs(codex_dir,managed):

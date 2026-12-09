@@ -1,10 +1,13 @@
 """Isolated acceptance for the Hermes-native ingest bridge."""
 import argparse
+import contextlib
 import importlib.machinery
 import importlib.util
 import json
+import io
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -276,6 +279,26 @@ class HermesBridge(unittest.TestCase):
         self.assertEqual(released.count("[本机路径]"), 4)
         self.assertEqual(q.validate(h), "registry validated")
 
+    def test_quoted_escaped_and_prefixed_private_paths_leave_no_suffix(self):
+        fence = TICK * 3
+        self.add_skill("quoted-paths", body=(
+            "# quoted-paths\n\n"
+            "Open the sheet with cat \"/private/tmp/review Customer-Alpha/forecast.csv\".\n\n"
+            + fence + "\n"
+            "cat \"/private/tmp/review Customer-Alpha/forecast.csv\"\n"
+            "cat /private/tmp/review\\ Customer-Alpha/forecast.csv\n"
+            "cat file:///Users/someone/notes/x.csv\n" + fence + "\n"))
+        action = self.cycle(apply=True)["quoted-paths"]
+        self.assertEqual(action["status"], "released", action)
+        released = (self.hub / "skills" / "quoted-paths" / "SKILL.md").read_text(encoding="utf-8")
+        # A quoted private path with a space, a backslash-escaped space and a file:// prefix all
+        # collapse to one placeholder with zero suffix leak.
+        for leak in ("Customer-Alpha", "forecast.csv", "file://", "/Users/", "/private/"):
+            self.assertNotIn(leak, released)
+        self.assertIn('cat "[本机路径]"', released)
+        self.assertIn("cat [本机路径]", released)
+        self.assertEqual(q.validate(h), "registry validated")
+
     def test_the_gate_holds_the_shared_auto_hold_and_hard_policies(self):
         held = {
             "Run sudo to restart the vendor daemon.": "destructive_content",
@@ -377,6 +400,51 @@ class HermesBridge(unittest.TestCase):
         self.assertEqual(action["status"], "released")
         self.assertEqual(action["publication"], "published and verified")
         self.assertEqual(self.publisher.calls, [("post", h.PRIVATE, "ship-draft")])
+
+    def run_cli(self, cli_main, argv):
+        out = io.StringIO()
+        with patch.object(sys, "argv", argv):
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(0, cli_main(), argv)
+        return json.loads(out.getvalue())
+
+    def test_ingest_cycle_holds_auto_drafts_by_default(self):
+        self.add_skill("quiet-draft")
+        actions = {action["skill"]: action
+                   for action in bridge.ingest_cycle(h, self.hermes, publisher=self.publisher,
+                                                     apply=True)}
+        held = actions["quiet-draft"]
+        self.assertEqual(held["status"], "released")
+        self.assertEqual(held["publication"], "held (auto-draft)")
+        self.assertEqual(self.publisher.calls, [])
+        self.assertEqual(self.git("tag", "--list"), "skill-quiet-draft-1.0.0")
+
+    def test_cli_holds_auto_drafts_unless_publish_drafts_is_given(self):
+        self.add_skill("cli-draft")
+        base = ["hermes_bridge.py", "--hermes-home", str(self.hermes), "--publish-private"]
+        with patch.object(bridge.auto, "registry", return_value=h), \
+                patch.object(bridge.ov, "api_from_env", return_value=self.publisher):
+            for argv, expected in ((base + ["--apply"], "held (auto-draft)"),
+                                   (base + ["--publish-drafts", "--apply"],
+                                    "published and verified")):
+                report = self.run_cli(bridge.main, argv)
+                action = {item["skill"]: item for item in report["actions"]}["cli-draft"]
+                self.assertEqual(action["publication"], expected, argv)
+        self.assertEqual(self.publisher.calls, [("post", h.PRIVATE, "cli-draft")])
+
+    def test_skillctl_hermes_ingest_holds_drafts_unless_publish_drafts_is_given(self):
+        self.add_skill("cli-ctl-draft")
+        sys.modules[LOADER.name] = h
+        self.addCleanup(sys.modules.pop, LOADER.name, None)
+        base = ["skillctl", "hermes-ingest", "--hermes-home", str(self.hermes), "--publish-private"]
+        with patch.object(bridge.ov, "api_from_env", return_value=self.publisher):
+            for argv, expected in ((base + ["--apply"], "held (auto-draft)"),
+                                   (base + ["--publish-drafts", "--apply"],
+                                    "published and verified")):
+                report = self.run_cli(h.main, argv)
+                action = {item["skill"]: item for item in report["actions"]}["cli-ctl-draft"]
+                self.assertEqual(action["publication"], expected, argv)
+        self.assertEqual(self.publisher.calls, [("post", h.PRIVATE, "cli-ctl-draft")])
 
     def test_dry_run_leaves_git_sqlite_publishers_and_targets_untouched(self):
         self.add_skill("preview-tool")
