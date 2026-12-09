@@ -44,6 +44,14 @@ ANTIGRAVITY_SKILL=re.compile(r"^(?:~|/(?:Users|home)/[A-Za-z0-9._-]+|/root)/\.ge
 # load, and any other tool has to be a reader whose argument value names the exact path.
 SHELL_TOOLS=("exec","exec_command","terminal","shell","shell_command")
 READ_BINARIES=frozenset({"cat","head","tail","sed","nl","awk","bat","less","more","grep","rg"})
+# A read whose output runs on is only as honest as the stage after it, because a masked
+# pipeline such as cat <missing> | true still exits 0, so every stage downstream of a read has
+# to be a plain text filter.
+PIPE_FILTERS=READ_BINARIES|frozenset({"wc","cut","tr","sort","uniq","tee"})
+# Control words decide whether a segment runs at all and ! inverts its exit code, so a segment
+# that starts with one is never credited.
+CONTROL_KEYWORDS=frozenset({"if","then","elif","else","fi","for","while","until","case","esac",
+                            "select","!","{","}"})
 
 def registry():
     import auto_learn as learn
@@ -257,9 +265,40 @@ def _arg_string_values(obj):
         else:
             yield obj
 
+def _program_index(tokens):
+    """Index of the token naming the program a parsed segment runs, or None when there is none.
+
+    Leading VAR=val assignments and an optional env or command wrapper plus its flags are
+    skipped, so LC_ALL=C command cat <path> still names cat.
+    """
+    index=0
+    while index<len(tokens) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*",tokens[index]):
+        index+=1
+    if index<len(tokens) and tokens[index] in ("env","command"):
+        index+=1
+        while index<len(tokens) and tokens[index].startswith("-"):
+            index+=1
+    return index if index<len(tokens) else None
+
+def _program_name(tokens):
+    """The basename of the program a parsed segment runs, or None when there is none."""
+    index=_program_index(tokens)
+    return None if index is None else Path(tokens[index]).name
+
 def _shell_segments(command):
-    """Command segments split on ; | && || and newlines outside quotes; None if a quote is open."""
-    segments,current,quote=[],[],None
+    """Unquoted shell operators, as && separated pipelines of | separated segments.
+
+    Returns a list of pipelines, each one a list of segment strings, or None when the command
+    cannot be reasoned about stage by stage: a quote that never closes, or an unquoted ;, ||,
+    newline, &, (, ), backtick or $(. Only && and | survive as separators, because && guarantees
+    every earlier stage ran and succeeded, while ||, ; and & let a trailing true report success
+    for a read that never ran, and subshells or command substitutions hide what ran at all. An
+    unquoted # starts a shell comment, so the rest of the command is dropped whole without
+    looking for quotes or operators in it, which also keeps an apostrophe inside a comment from
+    looking like an open quote.
+    """
+    pipelines,group,current=[],[],[]
+    quote=None
     index=0
     while index<len(command):
         char=command[index]
@@ -274,7 +313,10 @@ def _shell_segments(command):
                 quote=None
             index+=1
             continue
-        if char in "\"'\x60":
+        if char=="#" and (index==0 or command[index-1].isspace()
+                          or command[index-1] in ";|&()"):
+            break
+        if char in "\"'":
             quote=char
             current.append(char)
             index+=1
@@ -284,51 +326,74 @@ def _shell_segments(command):
             current.append(command[index+1])
             index+=2
             continue
-        pair=command[index:index+2]
-        if char in ";\n" or pair in ("&&","||") or char=="|":
-            segments.append("".join(current))
+        if char in ";\n()`" or (char=="$" and command[index+1:index+2]=="("):
+            return None
+        if char=="&":
+            if command[index+1:index+2]!="&":
+                return None
+            group.append("".join(current))
             current=[]
-            index+=2 if pair in ("&&","||") else 1
+            pipelines.append(group)
+            group=[]
+            index+=2
+            continue
+        if char=="|":
+            if command[index+1:index+2]=="|":
+                return None
+            group.append("".join(current))
+            current=[]
+            index+=1
             continue
         current.append(char)
         index+=1
     if quote is not None:
         return None
-    segments.append("".join(current))
-    return segments
+    group.append("".join(current))
+    pipelines.append(group)
+    return pipelines
 
 def shell_read_hits(command,managed,*patterns):
     """Managed skills whose canonical SKILL.md a shell command really opens for reading.
 
-    The command is parsed per pipeline segment with shlex, leading VAR=val assignments and an
-    optional env or command wrapper are skipped, and credit needs a real read binary as the
-    program (echo, printf, sh, bash and python never qualify) plus one non-flag argument that
-    is exactly a canonical managed SKILL.md path.
+    The command is parsed stage by stage with shlex, leading VAR=val assignments and an optional
+    env or command wrapper are skipped, and credit needs a real read binary as the program (echo,
+    printf, sh, bash and python never qualify) plus one non-flag argument that is exactly a
+    canonical managed SKILL.md path. An && chain credits only because every stage of it has to
+    have run and succeeded, and a read inside a pipeline credits only when every stage after it
+    is a plain text filter, so cat <path> | head -40 counts while true || cat <path>,
+    false && cat <path>; true, cat <path> | true, ! cat <path> and a path written after a #
+    comment credit nothing. A command carrying an unsafe operator, an open quote, a stage shlex
+    cannot parse, or a segment that starts with a control keyword is refused as a whole.
     """
     found=set()
-    segments=_shell_segments(command)
-    if segments is None:
+    pipelines=_shell_segments(command)
+    if pipelines is None:
         return found
-    for segment in segments:
-        try:
-            tokens=shlex.split(segment)
-        except ValueError:
-            continue
-        index=0
-        while index<len(tokens) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*",tokens[index]):
-            index+=1
-        if index<len(tokens) and tokens[index] in ("env","command"):
-            index+=1
-            while index<len(tokens) and tokens[index].startswith("-"):
-                index+=1
-        if index>=len(tokens) or Path(tokens[index]).name not in READ_BINARIES:
-            continue
-        for token in tokens[index+1:]:
-            if token.startswith("-"):
+    for group in pipelines:
+        stages=[]
+        for segment in group:
+            try:
+                tokens=shlex.split(segment,comments=True)
+            except ValueError:
+                return set()
+            if tokens and tokens[0] in CONTROL_KEYWORDS:
+                return set()
+            stages.append(tokens)
+        for position,tokens in enumerate(stages):
+            index=_program_index(tokens)
+            if index is None or Path(tokens[index]).name not in READ_BINARIES:
                 continue
-            name=_exact_canonical_hit(token,managed,*patterns)
-            if name is not None:
-                found.add(name)
+            # Anything downstream of the read has to be a filter, otherwise a downstream true or
+            # : reports success for a cat that never managed to open the file.
+            if any(name not in PIPE_FILTERS
+                   for name in (_program_name(stage) for stage in stages[position+1:])):
+                continue
+            for token in tokens[index+1:]:
+                if token.startswith("-"):
+                    continue
+                name=_exact_canonical_hit(token,managed,*patterns)
+                if name is not None:
+                    found.add(name)
     return found
 
 def load_hits(path,managed,detect):

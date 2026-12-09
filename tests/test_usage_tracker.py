@@ -55,6 +55,10 @@ def hermes_pair(call_id,tool,args,failed=False):
                        "is_error":failed,"output":"observed"})
     return call+"\n"+result
 
+def codex_exec(command,exit_code=0):
+    return json.dumps({"type":"response_item","payload":{"type":"command_execution",
+                        "exit_code":exit_code,"command":command}})
+
 class ScanTests(unittest.TestCase):
     """Log shapes and read bounds, without any Git state."""
     def setUp(self):
@@ -256,8 +260,71 @@ class ScanTests(unittest.TestCase):
                 "call_id":"g1","output":"---\nname: fixture\n"}})))+"\n")
         found=u.scan_codex_logs(self.logs/"codex",MANAGED)
         self.assertEqual({x["skill"] for x in found},{AUDIT,BATCH})
+    def test_masked_shell_commands_are_never_credited(self):
+        # Each command exits 0 in a real shell while the read binary never ran or never
+        # succeeded, so a short-circuit, a trailing true, a background &, a ! or a # comment
+        # can never turn into a load.
+        path="/Users/alice/.agents/skills/"+AUDIT+"/SKILL.md"
+        self.write("codex","rollout-2030-01-08T00-00-00-synthetic.jsonl","\n".join((
+            codex_exec("true || cat "+path),
+            codex_exec("false && cat "+path+" || true"),
+            codex_exec("false && cat "+path+"; true"),
+            codex_exec("! cat "+path),
+            codex_exec("cat /dev/null # "+path),
+            codex_exec("cat /dev/null # don't read "+path),
+            codex_exec("cat "+path+" | true"),
+            codex_exec("cat "+path+" | :"),
+            codex_exec("cat "+path+" & true")))+"\n")
+        self.assertEqual(u.scan_codex_logs(self.logs/"codex",MANAGED),[])
+    def test_and_chains_and_filtered_pipelines_still_credit_loads(self):
+        self.write("codex","rollout-2030-01-09T00-00-00-synthetic.jsonl","\n".join((
+            codex_exec("cat /Users/alice/.agents/skills/"+AUDIT+"/SKILL.md"),
+            codex_exec("cd /work && cat /Users/alice/.agents/skills/"+BATCH+"/SKILL.md"),
+            codex_exec("cat /Users/alice/.agents/skills/"+STALE+"/SKILL.md | head -40")))+"\n")
+        self.assertEqual({x["skill"] for x in u.scan_codex_logs(self.logs/"codex",MANAGED)},
+                         {AUDIT,BATCH,STALE})
     def test_missing_log_directory_is_not_an_error(self):
         self.assertEqual(u.scan_hermes_logs(self.logs/"absent",MANAGED),[])
+
+class ShellParseTests(unittest.TestCase):
+    """The shell parser on its own, with no log and no hub."""
+    BACKTICK="\x60"
+    PATH="/Users/alice/.agents/skills/"+AUDIT+"/SKILL.md"
+    def hits(self,command):
+        return u.shell_read_hits(command,MANAGED,u.AGENTS_SKILL,u.VIKING_SKILL)
+    def test_masked_or_never_run_reads_yield_no_hits(self):
+        # A real shell exits every one of these 0 while cat either never ran or never opened
+        # the file, so none of them may credit a load.
+        for command in ("true || cat "+self.PATH,
+                        "false && cat "+self.PATH+" || true",
+                        "false && cat "+self.PATH+"; true",
+                        "! cat "+self.PATH,
+                        "cat /dev/null # "+self.PATH,
+                        "cat /dev/null # don't read "+self.PATH,
+                        "cat "+self.PATH+" | true",
+                        "cat "+self.PATH+" | :",
+                        "cat "+self.PATH+" | wc -l | sh",
+                        "cat "+self.PATH+" | sh",
+                        "cat "+self.PATH+" & true",
+                        "( cat "+self.PATH+" )",
+                        "echo $(cat "+self.PATH+")",
+                        "echo "+self.BACKTICK+"cat "+self.PATH+self.BACKTICK):
+            self.assertEqual(self.hits(command),set(),command)
+    def test_open_quotes_and_newline_lists_are_refused(self):
+        for command in ("cat '"+self.PATH,
+                        "printf '%s' \""+self.PATH,
+                        "cat "+self.PATH+"\ntrue"):
+            self.assertEqual(u._shell_segments(command),None,command)
+            self.assertEqual(self.hits(command),set(),command)
+    def test_genuine_reads_and_filtered_pipelines_still_yield_hits(self):
+        for command in ("cat "+self.PATH,
+                        "cd /work && cat "+self.PATH,
+                        "cat "+self.PATH+" | head -40",
+                        "cat "+self.PATH+" | grep -c audit | wc -l",
+                        "sed -n 1,40p "+self.PATH,
+                        "grep -c audit "+self.PATH+" | head -5",
+                        "command cat "+self.PATH):
+            self.assertEqual(self.hits(command),{AUDIT},command)
 
 class TelemetryTests(unittest.TestCase):
     """End to end against a real hub checkout, including the promotion commit."""
@@ -473,6 +540,36 @@ class TelemetryTests(unittest.TestCase):
         self.assertEqual(self.git("status","--porcelain"),"")
         self.assertEqual(len(self.git("log","--format=%H","--grep=Promote").splitlines()),1)
 
+    def test_masked_shell_commands_never_promote_an_auto_draft(self):
+        # Two sessions of exit-0 commands that never really read the file leave the auto-draft
+        # untouched, while the genuine reads in the same logs still promote.
+        self.release(AUDIT,"auto-draft"); self.release(BATCH,"auto-draft")
+        draft="/Users/alice/.agents/skills/"+AUDIT+"/SKILL.md"
+        real="/Users/alice/.agents/skills/"+BATCH+"/SKILL.md"
+        (self.logs/"codex").mkdir(parents=True)
+        (self.logs/"codex"/"rollout-a.jsonl").write_text("\n".join((
+            codex_exec("true || cat "+draft),
+            codex_exec("false && cat "+draft+" || true"),
+            codex_exec("false && cat "+draft+"; true"),
+            codex_exec("! cat "+draft),
+            codex_exec("cd /work && cat "+real)))+
+            "\n",encoding="utf-8")
+        (self.logs/"codex"/"rollout-b.jsonl").write_text("\n".join((
+            codex_exec("cat /dev/null # "+draft),
+            codex_exec("cat "+draft+" | true"),
+            codex_exec("cat "+draft+" & true"),
+            codex_exec("cat "+real+" | head -40")))+
+            "\n",encoding="utf-8")
+        first=json.loads(self.cli())
+        self.assertEqual((first["observations"],first["new_events"]),(2,2))
+        self.assertEqual({x["skill"]:x["total_loads"] for x in first["usage"]},{BATCH:2})
+        self.assertEqual([x["skill"] for x in first["lifecycle"]["promote_candidates"]],[BATCH])
+        applied=json.loads(self.cli("--promote","--apply"))
+        self.assertEqual([(x["skill"],x["status"],x["version"]) for x in applied["promotions"]],
+                         [(BATCH,"promoted to verified","1.0.1")])
+        meta=json.loads((self.hub/"catalog"/(AUDIT+".json")).read_text())
+        self.assertEqual((meta["maturity"],meta["version"]),("auto-draft","1.0.0"))
+        self.assertEqual(len(self.git("log","--format=%H","--grep=Promote").splitlines()),1)
     def test_promotion_requires_a_clean_main_checkout(self):
         self.release(AUDIT); self.write_logs()
         self.cli()
