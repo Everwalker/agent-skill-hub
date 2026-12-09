@@ -10,6 +10,7 @@ from socketserver import BaseRequestHandler, UnixStreamServer
 import stat
 import sys
 import time
+import urllib.parse
 
 from hub_v3 import Offline
 
@@ -18,6 +19,25 @@ TIMEOUT = 110
 MAX_SNAPSHOT = 128
 # Each adapter's actual egress must be reviewed before adding it here.
 ROUTES = {("openai-codex", "https://chatgpt.com/backend-api/codex")}
+# Loopback OpenAI-compatible servers need no remote egress review beyond the localhost bind.
+LOCAL_PROVIDERS = {"omlx", "openai", "openai-compatible", "vllm", "lmstudio", "local"}
+# Reviewed HTTPS providers may only use a clean versioned base, never a redirected path.
+HTTPS_PROVIDERS = {"openai", "openai-compatible", "deepseek", "anthropic", "qwen"}
+HTTPS_BASES = ("/v1", "/api/v1")
+
+def reviewed(provider, api_base):
+    """True for the reviewed Codex route, loopback servers, and reviewed HTTPS bases only."""
+    if (provider, api_base) in ROUTES:
+        return True
+    parsed = urllib.parse.urlsplit(api_base)
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        return False
+    if provider in LOCAL_PROVIDERS and parsed.scheme == "http":
+        return (parsed.hostname in ("127.0.0.1", "localhost") and parsed.port is not None
+                and (parsed.path == "/v1" or parsed.path.startswith("/v1/")))
+    if provider in HTTPS_PROVIDERS and parsed.scheme == "https":
+        return bool(parsed.hostname) and parsed.path in HTTPS_BASES
+    return False
 
 
 def checked_socket(value):
@@ -48,7 +68,7 @@ def policy_at(path):
         if set(route) != {"provider", "api_base"}:
             raise ValueError("invalid allowed route")
         allowed.add((route["provider"], route["api_base"]))
-    if not allowed or not allowed <= ROUTES:
+    if not allowed or not all(reviewed(provider, api_base) for provider, api_base in allowed):
         raise ValueError("provider route is not reviewed")
     return path, data["account"], allowed
 

@@ -73,6 +73,16 @@ class ModelGateway(unittest.TestCase):
             with self.assertRaises(Offline):
                 GatewayFollow(os.path.join(folder, "missing.sock"))
 
+    def test_loopback_route_still_bound_to_the_allowed_pair(self):
+        self.allowed = {("omlx", "http://127.0.0.1:8000/v1")}
+        self.active = SimpleNamespace(provider="omlx", api_base="http://127.0.0.1:9999/v1", model="first")
+        with self.assertRaises(ValueError):
+            self.perform(dict(action="complete", snapshot=self.snapshot, system="system", tokens=32, input={}))
+        self.active.api_base = "http://127.0.0.1:8000/v1"
+        self.assertEqual(self.perform(dict(action="complete", snapshot=self.snapshot, system="system",
+                                           tokens=32, input={})), {"value": {"ok": True}})
+        self.assertEqual(self.complete.call_count, 1)
+
     def test_policy_is_positive_allowlist_and_cannot_be_world_readable_or_symlinked(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as folder:
             file = Path(folder) / "policy.json"
@@ -93,6 +103,47 @@ class ModelGateway(unittest.TestCase):
             file.write_text(json.dumps(body))
             with self.assertRaises(ValueError):
                 policy_at(file)
+
+
+class ConfiguredProviderPolicy(unittest.TestCase):
+    def allowed_for(self, allow):
+        with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+            file = Path(folder) / "policy.json"
+            file.write_text(json.dumps(dict(version=1, socket=str(Path(folder) / "local.sock"),
+                                            account="owner", allow=allow)))
+            file.chmod(0o600)
+            return policy_at(file)[2]
+
+    def test_loopback_openai_compatible_routes_are_accepted(self):
+        for provider, api_base in (("omlx", "http://127.0.0.1:8000/v1"),
+                                   ("openai-compatible", "http://localhost:8080/v1"),
+                                   ("vllm", "http://127.0.0.1:8000/v1/chat/completions"),
+                                   ("lmstudio", "http://localhost:1234/v1")):
+            self.assertEqual(self.allowed_for([dict(provider=provider, api_base=api_base)]),
+                             {(provider, api_base)})
+
+    def test_reviewed_https_providers_need_a_clean_versioned_base(self):
+        allow = [dict(provider="openai", api_base="https://api.openai.com/v1"),
+                 dict(provider="deepseek", api_base="https://api.deepseek.com/api/v1"),
+                 dict(provider="anthropic", api_base="https://api.anthropic.com/v1"),
+                 dict(provider="openai-compatible", api_base="https://gateway.example.com/api/v1")]
+        self.assertEqual(len(self.allowed_for(allow)), len(allow))
+
+    def test_unreviewed_egress_still_fails_closed(self):
+        for allow in ([dict(provider="openai-codex",
+                             api_base="https://chatgpt.com/backend-api/codex/redirect")],
+                      [dict(provider="omlx", api_base="http://127.0.0.1:8000/v1?token=1")],
+                      [dict(provider="omlx", api_base="http://model.example/v1")],
+                      [dict(provider="omlx", api_base="http://127.0.0.1/v1")],
+                      [dict(provider="unreviewed-vlm", api_base="http://127.0.0.1:8000/v1")],
+                      [dict(provider="openai", api_base="https://api.openai.com/v1/chat/completions")],
+                      [dict(provider="openai", api_base="https://api.openai.com")],
+                      [dict(provider="openai", api_base="https://intruder.example/v1#x")],
+                      [dict(provider="qwen", api_base="https://dashscope.aliyuncs.com/compatible-mode/v1")]):
+            with self.assertRaises(ValueError):
+                self.allowed_for(allow)
+        with self.assertRaises(ValueError):
+            self.allowed_for([])
 
 
 if __name__ == "__main__":

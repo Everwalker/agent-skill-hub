@@ -10,6 +10,9 @@ from contextlib import redirect_stdout
 
 import ov_hub as ov
 
+# Providers whose adapter can carry the real Chat tool-call protocol.
+TOOL_PROVIDERS = ("openai", "openai-compatible", "omlx", "deepseek", "openai-codex")
+
 def selected(profile,conf,account):
     # This process is launched locally; the admin key never enters the worker's env or output.
     host=urllib.parse.urlsplit(profile["url"]).hostname
@@ -56,18 +59,22 @@ def complete(cfg,request):
 def complete_review(cfg,args):
     """Use the selected backend’s real tool-call API, never plain-text emulation."""
     from native_review_protocol import sdk_message
-    if cfg.provider!="openai-codex":
+    if cfg.provider not in TOOL_PROVIDERS:
         raise ValueError("tool protocol route is not approved")
-    from openviking.models.vlm.backends.codex_vlm import CodexVLM
     from openviking.models.vlm.retry_vlm import RetryVLM
     native=cfg.get_vlm_instance()
     if isinstance(native,RetryVLM):
         native=native.inner
-    if not isinstance(native,CodexVLM):
-        raise ValueError("native tool routing cannot select a fallback or another provider")
-    # The VLM instance’s Codex adapter translates Chat tools into Responses functions.
-    api=native.get_client().chat.completions
-    response=api.create(model=cfg.model,stream=False,**args)
+    if cfg.provider=="openai-codex":
+        from openviking.models.vlm.backends.codex_vlm import CodexVLM
+        if not isinstance(native,CodexVLM):
+            raise ValueError("native tool routing cannot select a fallback or another provider")
+    client=native.get_client() if hasattr(native,"get_client") else None
+    completions=getattr(getattr(client,"chat",None),"completions",None)
+    if not hasattr(completions,"create"):
+        raise ValueError("selected provider does not expose the OpenAI tool-call API")
+    # The adapter, not this bridge, maps Chat tools onto the provider's native tool API.
+    response=completions.create(model=cfg.model,stream=False,**args)
     choice=response.choices[0]
     return sdk_message(choice.message,{t["function"]["name"] for t in args["tools"]})
 

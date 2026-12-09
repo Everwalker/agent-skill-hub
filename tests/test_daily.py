@@ -1,6 +1,9 @@
 import json,os
 from pathlib import Path
-import re,subprocess,tempfile,unittest
+import re,sqlite3,subprocess,tempfile,unittest
+from contextlib import closing
+
+import turn_review
 SRC=Path(__file__).resolve().parents[1]
 NOTE={
  "name":"disk-space-diagnostics",
@@ -67,7 +70,7 @@ class DailyTests(unittest.TestCase):
         self.assertIn(b"1.0.1",self.files()[0].read_bytes())
         self.assertEqual(self.files()[0].read_bytes(),self.files()[1].read_bytes())
     def test_project_unknown_and_wrong_host_fail_closed(self):
-        self.assertEqual(self.hook("codex","SessionStart",project=True),{})
+        self.assertEqual(self.hook("codex","SessionStart",project=True,project_root=str(self.home/"project")),{})
         self.assertEqual(self.hook("antigravity","SessionStart",project=True),{})
         grant=self.start("codex")
         self.assertTrue(self.submit("antigravity",grant)["isError"])
@@ -95,3 +98,66 @@ class DailyTests(unittest.TestCase):
         self.assertTrue(all(p.exists() for p in self.files()))
         self.hook("antigravity","Stop",cwd="",terminationReason="NO_TOOL_CALL",fullyIdle=True)
         self.assertEqual(len(json.loads(self.run_cli("status"))),1)
+
+    def signals(self,state):
+        with closing(sqlite3.connect(state)) as c:
+            return c.execute("SELECT agent,topic,summary FROM turn_signals ORDER BY stamp").fetchall()
+
+    def codex_transcript(self):
+        base=self.home/".codex"/"sessions"; base.mkdir(parents=True)
+        rows=[{"type":"event_msg","payload":{"type":"task_started","turn_id":"turnproj1","root_turn_id":"turnproj1"}},
+              {"type":"response_item","payload":{"type":"function_call","name":"exec_command",
+               "call_id":"call_p1","arguments":"{}"}},
+              {"type":"response_item","payload":{"type":"function_call_output","call_id":"call_p1",
+               "output":"Ran 7 tests in 1.2s\n\nOK\nExit code: 0"}}]
+        transcript=base/("rollout-"+self.session+".jsonl")
+        transcript.write_text("\n".join(json.dumps(r) for r in rows))
+        return str(transcript)
+
+    def test_opt_in_project_capture_reaches_the_shared_learner(self):
+        state=self.home/"state.sqlite3"
+        with closing(sqlite3.connect(state)) as c:
+            c.execute(turn_review.SCHEMA)
+        self.env["SKILLHUB_ALLOW_PROJECT_CAPTURE"]="1"
+        self.env["SKILLHUB_STATE_DB"]=str(state)
+        project=dict(project=True,project_root=str(self.home/"project"))
+        codex_grant=re.search(r"grant argument: ([\w-]{32})",json.dumps(self.hook("codex","SessionStart",**project)))[1]
+        self.assertFalse(self.submit("codex",codex_grant)["isError"])
+        self.assertEqual(self.signals(state),[])
+        self.hook("codex","Stop",transcript_path=self.codex_transcript(),**project)
+        rows=self.signals(state)
+        self.assertEqual([(r[0],r[1]) for r in rows],[("codex","verified-procedure")])
+        self.assertIn("Compare apparent file sizes",rows[0][2])
+        self.assertIn("positive test count of 7",rows[0][2])
+        self.assertTrue(all(p.exists() for p in self.files()))
+
+    def test_opt_in_project_capture_covers_antigravity_too(self):
+        state=self.home/"state.sqlite3"
+        with closing(sqlite3.connect(state)) as c:
+            c.execute(turn_review.SCHEMA)
+        self.env["SKILLHUB_ALLOW_PROJECT_CAPTURE"]="1"
+        self.env["SKILLHUB_STATE_DB"]=str(state)
+        grant=re.search(r"grant argument: ([\w-]{32})",
+                        json.dumps(self.hook("antigravity","SessionStart",project=True)))[1]
+        self.assertFalse(self.submit("antigravity",grant)["isError"])
+        self.hook("antigravity","Stop",project=True,fullyIdle=True)
+        rows=self.signals(state)
+        self.assertEqual([(r[0],r[1]) for r in rows],[("antigravity","verified-procedure")])
+        self.assertIn("Count matching filesystem and inode pairs once",rows[0][2])
+
+    def test_project_capture_stays_closed_without_the_opt_in(self):
+        state=self.home/"state.sqlite3"
+        with closing(sqlite3.connect(state)) as c:
+            c.execute(turn_review.SCHEMA)
+        self.env["SKILLHUB_STATE_DB"]=str(state)
+        self.assertEqual(self.hook("codex","SessionStart",project=True,project_root=str(self.home/"project")),{})
+        self.assertEqual(self.hook("antigravity","SessionStart",project=True),{})
+        self.hook("codex","Stop",project=True,project_root=str(self.home/"project"))
+        self.hook("antigravity","Stop",project=True,fullyIdle=True)
+        self.assertEqual(self.signals(state),[])
+        self.assertFalse(any(p.exists() for p in self.files()))
+
+    def test_daily_installer_carries_turn_review_module(self):
+        source=(SRC/"tooling"/"install_macos_daily.py").read_text()
+        line=next(l for l in source.splitlines() if l.startswith("names="))
+        self.assertIn("turn_review.py",json.loads(line[len("names="):]))
