@@ -6,12 +6,13 @@ A review is one bounded projection plus the isolated catalog of managed skills;
 the model may only read that catalog and submit one proposal.
 """
 import json
+import ipaddress
 import os
 import re
 import urllib.parse
 import urllib.request
 
-from hub_v3 import Offline
+from hub_v3 import NoRedirect, Offline
 import experience_triage as triage
 import native_review_protocol as proto
 
@@ -40,13 +41,29 @@ propose one-off facts, sensitive records, or state-changing or authorization wor
 def safe_name(value):
     return isinstance(value, str) and 8 <= len(value) <= 80 and bool(NAME.fullmatch(value))
 
-class Catalog:
-    """Bounded, scrubbed copies of managed skill text for one review."""
+def loopback_host(host):
+    """True for localhost or a literal loopback address, the same rule hub_v3.json_oracle uses."""
+    if host == "localhost":
+        return True
+    try:
+        address = ipaddress.ip_address(host or "")
+    except ValueError:
+        return False
+    return address.is_loopback
 
-    def __init__(self, descriptions, pages, scrub_check):
+class Catalog:
+    """Bounded, scrubbed copies of managed skill text for one review.
+
+    all_existing keeps every managed name the projection declared, including the skills
+    omitted from the copied pages, so an omitted skill still cannot be created over or
+    rewritten without being read first.
+    """
+
+    def __init__(self, descriptions, pages, scrub_check, all_existing=None):
         self.descriptions = descriptions
         self.pages = pages
         self.scrub_check = scrub_check
+        self.all_existing = set(descriptions) if all_existing is None else set(all_existing)
 
     def names(self):
         return dict(self.descriptions)
@@ -72,17 +89,22 @@ def read_catalog(h, existing):
             if any(pattern.search(text) for pattern in (triage.HARD, triage.PATH, triage.PRIVATE_LINE)):
                 continue
             discovered, _description, _version = h.profile(data)
+            # The listed description is caller text, so only the scrubbed frontmatter value may be forwarded.
+            h.scrub_check(_description)
+            if any(pattern.search(_description)
+                   for pattern in (triage.HARD, triage.PATH, triage.PRIVATE_LINE)):
+                continue
         except (OSError, ValueError):
             continue
         if discovered != name:
             continue
         pages[name] = text
-        descriptions[name] = existing[name]
+        descriptions[name] = _description
         if len(descriptions) >= MAX_CATALOG:
             break
-    return Catalog(descriptions, pages, h.scrub_check)
+    return Catalog(descriptions, pages, h.scrub_check, existing)
 
-def propose(args, catalog, viewed, evidence, catalog_reader):
+def propose(args, catalog, viewed, evidence, catalog_reader, all_existing):
     """Validate one proposal. The optional action is advisory, the envelope stays the triage contract."""
     required = ("route", "reason", "evidence_lines", "procedure")
     if set(args) - {*required, "action"} or not set(required) <= set(args):
@@ -98,11 +120,11 @@ def propose(args, catalog, viewed, evidence, catalog_reader):
     if procedure is not None:
         if not isinstance(procedure, dict) or not safe_name(procedure.get("name")):
             raise ValueError("nonportable proposal name")
-        if procedure["name"] in catalog and procedure["name"] not in viewed:
+        if procedure["name"] in all_existing and procedure["name"] not in viewed:
             raise ValueError("read the existing skill before proposing a change")
     if action == "patch" and (procedure is None or procedure["name"] not in catalog):
         raise ValueError("patch needs a skill already in the catalog")
-    if action == "create" and (procedure is None or procedure["name"] in catalog):
+    if action == "create" and (procedure is None or procedure["name"] in all_existing):
         raise ValueError("create needs a name outside the catalog")
     if action == "ask_scope" and route != "needs_evidence":
         raise ValueError("ask_scope needs the needs_evidence route")
@@ -122,9 +144,10 @@ def run_tool_loop(completion_fn, projected, catalog_reader, max_iters=6):
     catalog = catalog_reader.names()
     evidence = projected.get("experience_lines") or []
     viewed, submitted = set(), {}
+    all_existing = set(catalog_reader.all_existing)
     tools = [proto.TOOLS[name] for name in TOOL_ORDER]
 
-    def execute(call):
+    def execute(call, viewed_before_turn):
         name = call["function"]["name"]
         try:
             arguments = json.loads(call["function"]["arguments"] or "{}")
@@ -142,7 +165,8 @@ def run_tool_loop(completion_fn, projected, catalog_reader, max_iters=6):
             if name == "skillhub_propose":
                 if submitted:
                     raise ValueError("proposal already submitted")
-                submitted["verdict"] = propose(arguments, catalog, viewed, evidence, catalog_reader)
+                submitted["verdict"] = propose(arguments, catalog, viewed_before_turn, evidence,
+                                               catalog_reader, all_existing)
                 return {"ok": True, "status": "proposal_only"}
             raise ValueError("unadvertised review tool")
         except (ValueError, TypeError, KeyError) as exc:
@@ -156,9 +180,12 @@ def run_tool_loop(completion_fn, projected, catalog_reader, max_iters=6):
     for _ in range(max(1, max_iters)):
         message = proto.sdk_message(completion_fn(messages, tools), proto.NAMES)
         messages.append(message)
+        # A read only counts once the model has been shown its result, so a response that
+        # views a skill and proposes against it in the same turn stays rejected.
+        viewed_before_turn = set(viewed)
         for call in message.get("tool_calls") or ():
             messages.append({"role": "tool", "tool_call_id": call["id"],
-                             "content": json.dumps(execute(call), ensure_ascii=False)})
+                             "content": json.dumps(execute(call, viewed_before_turn), ensure_ascii=False)})
         if "verdict" in submitted:
             return submitted["verdict"]
         if not message.get("tool_calls"):
@@ -183,9 +210,13 @@ def http_backend(endpoint, model, api_key=None, timeout=90):
     parsed = urllib.parse.urlsplit(endpoint)
     if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.path.startswith("/v1"):
         raise ValueError("review endpoint must be an OpenAI-compatible /v1 route")
-    if parsed.scheme == "http" and parsed.hostname not in ("127.0.0.1", "localhost"):
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError("review endpoint must be free of credentials and query material")
+    if parsed.scheme == "http" and not loopback_host(parsed.hostname):
         raise ValueError("plain HTTP review endpoint must be loopback")
     key = api_key or os.environ.get("SKILLHUB_REPLAY_API_KEY") or os.environ.get("OMLX_API_KEY") or ""
+    # An ambient proxy or a redirect could carry the bearer token off the machine, so neither is used.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
     def complete(messages, tool_surface):
         body = {"model": model, "messages": proto.normalize_messages(messages),
@@ -196,7 +227,7 @@ def http_backend(endpoint, model, api_key=None, timeout=90):
         request = urllib.request.Request(endpoint, data=json.dumps(body, ensure_ascii=False).encode(),
                                          headers=headers)
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
+            with opener.open(request, timeout=timeout) as response:
                 payload = json.loads(response.read(600_000).decode("utf-8"))
         except (OSError, ValueError) as exc:
             raise Offline("review endpoint unavailable") from exc

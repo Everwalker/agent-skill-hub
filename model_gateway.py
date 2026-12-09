@@ -3,6 +3,7 @@ import argparse
 from contextlib import redirect_stdout
 import json
 import os
+import ipaddress
 from pathlib import Path
 import re
 import socket
@@ -24,6 +25,19 @@ LOCAL_PROVIDERS = {"omlx", "openai", "openai-compatible", "vllm", "lmstudio", "l
 # Reviewed HTTPS providers may only use a clean versioned base, never a redirected path.
 HTTPS_PROVIDERS = {"openai", "openai-compatible", "deepseek", "anthropic", "qwen"}
 HTTPS_BASES = ("/v1", "/api/v1")
+# A loopback server may only be asked for a chat or responses completion, never an arbitrary subpath.
+LOCAL_BASES = ("/v1", "/v1/chat/completions", "/v1/responses")
+
+def loopback_host(host):
+    """True for localhost or a literal loopback address, the same rule hub_v3.json_oracle uses."""
+    if host == "localhost":
+        return True
+    try:
+        address = ipaddress.ip_address(host or "")
+    except ValueError:
+        return False
+    return address.is_loopback
+
 
 def reviewed(provider, api_base):
     """True for the reviewed Codex route, loopback servers, and reviewed HTTPS bases only."""
@@ -33,8 +47,8 @@ def reviewed(provider, api_base):
     if parsed.username or parsed.password or parsed.query or parsed.fragment:
         return False
     if provider in LOCAL_PROVIDERS and parsed.scheme == "http":
-        return (parsed.hostname in ("127.0.0.1", "localhost") and parsed.port is not None
-                and (parsed.path == "/v1" or parsed.path.startswith("/v1/")))
+        return (loopback_host(parsed.hostname) and parsed.port is not None
+                and parsed.path in LOCAL_BASES)
     if provider in HTTPS_PROVIDERS and parsed.scheme == "https":
         return bool(parsed.hostname) and parsed.path in HTTPS_BASES
     return False

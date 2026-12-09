@@ -1,6 +1,6 @@
 import json,os
 from pathlib import Path
-import re,sqlite3,subprocess,tempfile,unittest
+import re,shutil,sqlite3,subprocess,tempfile,unittest
 from contextlib import closing
 
 import turn_review
@@ -161,3 +161,29 @@ class DailyTests(unittest.TestCase):
         source=(SRC/"tooling"/"install_macos_daily.py").read_text()
         line=next(l for l in source.splitlines() if l.startswith("names="))
         self.assertIn("turn_review.py",json.loads(line[len("names="):]))
+
+    def test_installed_files_alone_run_the_antigravity_stop_hook(self):
+        source=(SRC/"tooling"/"install_macos_daily.py").read_text()
+        names=json.loads(next(l for l in source.splitlines()
+                              if l.startswith("names="))[len("names="):])
+        self.assertIn("experience_triage.py",names)
+        with tempfile.TemporaryDirectory() as folder:
+            staged=Path(folder).resolve()
+            for name in names:
+                shutil.copy2(SRC/name,staged/name)
+            state=staged/"state.sqlite3"
+            with closing(sqlite3.connect(state)) as c:
+                c.execute(turn_review.SCHEMA)
+            # Only the installed copy is importable, so a missing sibling module cannot hide.
+            env={"HOME":str(self.home),"PATH":"/usr/bin:/bin","PYTHONPATH":str(staged),
+                 "SKILLHUB_STATE_DB":str(state)}
+            event={"hookEventName":"Stop","conversationId":self.session,"cwd":"","workspacePaths":[],
+                   "terminationReason":"NO_TOOL_CALL","fullyIdle":True,
+                   "summary":"Checked every saved run output before reporting the printed count."}
+            p=subprocess.run([os.sys.executable,str(staged/"daily.py"),"hook","antigravity"],
+                text=True,input=json.dumps(event),capture_output=True,env=env)
+            self.assertNotIn("ModuleNotFoundError",p.stderr)
+            self.assertEqual(p.returncode,0,p.stderr)
+            self.assertEqual([(row[0],row[1]) for row in self.signals(state)],
+                             [("antigravity","host-summary")])
+            self.assertIn("Checked every saved run output",self.signals(state)[0][2])
