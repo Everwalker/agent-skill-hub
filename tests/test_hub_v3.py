@@ -8,6 +8,12 @@ import tempfile
 import threading
 import unittest
 
+import argparse
+import importlib.machinery
+import importlib.util
+
+import hub_v3 as q
+
 SRC=Path(__file__).resolve().parents[1]
 
 class ReplayFixture(BaseHTTPRequestHandler):
@@ -30,6 +36,149 @@ class ReplayFixture(BaseHTTPRequestHandler):
         self.send_response(200); self.send_header("Content-Length",str(len(out)))
         self.end_headers(); self.wfile.write(out)
 
+class QualityGateTests(unittest.TestCase):
+    """The structural gate must decide a draft with no committed replay suite involved."""
+
+    def setUp(self):
+        temp=tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.hub=Path(temp.name).resolve()
+        loader=importlib.machinery.SourceFileLoader("gate_registry",str(SRC/"skillctl"))
+        spec=importlib.util.spec_from_loader(loader.name,loader)
+        self.h=importlib.util.module_from_spec(spec)
+        loader.exec_module(self.h)
+        self.h.ROOT=self.hub
+        for part in ("skills","catalog"):
+            (self.hub/part).mkdir()
+        (self.hub/".gitignore").write_text("/.skillhub-state/\n")
+        self.git("init","-b","main")
+        self.git("config","user.name","Fixture")
+        self.git("config","user.email","fixture@localhost")
+        self.git("config","commit.gpgsign","false")
+
+        (self.hub/"README.md").write_text("governed fixture hub")
+        self.git("add","--",".gitignore","README.md")
+        self.git("commit","--no-gpg-sign","-m","Register the fixture hub")
+        self.name="learned-draft-sample"
+        self.record=dict(id="gate-01",agent="other",skill=self.name,
+            description="Reconcile a sealed export receipt against the copied item list.",
+            goal="Report one disposition that the receipts support.",
+            steps=["Compare the copied item count with the durable receipt total.",
+                   "Report the matching disposition and keep the receipt path."],
+            verification="The reported disposition matches the durable receipt total.",
+            applies_when=["The task supplies a copied export list and its receipts."],
+            does_not_apply=["The task only asks for a summary with no receipts."],
+            scope="private",result="verified")
+
+    def git(self,*args):
+        p=subprocess.run(["git","-C",str(self.hub),*args],capture_output=True,text=True)
+        if p.returncode:
+            raise AssertionError((args,p.stderr))
+        return p.stdout.strip()
+
+    def queued(self,record):
+        self.assertEqual(q.enqueue(self.h,record)["status"],"queued")
+        with q.db(self.h) as c:
+            return c.execute("SELECT id,hash,note,project FROM q WHERE id=?",(record["id"],)).fetchone()
+
+    def test_replay_gate_waits_for_a_committed_suite(self):
+        row=self.queued(dict(self.record,_maturity="verified"))
+        args=argparse.Namespace(apply=True,repeats=1,model="fixture")
+        self.assertEqual(q.process(self.h,row,args,lambda *_:None),
+                         ("waiting","no committed held-out suite"))
+        self.assertEqual(self.git("tag","--list"),"")
+
+    def test_legacy_drain_still_defaults_to_closed_book_replay(self):
+        self.queued(dict(self.record,_maturity="verified"))
+        out=json.loads(q.drain(self.h,argparse.Namespace(
+            endpoint="http://127.0.0.1:9/v1/chat/completions",model="fixture",
+            timeout=30,repeats=2,limit=1,apply=False,project=None)))
+        self.assertEqual([(x["id"],x["status"],x["detail"]) for x in out],
+                         [("gate-01","waiting","no committed held-out suite")])
+
+    def test_drain_cli_exposes_the_gate_and_update_modes(self):
+        parser=argparse.ArgumentParser()
+        q.register(parser.add_subparsers(),self.h)
+        a=parser.parse_args(["drain","--endpoint","http://127.0.0.1:9/v1/chat/completions",
+                             "--model","fixture","--gate-mode","quality","--update-mode","rewrite"])
+        self.assertEqual((a.gate_mode,a.update_mode),("quality","rewrite"))
+
+    def test_quality_gate_releases_a_draft_and_marks_its_maturity(self):
+        row=self.queued(dict(self.record,_maturity="auto-draft"))
+        args=argparse.Namespace(apply=True,repeats=1,model="fixture",gate_mode="quality",
+                                update_mode="rewrite",quality_reviewer=None)
+        self.assertEqual(q.process(self.h,row,args,lambda *_:None),
+                         ("released",f"skill-{self.name}-1.0.0"))
+        meta=self.h.read_json(self.hub/"catalog"/(self.name+".json"))
+        self.assertEqual((meta["reviewer"],meta["maturity"],meta["evaluation"]["type"]),
+                         ("automatic-quality-gate-v1","auto-draft","quality-gate-v1"))
+        self.assertTrue(meta["evaluation"]["passed"])
+        text=(self.hub/"skills"/self.name/"SKILL.md").read_text()
+        self.assertIn('  maturity: "auto-draft"',text)
+        self.assertEqual(self.h.skill_maturity(text.encode()),"auto-draft")
+        self.assertEqual(self.h.check_package({"SKILL.md":text.encode()},self.name),"1.0.0")
+        # The draft's extra frontmatter key must stay inside the package contract the registry checks.
+        self.assertEqual(q.validate(self.h),"registry validated")
+
+    def test_verified_maturity_keeps_the_four_line_frontmatter(self):
+        row=self.queued(dict(self.record,_maturity="verified"))
+        args=argparse.Namespace(apply=True,repeats=1,model="fixture",gate_mode="quality",
+                                update_mode="append")
+        self.assertEqual(q.process(self.h,row,args,lambda *_:None)[0],"released")
+        text=(self.hub/"skills"/self.name/"SKILL.md").read_text()
+        self.assertEqual(text.split("---\n")[1].splitlines().__len__(),4)
+        self.assertIsNone(self.h.skill_maturity(text.encode()))
+        self.assertEqual(self.h.read_json(self.hub/"catalog"/(self.name+".json"))["maturity"],"verified")
+
+    def test_quality_gate_reports_the_weakest_part_of_a_draft(self):
+        good={k:self.record[k] for k in ("description","steps","verification","applies_when",
+                                         "does_not_apply")}
+        files={"SKILL.md":self.h.render(self.name,good["description"],"1.0.0",
+                                        [dict(self.record)]).encode()}
+        passed=q.evaluate_quality(self.h,files,self.name,good)
+        self.assertTrue(passed["passed"])
+        thin=q.evaluate_quality(self.h,files,self.name,dict(good,steps=["Check"],
+                                                            applies_when=[],verification="ok"))
+        self.assertFalse(thin["passed"])
+        for check in ("triggers","steps","verification"):
+            self.assertFalse(thin["checks"][check])
+        self.assertNotIn(self.name,q.evaluate_quality(self.h,files,"other-name",good)["reason"])
+        asked=[]
+        reviewer=lambda payload:asked.append(payload) or {"passed":False,"reason":"steps repeat"}
+        reviewed=q.evaluate_quality(self.h,files,self.name,good,None,reviewer)
+        self.assertFalse(reviewed["passed"])
+        self.assertIn("steps repeat",reviewed["reason"])
+        self.assertEqual(len(asked),1)
+
+    def test_rewrite_replaces_stale_steps_and_append_keeps_them(self):
+        old=self.h.render(self.name,self.record["description"],"1.0.0",
+                          [dict(self.record,steps=["Report violet-a whenever any receipt exists."],
+                                verification="Reported disposition equals violet-a.")])
+        fresh=q.render(self.h,self.record,old.encode(),"1.0.1","rewrite")
+        self.assertIn("Compare the copied item count with the durable receipt total.",fresh)
+        self.assertNotIn("violet-a",fresh)
+        self.assertIn("Reconcile a sealed export receipt",fresh)
+        grown=q.render(self.h,self.record,old.encode(),"1.0.1")
+        self.assertIn("violet-a",grown)
+        self.assertIn("Compare the copied item count with the durable receipt total.",grown)
+        self.assertEqual(self.h.check_package({"SKILL.md":fresh.encode()},self.name),"1.0.1")
+
+    def test_rewrite_patch_promotes_the_skill_and_drops_the_stale_rule(self):
+        first=self.queued(dict(self.record,_maturity="verified"))
+        quality=argparse.Namespace(apply=True,repeats=1,model="fixture",gate_mode="quality",
+                                   update_mode="rewrite")
+        self.assertEqual(q.process(self.h,first,quality,lambda *_:None)[0],"released")
+        patched=dict(self.record,id="gate-02",
+                     steps=["Compare only receipts written after the freeze with the copied list."],
+                     verification="The disposition equals the frozen receipt total.")
+        row=self.queued(dict(patched,_maturity="verified"))
+        self.assertEqual(q.process(self.h,row,quality,lambda *_:None),
+                         ("released",f"skill-{self.name}-1.0.1"))
+        text=(self.hub/"skills"/self.name/"SKILL.md").read_text()
+        self.assertIn("Compare only receipts written after the freeze",text)
+        self.assertNotIn("Report the matching disposition and keep the receipt path.",text)
+        self.assertEqual(len(self.h.read_json(self.hub/"catalog"/(self.name+".json"))["evidence"]),2)
+
 class WorkflowTests(unittest.TestCase):
     def setUp(self):
         t=tempfile.TemporaryDirectory()
@@ -47,7 +196,11 @@ class WorkflowTests(unittest.TestCase):
         self.name=self.example["skill"]
         self.git("init","-b","main"); self.identity()
         self.suite()
-        server=ThreadingHTTPServer(("127.0.0.1",0),ReplayFixture)
+        try:
+            server=ThreadingHTTPServer(("127.0.0.1",0),ReplayFixture)
+        except PermissionError:
+            # Closed-book replay needs a local HTTP oracle; some sandboxes refuse loopback binds.
+            self.skipTest("loopback HTTP sockets are not permitted here")
         self.endpoint=f"http://127.0.0.1:{server.server_port}/v1/chat/completions"
         ReplayFixture.mode="good"
         threading.Thread(target=server.serve_forever,daemon=True).start()

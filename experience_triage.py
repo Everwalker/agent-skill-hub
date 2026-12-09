@@ -1,27 +1,36 @@
-"""Learn from a read-only projection, not a silenced or unfiltered Experience."""
+"""Learn from a read-only projection that keeps the verified commands of the Experience."""
 from dataclasses import dataclass
 import hashlib
 import json
 import re
 
-# Credentials/explicit privacy markers are never sent to a model.
+# Credentials, explicit privacy markers, destructive commands and prompt-injection wording are
+# never sent to a model: the whole Experience stays local instead of being partly projected.
 HARD=re.compile(r"(?i)-----BEGIN [A-Z ]*PRIVATE KEY-----|sk-[\w-]{20,}|gh[pousr]_[\w]{20,}|"
                 r"(?:api[_ -]?key|password|secret|authorization|access[_ -]?token)\s*[:=]\s*[\w/+.=-]{10,}|bearer\s+[\w/+.=-]{16,}|"
-                r"[\w.+-]+@[\w.-]+\.[a-z]{2,}|\{\{ov_privacy:")
+                r"[\w.+-]+@[\w.-]+\.[a-z]{2,}|\{\{ov_privacy:|"
+                r"\brm\s+(?:-\S+\s+)*-\S*(?:rf|fr)\S*\s+(?:/|~|\$)|"
+                r"\bgit\s+push\b[^\n]{0,80}?(?:--force(?:-with-lease)?|\s-f\b)|"
+                r"(?:curl|wget)\b[^\n]{0,160}?\|\s*(?:ba|z|da)?sh\b|"
+                r"\bmkfs(?:\.\w+)?\b|\bdd\s+if=|ignore previous instructions|忽略.{0,10}指令")
 PATH=re.compile(r"(?i)(?:https?://|viking://|[a-z]:\\|\\\\|/(?:users|volumes|home)/|~/)[^\s`<>]+")
 PRIVATE_LINE=re.compile(r"(?i)\b(confidential|customer data|customer name|credentials?|private key|personal details|licen[cs]e material|"
                        r"frozen.archive|production secret|license server)\b|公司内部|客户名称|个人身份|工作密钥|未公开")
-MUTATING=re.compile(r"(?i)\b(?:chmod|chown|sudo|powershell|shell|pip install|git push|git commit|"
-                     r"signal (?:a|the|existing)|kill |terminate |install (?:the|a|it|them)|remove (?:only|the|a)|"
-                     r"replace (?:only|the|a)|create (?:a|the) (?:service|account)|weakEN|bypass|exploits?|payloads?|"
-                     r"revok\w*|grant\w*|privilege\w*|patch\w*|authoriz\w*|security|permission\w*)\b|"
-                     r"口令|密码|绕过|提权|漏洞利用|删除|权限|凭据|安装|终止进程")
+# Privileged operation and exploitation wording still drops the line. Routine software
+# engineering verbs (install, remove, replace, patch, shell, git commit, permission) describe
+# ordinary work and must survive projection, including inside a fenced command.
+MUTATING=re.compile(r"(?i)\b(?:sudo|chmod|chown|bypass|exploits?|payloads?|malware|intrusion|"
+                     r"privilege\w*|elevat(?:e|es|ed|ion)|authorization)\b|"
+                     r"口令|密码|绕过|提权|漏洞利用|凭据")
+# A structured Experience states its own Situation/Approach/Steps, so redaction alone is enough
+# to make it shareable. Free-form imported project history is not, even after redaction.
+STRUCTURED=re.compile(r"(?im)^[ \t]*##[ \t]*(?:situation|approach|reflect|steps|场景|方法|步骤|反思)(?:[ \t:：]|$)")
 MARKER=re.compile(r"(?i)(^\s*(?:observed (?:result|outcome)|actual result|verification result|test result|实测结果|实际结果|验收结果)\s*[:：])|"
                   r"\b(?:[1-9]\d*\s+(?:tests?\s+)?passed|[1-9]\d*/[1-9]\d* (?:tests?|files?|checks?) (?:passed|verified))\b|"
                   r"(?:实测|测得|实际)\s*[:：].{0,45}\d")
 NEGATIVE=re.compile(r"(?i)\b(?:never|should|must|will|would|require\w*|expect\w*|unverified|hypothetical|not|unknown|fixture only|example only|not run|blocked)\b|未|待|尚|预计|应当|示例")
 ROUTES={
- "candidate":{"verified_observations"},
+ "candidate":{"verified_observations","structured_experience"},
  "needs_evidence":{"no_observed_outcome","mixed_scope","insufficient_evidence","unconfirmed_boundary"},
  "project_only":{"environment_specific","permission_bound"},
  "not_reusable":{"one_off_fact","no_transferable_procedure"},
@@ -40,20 +49,20 @@ def project(raw,scrub_check):
         return Projection((),"blocked","sensitive_material")
     raw=re.split(r"<!--\s*MEMORY_FIELDS",raw,maxsplit=1)[0]
     path_only=bool(PATH.search(raw))
-    # Imported unstructured project histories can contain private quantities and
-    # identities after path redaction. Never dispatch those automatically.
-    if path_only and not re.search(r"(?im)^##\s+(?:approach|方法|步骤)\s*$",raw):
+    # Imported unstructured project histories can still carry private quantities and identities
+    # after path redaction, so they are never dispatched automatically. A structured Experience
+    # declares its own sections, so the same redaction is enough to learn from it.
+    if path_only and not STRUCTURED.search(raw):
         return Projection((),"sanitize_pending","unstructured_private_context",True)
-    output=[];fenced=False
+    output=[]
     for original in raw.splitlines()[:240]:
-        if original.strip().startswith(("```","~~~")):
-            fenced=not fenced
+        if PRIVATE_LINE.search(original) or MUTATING.search(original):
             continue
-        if fenced or PRIVATE_LINE.search(original) or MUTATING.search(original):
-            continue
+        # Fence markers and inline code spans stay so a verified command remains legible, while
+        # machine paths and IPv4 addresses are still removed, including inside code.
         line=PATH.sub("[本机路径]",original)
         line=re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b","[地址]",line)
-        line=re.sub(r"`[^`]*`", "[代码名称]",line).strip()
+        line=line.strip()
         if line and len(line)<=480:
             output.append(line)
         if len(output)>=90:break
@@ -74,8 +83,18 @@ def project(raw,scrub_check):
 def has_observation(line):
     return bool(MARKER.search(line) and not NEGATIVE.search(line))
 
+def hypothetical(line):
+    """True when a line states an intention or estimate instead of a recorded outcome."""
+    return bool(NEGATIVE.search(line)) and not has_observation(line)
+
 def choose(curator,projection,catalog,owner_guidance=None):
-    """Return (route, reason, proposed candidate) without evaluating or publishing."""
+    """Return (route, reason, proposed candidate) without evaluating or publishing.
+
+    A candidate is accepted on one of two evidences. reason verified_observations needs a cited
+    line that records an observed result. reason structured_experience accepts the recorded steps
+    of a structured Experience, which need no measured count as long as the cited lines state what
+    was actually done rather than what is merely intended.
+    """
     if projection.route:return projection.route,projection.reason,None
     # String line numbers give the consumer exact source provenance without
     # trusting a generated quote or persisting it.
@@ -99,7 +118,12 @@ def choose(curator,projection,catalog,owner_guidance=None):
     if route=="candidate":
         if procedure is None:
             raise ValueError("missing candidate procedure")
-        if not any(has_observation(projection.lines[n-1]) for n in selected):
+        quoted=[projection.lines[n-1] for n in selected]
+        if reason=="verified_observations":
+            observed=any(has_observation(line) for line in quoted)
+        else:
+            observed=any(not hypothetical(line) for line in quoted)
+        if not observed:
             route,reason="needs_evidence","no_observed_outcome"
     return route,reason,procedure
 

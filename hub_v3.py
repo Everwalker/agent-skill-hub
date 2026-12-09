@@ -54,8 +54,12 @@ def db(h):
 def normalize(h,record):
     fields={"id","agent","skill","description","goal","steps","verification","scope",
             "applies_when","does_not_apply","result"}
-    must(isinstance(record,dict) and set(record)==fields,"invalid experience fields")
-    r=dict(record)
+    # _maturity is the learner's verified/auto-draft marker. It travels with the frozen evidence
+    # contract but is not part of the required-field check.
+    must(isinstance(record,dict) and set(record)<=(fields|{"_maturity"}),"invalid experience fields")
+    maturity=record.get("_maturity")
+    must(maturity is None or maturity in ("verified","auto-draft"),"invalid maturity marker")
+    r={k:record[k] for k in fields}
     h.skill_name(r["skill"])
     must(isinstance(r["id"],str) and h.ID.fullmatch(r["id"]),"invalid evidence ID")
     must(r["agent"] in (*h.TARGETS,"other"),"invalid Agent")
@@ -73,6 +77,8 @@ def normalize(h,record):
     must(not h.AUTO_HOLD.search(combined),"outside text-only automatic policy")
     must(not re.search(r"\b(?:\d{1,3}\.){3}\d{1,3}\b|(?i:authorization|api[_-]?token)\s*[:=]",combined),
          "possible address or credential")
+    if maturity is not None:
+        r["_maturity"]=maturity
     return r
 
 def fingerprint(h,r,correction_base=None):
@@ -244,20 +250,29 @@ def replay(cases,run,old,new,n):
     passed=totals["candidate"]>max(totals["baseline"],totals["old"]) and all(x["candidate"]==n and x["correct_trigger"]==n for x in rows)
     return {"type":"heldout-behavior-v1","passed":passed,"repeats":n,"cases":rows,**totals}
 
-def render(h,r,previous,version):
+def render(h,r,previous,version,update_mode="append",maturity=None):
+    """Render the managed package; append grows the four sections, rewrite replaces them."""
+    must(update_mode in ("append","rewrite"),"unknown update mode")
     if previous is None:
-        return h.render(r["skill"],r["description"],version,[r])
+        return h.render(r["skill"],r["description"],version,[r],maturity)
     _,description,_=h.profile(previous)
     _,body=h.portable_body(previous.decode())
     parts={"适用条件":r["applies_when"],"不适用":r["does_not_apply"],
            "操作步骤":r["steps"],"验收":[r["verification"]]}
-    for key,additions in parts.items():
+    for key,values in parts.items():
         m=re.search(r"(?ms)(^## "+re.escape(key)+r"\n\n)(.*?)(?=^## |\Z)",body)
         must(m is not None,"base package is not in the automatic skill format")
         old=m[2].rstrip()
-        appended="".join("\n- "+x for x in additions if "- "+x not in old.splitlines())
-        body=body[:m.start(2)]+old+appended+"\n\n"+body[m.end(2):]
-    return h.header(r["skill"],description,version)+"\n"+body.rstrip()+"\n"
+        if update_mode=="append":
+            replacement=old+"".join("\n- "+x for x in values if "- "+x not in old.splitlines())
+        else:
+            # A rewrite drops rules the newer Experience contradicts instead of carrying every
+            # older bullet forward, which keeps a patched skill from only ever growing.
+            replacement="\n".join("- "+x for x in values)
+        body=body[:m.start(2)]+replacement+"\n\n"+body[m.end(2):]
+    # An appended patch keeps the released one-line trigger; a rewrite may restate it.
+    description=r["description"] if update_mode=="rewrite" else description
+    return h.header(r["skill"],description,version,maturity)+"\n"+body.rstrip()+"\n"
 
 def atomic(p,data,mode=0o644):
     p.parent.mkdir(parents=True,exist_ok=True)
@@ -270,11 +285,67 @@ def atomic(p,data,mode=0o644):
     finally:
         Path(temp).unlink(missing_ok=True)
 
+# A quality-gated release is governed by evaluate_quality instead of a committed closed-book
+# replay suite, so it needs its own reviewer label in the catalog.
+GATES={"replay":"automatic-heldout-v1","quality":"automatic-quality-gate-v1"}
+
+def evaluate_quality(h,files,name,record,old_text=None,quality_reviewer=None):
+    """Deterministic structural, trigger and safety gate used when no replay suite is committed."""
+    checks={}
+    try:
+        h.check_package(files,name)
+        checks["package"]=True
+    except (ValueError,KeyError,TypeError):
+        checks["package"]=False
+    def phrase(key):
+        value=record.get(key)
+        return value.strip() if isinstance(value,str) else ""
+    def conditions(key):
+        values=record.get(key)
+        return [x.strip() for x in values if isinstance(x,str) and x.strip()] if isinstance(values,list) else []
+    checks["description"]=len(phrase("description"))>=20
+    checks["triggers"]=bool(conditions("applies_when")) and bool(conditions("does_not_apply"))
+    # A step that only names a topic ("Check the report") is not a procedure; require real wording.
+    checks["steps"]=sum(1 for x in conditions("steps") if len(x)>=12)>=1
+    checks["verification"]=len(phrase("verification"))>=10
+    combined="\n".join(data.decode(errors="replace") for data in files.values())
+    try:
+        h.scrub_check(combined)
+        checks["safety"]=not h.AUTO_HOLD.search(combined)
+    except ValueError:
+        checks["safety"]=False
+    reasons=[label for key,label in (("package","SKILL.md failed the package format check"),
+                                    ("description","description is too short to state a trigger"),
+                                    ("triggers","applicability and exclusion conditions are required"),
+                                    ("steps","no concrete step"),
+                                    ("verification","no recorded verification"),
+                                    ("safety","draft still holds a secret, private path or redline command"))
+             if not checks[key]]
+    if old_text is not None:
+        checks["procedure_changed"]=combined!=old_text
+        if not checks["procedure_changed"]:
+            reasons.append("procedure is unchanged from the released version")
+    passed=all(checks.values())
+    if passed and quality_reviewer is not None:
+        verdict=quality_reviewer({"skill":name,"description":phrase("description"),
+            "applies_when":conditions("applies_when"),"does_not_apply":conditions("does_not_apply"),
+            "steps":conditions("steps"),"verification":phrase("verification")})
+        checks["model_review"]=isinstance(verdict,dict) and verdict.get("passed") is True
+        if not checks["model_review"]:
+            detail=verdict.get("reason") if isinstance(verdict,dict) else None
+            reasons.append("model review rejected the draft: "+str(detail or "no clear verdict"))
+        passed=all(checks.values())
+    return {"type":"quality-gate-v1","passed":passed,"checks":checks,
+            "reason":"structural and trigger checks passed" if passed else "; ".join(reasons)}
+
 def process(h,row,a,run):
     eid,fp,raw,_=row
     record=json.loads(raw)
     correction=record.pop("_correction_base",None)
     r=normalize(h,record); name=r["skill"]
+    gate=getattr(a,"gate_mode","replay"); update_mode=getattr(a,"update_mode","append")
+    must(gate in GATES and update_mode in ("append","rewrite"),"unknown worker gate or update mode")
+    maturity=r.get("_maturity")
     must(r["id"]==eid and fingerprint(h,r,correction)==fp,"queue integrity failure")
     cp=f"catalog/{name}.json"; sp=f"skills/{name}/SKILL.md"
     cp_path=h.ROOT/cp; sp_path=h.ROOT/sp
@@ -295,14 +366,16 @@ def process(h,row,a,run):
                 h.snapshot(tag,name)
                 return "released",tag
             return "duplicate","already learned"
-        if old["scope"]!=r["scope"] or old["reviewer"] not in ("automatic-content-gate-v1","automatic-heldout-v1"):
+        # A quality-gated draft is patchable by the same automatic path, so its reviewer label
+        # joins the held-out label here; anything externally reviewed stays outside automation.
+        if old["scope"]!=r["scope"] or old["reviewer"] not in ("automatic-content-gate-v1",*GATES.values()):
             return "held","scope changed or skill is externally maintained"
         tag=f"skill-{name}-{old['version']}"
         m,files,_=h.snapshot(tag,name)
         must(m==old and set(files)=={"SKILL.md"} and sp_path.read_bytes()==files["SKILL.md"],
              "base differs from tagged text-only release")
         prior=files["SKILL.md"]
-        if render(h,r,None if correction is not None else prior,old["version"]).encode()==prior:
+        if render(h,r,None if correction is not None else prior,old["version"],update_mode).encode()==prior:
             return "duplicate","no change to the procedure"
         major,minor,patch=map(int,old["version"].split("."))
         v=f"{major}.{minor}.{patch+1}"
@@ -313,26 +386,32 @@ def process(h,row,a,run):
         must(isinstance(correction,str) and r["scope"]=="private" and old,
              "invalid private correction")
         sg.managed(h,name,correction)
-    suite=h.git("show",f"HEAD:evaluations/heldout/{name}.json",allow_fail=True)
-    if suite.returncode:
-        return "waiting","no committed held-out suite"
-    must(len(suite.stdout)<96_000,"oversized suite")
-    cases=checked_suite(h,suite.stdout)
-    draft=render(h,r,None if correction is not None else prior,v); files={"SKILL.md":draft.encode()}
+    draft=render(h,r,None if correction is not None else prior,v,update_mode,maturity)
+    files={"SKILL.md":draft.encode()}
     h.check_package(files,name)
-    report=replay(cases,run,prior.decode() if prior else None,draft,a.repeats)
-    report.update(model=a.model,suite_sha256=sha(suite.stdout))
+    if gate=="quality":
+        report=evaluate_quality(h,files,name,r,prior.decode() if prior else None,
+                                getattr(a,"quality_reviewer",None))
+        report.update(model=a.model)
+    else:
+        suite=h.git("show",f"HEAD:evaluations/heldout/{name}.json",allow_fail=True)
+        if suite.returncode:
+            return "waiting","no committed held-out suite"
+        must(len(suite.stdout)<96_000,"oversized suite")
+        cases=checked_suite(h,suite.stdout)
+        report=replay(cases,run,prior.decode() if prior else None,draft,a.repeats)
+        report.update(model=a.model,suite_sha256=sha(suite.stdout))
     atomic(state(h)/("eval-"+sha(eid.encode())+".json"),h.dump(report).encode(),0o600)
     if not report["passed"]:
-        return "held","replay gave no improvement or regressed"
+        return "held","quality gate rejected the draft" if gate=="quality" else "replay gave no improvement or regressed"
     if not a.apply:
-        return "waiting","replay passed (dry run)"
+        return "waiting","quality gate passed (dry run)" if gate=="quality" else "replay passed (dry run)"
     _,description,_=h.profile(files["SKILL.md"])
     meta={"name":name,"version":v,"scope":r["scope"],"description":description,
-          "reviewer":"automatic-heldout-v1","evaluation":report,"package_sha256":h.digest(files),
+          "reviewer":GATES[gate],"evaluation":report,"package_sha256":h.digest(files),
           "evidence":[*(old["evidence"] if old else []),eid],
           "evidence_hashes":[*(old.get("evidence_hashes",[]) if old else []),fp]}
-    meta["maturity"]="trial"
+    meta["maturity"]=maturity or "trial"
     meta["evaluation_level"]="L1"
     tag=f"skill-{name}-{v}"
     must(h.git("show-ref","--verify","--quiet",f"refs/tags/{tag}",allow_fail=True).returncode==1,"release tag collision")
@@ -342,7 +421,8 @@ def process(h,row,a,run):
         atomic(cp_path,h.dump(meta).encode()); atomic(sp_path,files["SKILL.md"])
         h.git("add","--",cp,sp)
         h.git("diff","--cached","--check")
-        h.git("commit","--no-gpg-sign","-m",f"Learn {name} {v} with held-out replay","--",cp,sp)
+        proof="held-out replay" if gate=="replay" else "the quality gate"
+        h.git("commit","--no-gpg-sign","-m",f"Learn {name} {v} with {proof}","--",cp,sp)
         h.git("tag",tag)
         h.snapshot(tag,name)
     except Exception:
@@ -360,6 +440,11 @@ def process(h,row,a,run):
 
 def drain(h,a):
     must(1<=a.limit<=25 and 1<=a.repeats<=3 and 3<=a.timeout<=180,"invalid worker limits")
+    # Legacy callers keep closed-book replay; the learner passes gate_mode="quality" and the
+    # matching rewrite update mode explicitly, and the CLI exposes both as --gate-mode/--update-mode.
+    if getattr(a,"gate_mode",None) is None:
+        a=argparse.Namespace(**dict(vars(a),gate_mode="replay",
+                                   update_mode=getattr(a,"update_mode","append")))
     run=oracle(a.endpoint,a.model,a.timeout,getattr(a,"oracle_factory",None))
     must(not any((h.ROOT/k).is_symlink() for k in ("skills","catalog","evaluations")),"redirected registry")
     out=[]
@@ -458,6 +543,10 @@ def register(sub,h):
     p.add_argument("--endpoint",required=True); p.add_argument("--model",required=True)
     p.add_argument("--timeout",type=int,default=30); p.add_argument("--repeats",type=int,default=2)
     p.add_argument("--limit",type=int,default=5); p.add_argument("--apply",action="store_true")
+    p.add_argument("--gate-mode",choices=("replay","quality"),default="replay",
+                   help="score a draft by closed-book replay or by the structural quality gate")
+    p.add_argument("--update-mode",choices=("append","rewrite"),default="append",
+                   help="grow the released procedure or replace its four managed sections")
     p.add_argument("--project",type=Path,help="also install a passing version into this project")
     p.add_argument("--interval",type=int,help="watch the local queue at this interval in seconds")
     p.set_defaults(fn=lambda a:worker(h,a))

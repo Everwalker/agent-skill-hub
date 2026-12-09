@@ -14,7 +14,12 @@ import urllib.request
 
 import hub_v3 as hub
 
-EXPERIENCE = re.compile(r"viking://~/memories/experiences/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.md\Z")
+# One Experience path segment in any script: it starts with a letter or digit (any script) and may
+# then hold letters, digits, underscores, spaces, dots, parentheses and hyphens, never ending on a
+# space or dot. That wording keeps '..', empty or space-padded segments, dot-leading names such as
+# .overview.md, and any ? # % or control character outside the accepted URI.
+SEGMENT = r"[^\W_](?:[\w .()-]*[\w()-])?"
+EXPERIENCE = re.compile(r"viking://~/memories/experiences/(?:" + SEGMENT + r"/)*" + SEGMENT + r"\.md\Z")
 FIELDS = {"description", "goal", "steps", "verification", "applies_when", "does_not_apply"}
 
 def same_machine_http(host):
@@ -31,6 +36,16 @@ def same_machine_http(host):
     except (ValueError,OSError):
         return False
 
+def lan_http_allowed(host):
+    """Opt-in cleartext HTTP for a non-routable private host; public cleartext stays rejected."""
+    if os.environ.get("SKILLHUB_OV_ALLOW_LAN_HTTP") != "1":
+        return False
+    try:
+        addr = ipaddress.IPv4Address(host)
+    except ValueError:
+        return False
+    return addr.is_private and not addr.is_unspecified and not addr.is_link_local
+
 class RetryableOpenViking(ValueError):
     pass
 
@@ -39,7 +54,7 @@ class API:
         u = urllib.parse.urlsplit(url)
         hub.must(u.hostname and not (u.username or u.password or u.query or u.fragment)
                  and u.path in ("", "/") and (u.scheme == "https" or
-                 (u.scheme == "http" and same_machine_http(u.hostname))),
+                 (u.scheme == "http" and (same_machine_http(u.hostname) or lan_http_allowed(u.hostname)))),
                  "use an HTTPS OpenViking origin or HTTP on a verified local interface")
         self.user=user
         self.url = url.rstrip("/")
@@ -90,8 +105,16 @@ class API:
                          "include_content":"true","include_integrity":"true"})
 
     def install(self, root, name, raw, replace):
+        # The multi-file body is this adapter's request shape for a package with references; the
+        # single-file SKILL.md request is unchanged. Success is claimed only after every managed
+        # file is read back, which publish_checked does before returning.
+        body = {"target_uri": root, "wait": True}
+        if isinstance(raw, dict):
+            body["files"] = [{"path": rel, "data": text} for rel, text in sorted(raw.items())]
+        else:
+            body["data"] = raw
         return self.call("PUT" if replace else "POST", "skills/"+name if replace else "skills",
-                         body={"data":raw,"target_uri":root,"wait":True})
+                         body=body)
 
     def search(self, root, query):
         return self.call("POST","skills/find",body={"query":query,"target_uri":root,"limit":10})
@@ -163,13 +186,22 @@ def curator_model(endpoint, model, timeout=45):
         1300)
     return lambda name,raw: request({'skill':name,'experience':raw})
 
-def snapshot(h, tag, name, root):
+def package(h, tag, name, root):
+    """Every text file of a tagged release, keyed by path: SKILL.md plus references/*.md."""
     meta, files, _ = h.snapshot(tag, name)
     hub.must(meta["scope"] in ("private","shared") and
              root == (h.SHARED if meta["scope"]=="shared" else h.PRIVATE),
              "release scope does not match the OpenViking root")
-    hub.must(set(files)=={"SKILL.md"}, "shared adapter supports text-only SKILL.md releases")
-    return files["SKILL.md"].decode()
+    text = {}
+    for rel, data in files.items():
+        hub.must(b"\x00" not in data and len(data) <= 100_000,
+                 "OpenViking adapter supports text files only")
+        text[rel] = data.decode()
+    return text
+
+def snapshot(h, tag, name, root):
+    """The release SKILL.md. A package with references publishes all of its files."""
+    return package(h, tag, name, root)["SKILL.md"]
 
 def same(h, actual, expected):
     if not isinstance(actual,str):
@@ -182,8 +214,11 @@ def same(h, actual, expected):
         _, eb = h.portable_body(expected)
         name, desc, ver = h.profile(expected.encode())
         fields=re.findall(r"(?m)^([ \t]*)([a-z][a-z_-]*):",a)
-        if sorted((bool(indent),key) for indent,key in fields)!=[
-            (False,"description"),(False,"metadata"),(False,"name"),(True,"version")]:
+        # metadata holds version, and optionally the draft maturity marker next to it.
+        if sorted((bool(indent),key) for indent,key in fields) not in (
+                [(False,"description"),(False,"metadata"),(False,"name"),(True,"version")],
+                [(False,"description"),(False,"metadata"),(False,"name"),(True,"maturity"),
+                 (True,"version")]):
             return False
         if any(not re.fullmatch(r"[ \t]*[a-z][a-z_-]*:[^\n]*",line) for line in a.splitlines()):
             return False
@@ -197,7 +232,9 @@ def same(h, actual, expected):
             if value.startswith("'") and value.endswith("'"):
                 return value[1:-1].replace("''","'")
             return value
-        return ab==eb and (scalar("name"),scalar("description"),scalar("version"))==(name,desc,ver)
+        maturity=getattr(h,"skill_maturity",lambda _:None)(expected.encode())
+        return (ab==eb and (scalar("name"),scalar("description"),scalar("version"))==(name,desc,ver)
+                and scalar("maturity")==maturity)
     except (ValueError,TypeError):
         return False
 
@@ -238,7 +275,7 @@ def private_publish(h,a,api,base,uri,distribute):
     previous=(intent["previous"] if intent is not None else
               state["verified"] or getattr(a,"expect_previous",None))
     a=argparse.Namespace(**dict(vars(a),tag=intent["tag"] if intent else a.tag,expect_previous=previous))
-    expect=snapshot(h,a.tag,a.name,h.PRIVATE)
+    expect=package(h,a.tag,a.name,h.PRIVATE)
 
     def save(**updates):
         changed=dict(state,**updates)
@@ -284,7 +321,7 @@ def publish(h,a,api,distribute=None):
             base=h.ROOT/".skillhub-state"
             hub.must(not base.is_symlink() and (not base.exists() or base.is_dir()),"redirected queue directory")
             return private_publish(h,a,api,base,uri,None)
-        return publish_checked(h,a,api,root,uri,snapshot(h,a.tag,name,root))
+        return publish_checked(h,a,api,root,uri,package(h,a.tag,name,root))
     # Hold the same lock through target verification and distribution. OV has no remote CAS.
     base=hub.state(h)
     with h.lock(base,"openviking-"+name):
@@ -308,7 +345,7 @@ def publish(h,a,api,distribute=None):
                 hub.must(isinstance(old,dict) and old.get("uri")==uri and isinstance(old.get("tag"),str),
                          "invalid OpenViking verified receipt")
                 a=argparse.Namespace(**dict(vars(a),expect_previous=old["tag"]))
-        result=publish_checked(h,a,api,root,uri,snapshot(h,a.tag,name,root))
+        result=publish_checked(h,a,api,root,uri,package(h,a.tag,name,root))
         if managed:
             hub.atomic(receipt,h.dump(result).encode(),0o600)
         return result
@@ -320,28 +357,43 @@ def release(h,a):
         distribute=lambda effective,result:sync_verified_hermes(h,effective,result,a.hermes_home)
     return h.dump(publish(h,a,api_from_env("PUBLISHER"),distribute)).strip()
 
+def remote_matches(h,api,root,name,files):
+    """Read back every managed file. SKILL.md tolerates OpenViking YAML; references compare exactly."""
+    for rel,expected in sorted(files.items()):
+        actual=api.read(f"{root}/{name}/{rel}")
+        if rel=="SKILL.md":
+            if not same(h,actual,expected):
+                return False
+        elif not isinstance(actual,str) or actual.replace("\r\n","\n").strip()!=expected.strip():
+            return False
+    return True
+
 def publish_checked(h,a,api,root,uri,expect,before_write=None):
+    """`expect` is the release SKILL.md text, or the whole text package when it has references."""
+    wanted=expect if isinstance(expect,dict) else {"SKILL.md":expect}
     if a.scope=="shared":
         hub.must(api.read(f"{h.PRIVATE}/{a.name}/SKILL.md") is None,
                  "same-name private skill shadows shared root")
     actual=api.read(uri)
-    if same(h,actual,expect):
+    if remote_matches(h,api,root,a.name,wanted):
         return {"status":"verified","uri":uri,"tag":a.tag}
     previous=getattr(a,"expect_previous",None)
     if actual is not None:
-        hub.must(previous and same(h,actual,snapshot(h,previous,a.name,root)),
+        hub.must(previous and remote_matches(h,api,root,a.name,package(h,previous,a.name,root)),
                  "OpenViking release differs; provide the exact verified previous Git tag")
         # Reject assets we do not manage. For private aliases verify canonical root structure.
         info=api.info(root,a.name)
-        files=info.get("files") if isinstance(info,dict) else None
+        listed=info.get("files") if isinstance(info,dict) else None
         reported=info.get("root_uri","") if isinstance(info,dict) else ""
         exact_root=reported in (root,root+"/"+a.name)
         canonical_private=(root==h.PRIVATE and re.fullmatch(
             r"viking://user/[A-Za-z0-9_.-]+/skills(?:/"+re.escape(a.name)+r")?",reported))
-        hub.must((exact_root or canonical_private) and isinstance(files,list) and
-            all(isinstance(x,dict) and x.get("name",x.get("path")) in
-                ("SKILL.md",".abstract.md",".overview.md",".source.json") for x in files) and
-            any(x.get("name",x.get("path"))=="SKILL.md" for x in files),"remote package or root is not managed")
+        # Sidecars OpenViking generates stay allowed, as do the references this release manages;
+        # any other remote file means the root is not ours to change.
+        managed={"SKILL.md",".abstract.md",".overview.md",".source.json"} | (set(wanted)-{"SKILL.md"})
+        hub.must((exact_root or canonical_private) and isinstance(listed,list) and
+            all(isinstance(x,dict) and x.get("name",x.get("path")) in managed for x in listed) and
+            any(x.get("name",x.get("path"))=="SKILL.md" for x in listed),"remote package or root is not managed")
     elif previous:
         raise ValueError("expected previous version is missing")
     elif api.info(root,a.name) is not None:
@@ -352,8 +404,10 @@ def publish_checked(h,a,api,root,uri,expect,before_write=None):
     hub.must(api.read(uri)==actual,"remote release changed during preflight")
     if before_write is not None:
         before_write()
-    api.install(root,a.name,expect,actual is not None)
-    hub.must(same(h,api.read(uri),expect),"write not verified; inspect exact URI before retry")
+    api.install(root,a.name,wanted["SKILL.md"] if set(wanted)=={"SKILL.md"} else wanted,
+                actual is not None)
+    hub.must(remote_matches(h,api,root,a.name,wanted),
+             "write not verified; inspect exact URI before retry")
     return {"status":"published and verified","uri":uri,"tag":a.tag}
 
 def cycle(h,a):

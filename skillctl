@@ -67,23 +67,46 @@ def scrub_check(text):
                         r"[\w.+-]+@[\w.-]+\.[a-z]{2,}|/(?:Users|Volumes|home)/|[A-Z]:\\|"
                         r"\{\{ov_privacy:", text), "possible secret, email or private machine path")
 
-def header(name, description, version):
-    return f"---\nname: {name}\ndescription: {json.dumps(description, ensure_ascii=False)}\nmetadata:\n  version: \"{version}\"\n---\n"
+MATURITY = re.compile(r"(?:verified|auto-draft)\Z")
 
-def profile(data):
-    s = data.decode()
+def header(name, description, version, maturity=None):
+    # A verified release keeps the original four-line frontmatter byte for byte, so existing
+    # tags, digests and remote read-backs stay comparable. Only a draft adds one metadata key.
+    extra = ""
+    if maturity not in (None, "verified"):
+        check(isinstance(maturity, str) and MATURITY.fullmatch(maturity), "invalid skill maturity")
+        extra = f"  maturity: {json.dumps(maturity, ensure_ascii=False)}\n"
+    return (f"---\nname: {name}\ndescription: {json.dumps(description, ensure_ascii=False)}\n"
+            f"metadata:\n  version: \"{version}\"\n{extra}---\n")
+
+def frontmatter(data):
+    """Parse the managed frontmatter: the four template lines plus one optional maturity key."""
+    s = data.decode() if isinstance(data, (bytes, bytearray)) else data
     parts = s.split("---\n", 2)
     check(len(parts) == 3 and not parts[0] and parts[2].strip(), "invalid SKILL.md")
     lines = parts[1].splitlines()
-    check(len(lines) == 4 and lines[0].startswith("name: ") and lines[1].startswith("description: ")
+    check(4 <= len(lines) <= 5 and lines[0].startswith("name: ") and lines[1].startswith("description: ")
           and lines[2] == "metadata:" and lines[3].startswith("  version: "), "unexpected frontmatter; use hub template")
     name = skill_name(lines[0][6:])
     desc = json.loads(lines[1][13:])
     check(isinstance(desc, str) and 0 < len(desc.strip()) <= 1024 and "\n" not in desc, "invalid description")
     version = json.loads(lines[3][11:])
     check(isinstance(version, str) and VERSION.fullmatch(version), "invalid version")
+    maturity = None
+    if len(lines) == 5:
+        check(lines[4].startswith("  maturity: "), "unexpected frontmatter; use hub template")
+        maturity = json.loads(lines[4][12:])
+        check(isinstance(maturity, str) and MATURITY.fullmatch(maturity), "invalid skill maturity")
+    return {"name": name, "description": desc, "version": version, "maturity": maturity}
+
+def profile(data):
+    fields = frontmatter(data)
+    s = data.decode() if isinstance(data, (bytes, bytearray)) else data
     scrub_check(s)
-    return name, desc, version
+    return fields["name"], fields["description"], fields["version"]
+
+def skill_maturity(data):
+    return frontmatter(data)["maturity"]
 
 def digest(files):
     h = hashlib.sha256()
@@ -167,10 +190,10 @@ def ingest(args):
     write_exclusive(path, src)
     return f"recorded: {src['id']}"
 
-def render(name, description, version, evidence):
+def render(name, description, version, evidence, maturity=None):
     unique = lambda k: list(dict.fromkeys(x for e in evidence for x in e[k]))
     section = lambda title, values: f"\n## {title}\n\n" + "\n".join(f"- {x}" for x in values) + "\n"
-    draft = header(name, description, version) + f"\n# {name}\n"
+    draft = header(name, description, version, maturity) + f"\n# {name}\n"
     draft += section("适用条件", unique("applies_when"))
     draft += section("不适用", unique("does_not_apply"))
     draft += section("操作步骤", unique("steps"))
@@ -468,10 +491,17 @@ def doctor(args):
 
 
 AUTO_HOLD = re.compile(
-    r"(?i)\b(?:sudo|curl|wget|eval|exec|subprocess|chmod|chown|powershell|upload|"
-    r"delete|overwrite|credentials?|password|production|ignore previous|bypass|"
-    r"exploit|payload|malware|intrusion|bio(?:weapon|safety))\b|https?://|"
-    r"\\x[0-9a-f]{2}|[<>`]|上传|删除|覆盖|凭据|密码|生产环境|忽略.{0,10}指令|绕过|恶意软件|漏洞利用"
+    # Automatic admission only blocks commands and wording that could actually cause harm or
+    # reveal a secret. Ordinary engineering vocabulary (install, remove, replace, patch, shell,
+    # git commit, permission, upload, delete, overwrite, eval, exec) stays writable, and inline
+    # code quoting is allowed so a learned step can name the command it verified.
+    r"(?i)\b(?:sudo|chmod|chown|credentials?|password|passphrase|ignore previous|bypass|"
+    r"exploits?|payloads?|malware|intrusion|bio(?:weapon|safety))\b|"
+    r"(?:curl|wget)\b[^\n]{0,160}?\|\s*(?:ba|z|da)?sh\b|"
+    r"\brm\s+(?:-\S+\s+)*-\S*(?:rf|fr)\S*\s+(?:/|~|\$)|"
+    r"\bgit\s+push\b[^\n]{0,80}?(?:--force(?:-with-lease)?|\s-f\b)|"
+    r"\\x[0-9a-fA-F]{2}|"
+    r"提权|凭据|密码|绕过|恶意软件|漏洞利用|忽略.{0,10}指令"
 )
 
 def main():
