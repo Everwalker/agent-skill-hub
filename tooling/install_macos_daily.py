@@ -9,7 +9,7 @@ source=Path(__file__).resolve().parents[1]
 base=home/"Library/Application Support/AgentSkillHub"
 target=base/"DailyAdapter"
 backup=base/"daily-preinstall-config"
-names=["daily.py","skillctl","hub_v3.py","skill_governance.py","turn_review.py"]
+names=["daily.py","skillctl","hub_v3.py","skill_governance.py","turn_review.py","experience_triage.py"]
 paths=[
  home/".codex/config.toml", home/".codex/hooks.json",
  home/".gemini/config/mcp_config.json",home/".gemini/config/hooks.json"]

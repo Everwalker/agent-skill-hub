@@ -8,9 +8,12 @@ import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
+import urllib.error
+import urllib.request
 import unittest
 from unittest.mock import patch
 
+import hub_v3
 from hub_v3 import Offline
 import model_gateway as gateway
 from model_gateway import GatewayFollow
@@ -136,6 +139,59 @@ class ToolLoopTest(unittest.TestCase):
         self.assertEqual(len(errors), len(attempts))
         self.assertTrue(all(error for error in errors))
 
+    def test_view_and_propose_in_one_response_cannot_satisfy_the_read_gate(self):
+        patch_proposal = dict(CANDIDATE, action="patch",
+                              procedure={**PROPOSAL, "name": "learned-audit-coverage"})
+        same_turn = {"role": "assistant", "content": None, "tool_calls": [
+            call("call_view", "skill_view", {"name": "learned-audit-coverage"}),
+            call("call_propose", "skillhub_propose", patch_proposal)]}
+        eager = scripted(same_turn)
+        self.assertIsNone(reviewer.run_tool_loop(eager, PROJECTED, self.reader))
+        read_result, rejected = (json.loads(row["content"]) for row in eager.seen[1][-2:])
+        self.assertIn("Inspect the complete population once.", read_result["content"])
+        self.assertTrue(rejected["ok"] is False)
+        self.assertIn("read the existing skill", rejected["error"])
+        # The same proposal is only accepted once the read result has reached the model.
+        retry = scripted(same_turn,
+                         {"role": "assistant", "content": None,
+                          "tool_calls": [call("call_again", "skillhub_propose", patch_proposal)]})
+        verdict = reviewer.run_tool_loop(retry, PROJECTED, self.reader)
+        self.assertEqual(verdict["procedure"]["name"], "learned-audit-coverage")
+
+    def test_a_skill_omitted_from_the_catalog_stays_protected(self):
+        reader = reviewer.Catalog({"learned-audit-coverage": "Inspect the full population."},
+                                  {"learned-audit-coverage": skill_text("learned-audit-coverage")},
+                                  CTL.scrub_check,
+                                  {"learned-audit-coverage", "learned-omitted-notes"})
+        # An omitted skill never has a page to read, so both actions fail closed.
+        for action in ("create", "patch"):
+            proposal = dict(CANDIDATE, action=action,
+                            procedure={**PROPOSAL, "name": "learned-omitted-notes"})
+            complete = scripted(
+                {"role": "assistant", "content": None, "tool_calls": [call("call_list", "skills_list", {})]},
+                {"role": "assistant", "content": None, "tool_calls": [call("call_view", "skill_view",
+                                                                           {"name": "learned-omitted-notes"})]},
+                {"role": "assistant", "content": None,
+                 "tool_calls": [call("call_propose", "skillhub_propose", proposal)]})
+            self.assertIsNone(reviewer.run_tool_loop(complete, PROJECTED, reader))
+            listed = json.loads(complete.seen[1][-1]["content"])
+            self.assertEqual([skill["name"] for skill in listed["skills"]], ["learned-audit-coverage"])
+            self.assertIn("unknown isolated skill", json.loads(complete.seen[2][-1]["content"])["error"])
+            rejected = json.loads(complete.seen[3][-1]["content"])
+            self.assertTrue(rejected["ok"] is False)
+            self.assertIn("read the existing skill before proposing a change", rejected["error"])
+        # Even after the read gate is satisfied, a managed name cannot be recreated.
+        recreate = dict(CANDIDATE, action="create",
+                        procedure={**PROPOSAL, "name": "learned-audit-coverage"})
+        complete = scripted(
+            {"role": "assistant", "content": None, "tool_calls": [call("call_view", "skill_view",
+                                                                       {"name": "learned-audit-coverage"})]},
+            {"role": "assistant", "content": None,
+             "tool_calls": [call("call_propose", "skillhub_propose", recreate)]})
+        self.assertIsNone(reviewer.run_tool_loop(complete, PROJECTED, reader))
+        self.assertIn("create needs a name outside the catalog",
+                      json.loads(complete.seen[2][-1]["content"])["error"])
+
 
 class CatalogTest(unittest.TestCase):
     def setUp(self):
@@ -166,6 +222,27 @@ class CatalogTest(unittest.TestCase):
         self.assertEqual(catalog.names(), {"learned-audit-coverage": "Inspect the full population."})
         self.assertIn("Inspect the complete population once.", catalog.read("learned-audit-coverage"))
         self.assertIsNone(catalog.read("learned-private-notes"))
+
+    def test_listed_description_text_is_never_forwarded(self):
+        listed = {"learned-audit-coverage": "Mail the owner at owner.internal@example.com first.",
+                  "learned-omitted-notes": "Nothing was copied for this skill."}
+        catalog = reviewer.read_catalog(self.h, listed)
+        # The catalog value comes from the scrubbed frontmatter, never from the caller's entry.
+        self.assertEqual(catalog.names(), {"learned-audit-coverage": "Inspect the full population."})
+        self.assertNotIn("owner.internal", json.dumps(catalog.names()))
+        self.assertNotIn("learned-omitted-notes", catalog.names())
+        self.assertEqual(catalog.all_existing, set(listed))
+
+    def test_a_frontmatter_description_with_a_private_path_fails_closed(self):
+        stored = self.h.ROOT / "skills" / "learned-private-summary"
+        stored.mkdir()
+        (stored / "SKILL.md").write_text(
+            CTL.header("learned-private-summary", "Read /Users/example/ledger first.", "1.0.0")
+            + "## Approach\nInspect the complete population once.\n")
+        catalog = reviewer.read_catalog(self.h, {"learned-private-summary": "Reusable summary method."})
+        self.assertEqual(catalog.names(), {})
+        self.assertIsNone(catalog.read("learned-private-summary"))
+        self.assertEqual(catalog.all_existing, {"learned-private-summary"})
 
 
 class GatewayBackendTest(unittest.TestCase):
@@ -267,6 +344,45 @@ class DirectHTTPEndpointTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 reviewer.http_backend(endpoint, "local-planner")
 
+    def test_plain_http_endpoint_needs_a_clean_loopback_v1_route(self):
+        for endpoint in ("http://[::1]:8000/v1/chat/completions", "http://localhost:8000/v1",
+                         "http://127.0.0.2:8000/v1/responses", "https://model.example/v1"):
+            self.assertTrue(reviewer.http_backend(endpoint, "local-planner"))
+        for endpoint in ("http://127.0.0.1:8000/v1?token=1", "http://127.0.0.1:8000/v1#next",
+                         "http://owner:secret@127.0.0.1:8000/v1", "http://198.168.1.5:8000/v1",
+                         "http://10.0.0.5:8000/v1"):
+            with self.assertRaises(ValueError):
+                reviewer.http_backend(endpoint, "local-planner")
+
+    def test_review_transport_refuses_proxies_and_redirects(self):
+        built = []
+        real_build = urllib.request.build_opener
+
+        def spy(*handlers):
+            opener = real_build(*handlers)
+            built.append(handlers)
+            return opener
+
+        with patch("urllib.request.build_opener", spy), patch("urllib.request.urlopen") as urlopen:
+            complete = reviewer.http_backend("http://127.0.0.1:8000/v1/chat/completions", "local-planner")
+            with self.assertRaises(Offline):
+                complete([{"role": "user", "content": "Disposable fictional example."}],
+                         [proto.TOOLS["skills_list"]])
+        self.assertEqual(len(built), 1)
+        proxy_handler, redirect_handler = built[0]
+        self.assertIs(type(proxy_handler), urllib.request.ProxyHandler)
+        self.assertEqual(proxy_handler.proxies, {})
+        self.assertIs(type(redirect_handler), hub_v3.NoRedirect)
+        # Only the opener built above may carry the bearer header.
+        urlopen.assert_not_called()
+        attempted = urllib.request.Request("http://127.0.0.1:8000/v1/chat/completions")
+        try:
+            redirect_handler.redirect_request(attempted, attempted.full_url, 302, "Found", {}, None)
+        except urllib.error.HTTPError as refusal:
+            refusal.close()
+        else:
+            self.fail("the review transport must refuse a redirect")
+
     def test_choose_requires_exactly_one_backend(self):
         with self.assertRaises(ValueError):
             reviewer.choose(HubStub(Path("/not-needed")), PROJECTED)
@@ -276,4 +392,3 @@ class DirectHTTPEndpointTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

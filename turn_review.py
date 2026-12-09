@@ -35,6 +35,13 @@ RISK = re.compile(r"(?i)https?://|[\\/@]|[<>]|\b(password|secret|token|bypass|ex
 SCHEMA="""CREATE TABLE IF NOT EXISTS turn_signals (
  id TEXT PRIMARY KEY, stamp REAL NOT NULL, agent TEXT NOT NULL, topic TEXT NOT NULL,
  summary TEXT NOT NULL)"""
+PERSONAL_PATH=re.compile(r"(?i)(?:[A-Za-z]:\\|\\\\|/(?:Users|home|Volumes|tmp|private|var/folders)/)[^\s<>]*")
+IPV4=re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+# The hub's tripwires, kept here so a standalone host hook can screen text without importing the hub.
+SCRUB_TRIPWIRE=re.compile(r"(?i)-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:sk-[\w-]{20,}|gh[pousr]_[\w]{20,})|"
+                          r"(?:api[_ -]?key|password|secret|bearer)[ :=]+[\w/-]{16,}|"
+                          r"[\w.+-]+@[\w.-]+\.[a-z]{2,}|/(?:Users|Volumes|home)/|[A-Z]:\\|\{\{ov_privacy:")
+MAX_HOST_TEXT=1600
 
 # General, portable workflow-preference shapes; only the bounded owner sentence is carried.
 GENERIC_PREFERENCES = (
@@ -157,6 +164,35 @@ def collect(event,agent,home,procedure=()):
     summary="\n".join(lines)
     return fingerprint("codex",turn,summary),topic,summary
 
+def scrub_check(text):
+    """Raise when text still carries a credential, an e-mail address or a personal machine path."""
+    if SCRUB_TRIPWIRE.search(text):
+        raise ValueError("possible secret, email or private machine path")
+
+def host_line(text):
+    """One bounded, redacted, single-line handoff from host-supplied text, or None when unsafe."""
+    if not isinstance(text,str) or "\x00" in text or len(text.encode())>MAX_HOST_TEXT:
+        return None
+    try:
+        import experience_triage as triage
+    except ImportError:
+        # The Stop hook keeps running even when the adapter copy is missing a sibling module.
+        return None
+    if triage.HARD.search(text) or triage.PRIVATE_LINE.search(text):
+        return None
+    line=IPV4.sub("[地址]",triage.PATH.sub("[本机路径]",PERSONAL_PATH.sub("[本机路径]",text)))
+    line=re.sub(r"\s+"," ",line).strip()
+    if not line or len(line.encode())>MAX_HOST_TEXT:
+        return None
+    # Screening follows redaction, so a remainder that still looks private fails closed.
+    try:
+        scrub_check(line)
+    except ValueError:
+        return None
+    if RISK.search(line) or triage.HARD.search(line) or triage.PRIVATE_LINE.search(line):
+        return None
+    return line
+
 def antigravity(event,procedure):
     """Bounded Antigravity handoff from host-supplied fields; the hub reads no transcript."""
     conversation=event.get("conversationId")
@@ -166,18 +202,19 @@ def antigravity(event,procedure):
     if not isinstance(turn,str) or not SAFE_ID.fullmatch(turn):
         turn=conversation
     if procedure:
+        steps=[host_line(item) for item in procedure]
+        if any(step is None for step in steps):
+            return None
         topic="verified-procedure"
-        lines=["## Approach",*procedure,"Procedure handoff from a staged note; no test count is claimed."]
+        lines=["## Approach",*steps,"Procedure handoff from a staged note; no test count is claimed."]
     else:
-        import experience_triage as triage
         text=next((event[k] for k in ("summary","lastAssistantMessage","userMessage")
                     if isinstance(event.get(k),str) and event[k].strip()),None)
-        if not isinstance(text,str) or len(text.encode())>1600:
-            return None
-        if triage.HARD.search(text) or triage.PRIVATE_LINE.search(text):
+        step=host_line(text)
+        if step is None:
             return None
         topic="host-summary"
-        lines=["## Approach",triage.PATH.sub("[本机路径]",text).strip(),
+        lines=["## Approach",step,
                "Host-supplied turn summary; the hub read neither the transcript nor a model."]
     summary="\n".join(lines)
     return fingerprint("antigravity",turn,summary),topic,summary
@@ -196,7 +233,8 @@ def capture(event,agent,home,procedure=(),at=None):
             c.execute(SCHEMA)
             return c.execute("INSERT OR IGNORE INTO turn_signals VALUES (?,?,?,?,?)",
                 (key,time.time() if at is None else at,agent,topic,summary)).rowcount == 1
-    except (OSError,ValueError,sqlite3.Error):
+    except Exception:
+        # A host Stop hook must stay quiet for any adapter fault, not only the expected ones.
         return False
 
 def correction_proposal(name,description,rule):

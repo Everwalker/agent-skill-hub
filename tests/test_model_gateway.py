@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import Mock
 
 from hub_v3 import Offline
-from model_gateway import GatewayFollow, Handler, operation, policy_at
+from model_gateway import GatewayFollow, Handler, operation, policy_at, reviewed
 
 
 APPROVED = ("openai-codex", "https://chatgpt.com/backend-api/codex")
@@ -104,6 +104,17 @@ class ModelGateway(unittest.TestCase):
             with self.assertRaises(ValueError):
                 policy_at(file)
 
+    def test_local_loopback_routes_are_limited_to_reviewed_completion_paths(self):
+        self.assertTrue(reviewed("omlx", "http://[::1]:8000/v1/chat/completions"))
+        self.assertTrue(reviewed("openai-compatible", "http://localhost:8080/v1/responses"))
+        self.assertTrue(reviewed("vllm", "http://127.0.0.2:8000/v1"))
+        for api_base in ("http://127.0.0.1:8000/v1/redirect", "http://127.0.0.1:8000/v1/chat/completions/next",
+                         "http://127.0.0.1:8000/v1/models", "http://127.0.0.1:8000/v1beta",
+                         "http://localhost:8080/v1/responses/stream",
+                         "http://[::1]:8000/v1?token=1", "http://[::1]:8000/v1#next",
+                         "http://owner:secret@127.0.0.1:8000/v1", "http://198.168.1.5:8000/v1"):
+            self.assertFalse(reviewed("omlx", api_base))
+
 
 class ConfiguredProviderPolicy(unittest.TestCase):
     def allowed_for(self, allow):
@@ -133,6 +144,8 @@ class ConfiguredProviderPolicy(unittest.TestCase):
         for allow in ([dict(provider="openai-codex",
                              api_base="https://chatgpt.com/backend-api/codex/redirect")],
                       [dict(provider="omlx", api_base="http://127.0.0.1:8000/v1?token=1")],
+                      [dict(provider="omlx", api_base="http://127.0.0.1:8000/v1/redirect")],
+                      [dict(provider="omlx", api_base="http://[::1]:8000/v1/chat/completions/stream")],
                       [dict(provider="omlx", api_base="http://model.example/v1")],
                       [dict(provider="omlx", api_base="http://127.0.0.1/v1")],
                       [dict(provider="unreviewed-vlm", api_base="http://127.0.0.1:8000/v1")],
