@@ -1,6 +1,6 @@
 # Skill Hub V2 架构与运行指南
 
-V2 把「经验进来、技能出去、用得怎么样再回来」连成一条闭环。Git 仍是技能真源和版本记录，OpenViking 仍是检索与记忆层，三端原生目录只是已验证版本的落点。本文给出 P0 到 P2 的完整数据流、各层职责、迁移步骤和日常运行命令。所有会写入的命令都默认先预览，确认后再加 `--apply`。
+V2 把「经验进来、技能出去、用得怎么样再回来」连成一条闭环。Git 仍是技能真源和版本记录，OpenViking 仍是检索与记忆层，三端原生目录默认承接非草稿私有版本的落点（除非显式加上 `--publish-drafts`）。本文给出 P0 到 P2 的完整数据流、各层职责、迁移步骤和日常运行命令。所有会写入的命令都默认先预览，确认后再加 `--apply`。
 
 ## 1. 数据流总览
 
@@ -13,7 +13,7 @@ Hermes 原生技能回流（hermes_bridge.py）
 Git 真源 ─┬─→ OpenViking 私有库
           └─→ 三端原生技能目录
                     ↓
-三端会话日志（只读被动扫描）→ 使用计数 → 晋升试用版 / 过期告警 → 下一次评审与退役决策
+三端会话日志（只读被动扫描）→ 使用计数 → 晋升为已验证版（verified）/ 过期告警 → 下一次评审与退役决策
 ```
 
 - 采集与学习是分开的。Agent 收尾只交出本轮的有界事实，经验正文由 OpenViking 提取，学习器只读取归属于当前账号的私有经验。
@@ -25,12 +25,12 @@ Git 真源 ─┬─→ OpenViking 私有库
 
 | 机制 | 责任 |
 | --- | --- |
-| 分级信任 | `catalog/<name>.json` 的 `maturity` 记录可信级别。`auto-draft` 默认只留在本地 Git 真源，`trial` 是通过盲测、可以发布的自动版本，`verified` 代表已由使用证据或人工确认。开启 `--publish-private`（配合 `--sync-native` 或 `--sync-hermes-home`）后发布并同步到客户端的是 `trial` / `verified` 这类非草稿私有版本，只有再显式加上 `--publish-drafts` 时 `auto-draft` 才一起发布与同步。 |
+| 分级信任 | `catalog/<name>.json` 的 `maturity` 记录可信级别。`auto-draft` 默认只留在本地 Git 真源，`trial` 是通过默认质量门（`--gate-mode quality`，无需盲测集）或可选盲测回放（`--gate-mode replay`）且未显式指定其他成熟度时的默认自动版本，`verified` 代表已由实测结果（`verified_observations`）、使用遥测晋升或人工确认。开启 `--publish-private`（配合 `--sync-native` 或 `--sync-hermes-home`）后发布并同步到客户端的是 `trial` / `verified` 这类非草稿私有版本，只有再显式加上 `--publish-drafts` 时 `auto-draft` 才一起发布与同步。 |
 | 原地更新 | 同一名称的新做法走 `skillctl correct` 与 `skillctl alias`。版本递增、名称不变、`catalog` 原地替换，Git 标签保留全部历史，不会为一次修正新建第二个技能包。 |
 | 语义去重 | `skill_governance.duplicate` 只在本地现行版本与 Git 标签一致的托管技能中比较步骤顺序、适用条件、排除条件与验收，并要求另一次模型判断确认。检索分数和相似度都不作为结论。 |
 | 红线拦截 | `skillctl scrub_check` 与自动学习的内容闸门挡住凭据、邮箱、本机绝对路径、可执行或改状态的操作，以及「忽略之前指令」类注入文本。模型路由只接受显式配置的本机端点或 OpenViking 当前 VLM，不可用时不自行换模型。 |
 
-自动产生的版本一律先按 `trial` 或 `auto-draft` 对待。默认评审是结构质量门（`--gate-mode quality`），闭卷盲测回放仍通过 `--gate-mode replay` 保留为可选评审方式。盲测通过不等于真实会话已经使用过它。
+成熟度按证据来源决定：结构化经验草稿（`structured_experience`）与 Hermes 原生回流技能一律从 `auto-draft` 开始，`hub_v3` 的质量门或盲测发布在没有显式指定成熟度时记为 `trial`，带实测观测（`verified_observations`）或由使用遥测晋升的版本记为 `verified`。默认评审是结构质量门（`--gate-mode quality`），闭卷盲测回放仍通过 `--gate-mode replay` 保留为可选评审方式，通过质量门或盲测回放都不等于真实会话已经使用过它。
 
 ## 3. P1 去耦评审与三端闭环
 
@@ -38,8 +38,6 @@ Git 真源 ─┬─→ OpenViking 私有库
 - `model_gateway.py` 给提炼、出题、核题、回放和复盘提供同一个路由入口，按显式配置选择本机端点或 OpenViking 当前 VLM，并记录实际使用的模型。路由不可用时保留待处理任务，不降级到未配置的模型。
 - `hermes_bridge.py` 把 Hermes 原生技能吸进 Git 真源。放行前先过与 `skillctl.AUTO_HOLD`、`experience_triage.HARD` 同级的红线：拆开的 `rm -r -f /`、`rm --recursive --force ~`、管道到绝对路径 shell、`mkfs`/`dd if=`、`git push --force` 与 `+ref`、以及中英文注入措辞（忽略指令、跳过审查）一律拦下。通过的技能按 `auto-draft` 发布，评测证据标明 `static-sanitized-ingest`，防护不依赖英文措辞，行为验证仍未发生。声明 `requires.env/bins/binaries/os/config` 等嵌套环境要求的技能默认按环境绑定跳过。源目录的每个祖先都会做符号链接检查，`catalog/` 或 `skills/` 目录本身被符号链接替换时在写任何文件之前失败关闭。机器私有路径（`/Users/…`、`/private/…`、`/var/folders/…`、`/tmp/…`、`~/…`、盘符路径）在正文与代码块内一律替换成 `[本机路径]`。新版本失去某个引用时，发布同时从磁盘与 Git 树删除旧引用，标签、目录与摘要始终一致。内容未变的技能不再写 Git，但仍按 `catalog` 记录的当前版本重试发布与原生同步，使用遥测晋升出的补丁版本因此被补发，不会回退到吸收记录里仍指向旧版本的标签。`hermes_bridge.py` 与 `skillctl hermes-ingest` 默认 `include_drafts=False`：`auto-draft` 只留在本地 Git 真源，直到被使用遥测晋升为 `verified`，或操作员用 `--publish-drafts` 显式选择发布草稿后，才进入私有库与三端目录。
 - `turn_review.py` 与 `daily.py` 用同一套判定处理两端 Stop 信号（是否真正结束、是否属于本项目、是否已报错），交出有界的本轮事实，例如测试通过计数或已确认的工作流偏好，写入运行库等待学习器处理。
-
-`skill_reviewer.py` 与 `hermes_bridge.py` 随各自的 P1 分支合并后生效，本文描述的是合并后的目标形态。
 
 ## 4. P2 使用反馈与存量盘活
 
@@ -56,7 +54,7 @@ Git 真源 ─┬─→ OpenViking 私有库
 
 - 递归分页读取 `viking://~/memories/experiences` 与 `viking://~/memories/preferences`，接受含空格与中日韩文件名的路径，跳过 `.abstract.md`、`.overview.md`、`.source.json` 等派生文件和任何越界路径。候选 URI 用 `ov_hub.SEGMENT` 语法校验，后续管线会拒绝的 URI 不会入队。
 - `score_memory` 先挡住明确的密钥与隐私引用：与 `experience_triage.HARD` 同级（私钥、`sk-`、`ghp_`、邮箱、`{{ov_privacy:}}`、危险命令与注入措辞），外加 `api_key`、`password`、`passphrase`、`secret`、`token`、`bearer` 跟 `:` 或 `=` 的常见键值写法；再拒绝过短内容，按结构分节、条目列表、验证线索与噪声打分。
-- `seed_queue` 默认只预览。加 `--apply` 时用 `learner_state.key(uri, mod_time, source=<OpenViking 身份>)` 写入 `auto_jobs` 并标记 `seeded=1`（旧库缺该列时先补 `ALTER TABLE`），学习器据此区分刻意入队的存量与轮询发现，`mod_time` 早于启动水位的存量记忆同样可被消费。同时尊重既有 `auto_jobs` / `auto_seen` 去重，已处理过的 URI 不会被重复排队。入队之后仍走原有的分类、盲测与发布闸门，不存在旁路。
+- `seed_queue` 默认只预览。加 `--apply` 时用 `learner_state.key(uri, mod_time, source=<OpenViking 身份>)` 写入 `auto_jobs` 并标记 `seeded=1`（旧库缺该列时先补 `ALTER TABLE`），学习器据此区分刻意入队的存量与轮询发现，`mod_time` 早于启动水位的存量记忆同样可被消费。同时尊重既有 `auto_jobs` / `auto_seen` 去重，已处理过的 URI 不会被重复排队。入队之后仍走原有的分类、评审闸门（默认质量门 `--gate-mode quality`，可选 `--gate-mode replay`）与发布流程，不存在旁路。
 
 ## 5. 从 v0.9.0 迁移与日常运行
 
