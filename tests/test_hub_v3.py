@@ -179,6 +179,38 @@ class QualityGateTests(unittest.TestCase):
         self.assertNotIn("Report the matching disposition and keep the receipt path.",text)
         self.assertEqual(len(self.h.read_json(self.hub/"catalog"/(self.name+".json"))["evidence"]),2)
 
+    def test_a_queued_update_mode_survives_an_outage_retry(self):
+        """The note decides append or rewrite, so a later rewrite worker cannot undo a merge."""
+        def worker(quality_reviewer=None):
+            return argparse.Namespace(endpoint="http://127.0.0.1:9/v1/chat/completions",model="fixture",
+                                      timeout=30,repeats=1,limit=5,apply=True,project=None,
+                                      gate_mode="quality",update_mode="rewrite",
+                                      quality_reviewer=quality_reviewer)
+        def outage(payload):
+            raise q.Offline("model gateway down")
+        self.assertEqual(q.enqueue(self.h,dict(self.record,_maturity="verified"))["status"],"queued")
+        self.assertEqual([(x["id"],x["status"],x["detail"]) for x in json.loads(q.drain(self.h,worker()))],
+                         [("gate-01","released",f"skill-{self.name}-1.0.0")])
+        patched=dict(self.record,id="gate-02",
+                     steps=["Compare only receipts written after the freeze with the copied list."],
+                     verification="The disposition equals the frozen receipt total.")
+        with self.assertRaisesRegex(ValueError,"unknown queued update mode"):
+            q.enqueue(self.h,dict(patched,id="gate-03"),update_mode="replace")
+        self.assertEqual(q.enqueue(self.h,dict(patched,_maturity="verified"),
+                                   update_mode="append")["status"],"queued")
+        with q.db(self.h) as c:
+            stored=c.execute("SELECT note FROM q WHERE id='gate-02'").fetchone()[0]
+        self.assertEqual(json.loads(stored)["_update_mode"],"append")
+        # The outage leaves the note queued as waiting, and the retry runs under the rewrite worker.
+        self.assertEqual([(x["id"],x["status"],x["detail"]) for x in
+                          json.loads(q.drain(self.h,worker(outage)))],
+                         [("gate-02","waiting","model gateway down")])
+        self.assertEqual(json.loads(q.drain(self.h,worker()))[0]["status"],"released")
+        text=(self.hub/"skills"/self.name/"SKILL.md").read_text()
+        self.assertIn("Compare only receipts written after the freeze",text)
+        self.assertIn("Report the matching disposition and keep the receipt path.",text)
+        self.assertEqual(self.h.read_json(self.hub/"catalog"/(self.name+".json"))["version"],"1.0.1")
+
     def test_queue_rejects_re_spelled_redlines_before_any_reviewer_sees_them(self):
         """normalize applies the learner policy as well as the registry's own list."""
         for n,danger in enumerate(("rm -f -r ~","rm --recursive --force /","cat notes.txt | python3",

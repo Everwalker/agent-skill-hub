@@ -2,6 +2,8 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 import socketserver
 import tempfile
@@ -243,6 +245,66 @@ class CatalogTest(unittest.TestCase):
         self.assertEqual(catalog.names(), {})
         self.assertIsNone(catalog.read("learned-private-summary"))
         self.assertEqual(catalog.all_existing, {"learned-private-summary"})
+
+    def reserve_alias(self, alias, canonical):
+        """Write one reserved alias the way skill_governance does, through the queue database."""
+        state = self.h.ROOT / ".skillhub-state"
+        state.mkdir(exist_ok=True)
+        with closing(sqlite3.connect(state / "queue.sqlite3")) as c:
+            c.execute("""CREATE TABLE IF NOT EXISTS skill_alias (
+                      alias TEXT PRIMARY KEY, canonical TEXT NOT NULL)""")
+            if alias is not None:
+                c.execute("INSERT INTO skill_alias VALUES (?,?)", (alias, canonical))
+            c.commit()
+
+    def test_aliases_are_read_without_writing_to_the_queue(self):
+        self.reserve_alias(None, None)
+        existing = {"learned-audit-coverage": "Inspect the full population."}
+        # A queue database that predates the alias table still supplies a catalog.
+        self.assertEqual(reviewer.read_catalog(self.h, existing).aliases, {})
+        self.reserve_alias("learned-alias-notes", "learned-audit-coverage")
+        self.assertEqual(reviewer.read_catalog(self.h, existing).aliases,
+                         {"learned-alias-notes": "learned-audit-coverage"})
+
+    def test_a_reserved_alias_cannot_recreate_or_rewrite_an_unread_skill(self):
+        """An alias names its canonical release, so the read gate and create boundary follow it."""
+        self.reserve_alias("learned-alias-notes", "learned-audit-coverage")
+        reader = reviewer.read_catalog(self.h,
+                                       {"learned-audit-coverage": "Inspect the full population."})
+        alias_proposal = dict(CANDIDATE, action="create",
+                              procedure={**PROPOSAL, "name": "learned-alias-notes"})
+        unread = scripted(
+            {"role": "assistant", "content": None, "tool_calls": [call("call_list", "skills_list", {})]},
+            {"role": "assistant", "content": None,
+             "tool_calls": [call("call_propose", "skillhub_propose", alias_proposal)]})
+        self.assertIsNone(reviewer.run_tool_loop(unread, PROJECTED, reader))
+        self.assertIn("read the existing skill before proposing a change",
+                      json.loads(unread.seen[2][-1]["content"])["error"])
+        # Reading the canonical skill releases the read gate, but the alias still names a released
+        # name, so it cannot be used to create a second package under that identity.
+        read_first = scripted(
+            {"role": "assistant", "content": None, "tool_calls": [call("call_view", "skill_view",
+                                                                       {"name": "learned-audit-coverage"})]},
+            {"role": "assistant", "content": None,
+             "tool_calls": [call("call_propose", "skillhub_propose", alias_proposal)]})
+        self.assertIsNone(reviewer.run_tool_loop(read_first, PROJECTED, reader))
+        self.assertIn("create needs a name outside the catalog",
+                      json.loads(read_first.seen[2][-1]["content"])["error"])
+        # A patch under the alias only lands once its canonical text has been read, and the
+        # learner then grows that release instead of replacing it.
+        patch = dict(CANDIDATE, action="patch", procedure={**PROPOSAL, "name": "learned-alias-notes"})
+        blind = scripted({"role": "assistant", "content": None,
+                          "tool_calls": [call("call_propose", "skillhub_propose", patch)]})
+        self.assertIsNone(reviewer.run_tool_loop(blind, PROJECTED, reader))
+        self.assertIn("read the existing skill before proposing a change",
+                      json.loads(blind.seen[1][-1]["content"])["error"])
+        informed = scripted(
+            {"role": "assistant", "content": None, "tool_calls": [call("call_view", "skill_view",
+                                                                       {"name": "learned-audit-coverage"})]},
+            {"role": "assistant", "content": None,
+             "tool_calls": [call("call_propose", "skillhub_propose", patch)]})
+        verdict = reviewer.run_tool_loop(informed, PROJECTED, reader)
+        self.assertEqual(verdict["procedure"]["name"], "learned-alias-notes")
 
 
 class GatewayBackendTest(unittest.TestCase):

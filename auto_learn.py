@@ -153,13 +153,22 @@ def process(h,api,uri,ts,chooser,bench,review,a,event_id=None):
         if verdict is not None:
             try:
                 verdict=triage.prepare_draft(verdict,route)
-                name=sg.resolve(h,private_name(h,verdict["name"]))
+                raw_name=private_name(h,verdict["name"])
+                name=sg.resolve(h,raw_name)
+                # A reserved alias stands for an already released canonical skill, so a proposal
+                # written under the alias may only grow that release, never replace its steps.
+                if name!=raw_name and (h.ROOT/"catalog"/(name+".json")).exists():
+                    merged_canonical=True
                 # Preserve a stable draft identity when this exact Experience is updated.
                 with q.db(h) as c:
                     if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='auto_draft'").fetchone():
                         last=c.execute("SELECT skill FROM auto_draft WHERE family=? AND stamp<=?",
                             (triage.family_key(source,uri),ts)).fetchone()
-                        if last: name=sg.resolve(h,last[0])
+                        if last:
+                            draft_name=sg.resolve(h,last[0])
+                            if draft_name!=last[0] and (h.ROOT/"catalog"/(draft_name+".json")).exists():
+                                merged_canonical=True
+                            name=draft_name
                 old=(h.ROOT/"catalog"/(name+".json")).exists()
                 q.must(not old or name in info,"name is not an automatically managed private release")
                 rec=dict({k:verdict[k] for k in ov.FIELDS},id="auto-"+hashlib.sha256((key+name).encode()).hexdigest(),
@@ -252,7 +261,7 @@ def process(h,api,uri,ts,chooser,bench,review,a,event_id=None):
                 else:
                     q.atomic(p,before)
                 raise
-        result=q.enqueue(h,rec)
+        result=q.enqueue(h,rec,update_mode=("append" if merged_canonical else None))
         if result["status"]=="duplicate technique":
             finish(h,key,"duplicate",name)
             return {"status":"duplicate","skill":name}
@@ -527,7 +536,8 @@ def main():
             if a.only is None and a.ingest_hermes_home is not None:
                 import hermes_bridge
                 ingested=hermes_bridge.ingest_cycle(h,a.ingest_hermes_home,publisher=publisher,
-                    sync_clients=tuple(a.sync_native),apply=True)
+                    sync_clients=tuple(a.sync_native),apply=True,
+                    include_drafts=a.publish_drafts)
                 for row in ingested:
                     if row.get("status") not in ("unchanged","managed_unchanged","skipped"):
                         results.append(dict(row,job="hermes-ingest"))

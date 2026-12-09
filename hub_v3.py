@@ -102,7 +102,7 @@ def fingerprint(h,r,correction_base=None):
         data["_correction_base"]=correction_base
     return sha(h.dump(data).encode())
 
-def enqueue(h,r,agent=None,project=None,correction_base=None):
+def enqueue(h,r,agent=None,project=None,correction_base=None,update_mode=None):
     r=normalize(h,r)
     must(agent is None or r["agent"]==agent,"producer mismatch")
     if r["result"]!="verified":
@@ -112,7 +112,16 @@ def enqueue(h,r,agent=None,project=None,correction_base=None):
         must(isinstance(correction_base,str) and r["scope"]=="private" and project is None,
              "invalid private correction")
         sg.managed(h,r["skill"],correction_base)
-    raw=h.dump(dict(r,_correction_base=correction_base) if correction_base is not None else r)
+    # A merge_into decision belongs to the evidence, not to whichever worker happens to drain it,
+    # so the chosen update mode travels in the note and survives an outage retry.
+    if update_mode is not None:
+        must(update_mode in ("append","rewrite"),"unknown queued update mode")
+    stored=dict(r)
+    if correction_base is not None:
+        stored["_correction_base"]=correction_base
+    if update_mode is not None:
+        stored["_update_mode"]=update_mode
+    raw=h.dump(stored)
     fp=fingerprint(h,r,correction_base)
     project_id=sha(os.fsencode(project.resolve())) if project is not None else None
     with db(h) as c:
@@ -362,8 +371,12 @@ def process(h,row,a,run):
     eid,fp,raw,_=row
     record=json.loads(raw)
     correction=record.pop("_correction_base",None)
+    # The queued update mode is a worker instruction, not evidence, so it is dropped before the
+    # record is normalized and re-hashed against the fingerprint stored at enqueue time.
+    queued_mode=record.pop("_update_mode",None)
     r=normalize(h,record); name=r["skill"]
-    gate=getattr(a,"gate_mode","replay"); update_mode=getattr(a,"update_mode","append")
+    gate=getattr(a,"gate_mode","replay")
+    update_mode=queued_mode or getattr(a,"update_mode","append")
     must(gate in GATES and update_mode in ("append","rewrite"),"unknown worker gate or update mode")
     maturity=r.get("_maturity")
     must(r["id"]==eid and fingerprint(h,r,correction)==fp,"queue integrity failure")

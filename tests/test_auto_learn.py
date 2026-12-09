@@ -99,7 +99,12 @@ The frozen totals agreed for every batch written after the freeze.
     def setUp(self):
         temp=tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.hub=Path(temp.name).resolve()
+        root=Path(temp.name).resolve()
+        self.hub=root/"hub"
+        self.hub.mkdir()
+        # One disposable Hermes profile outside the hub, so no real agent home is ever read.
+        self.hermes=root/"hermes-profile"
+        (self.hermes/"skills").mkdir(parents=True)
         self.h=a.registry()
         self.h.ROOT=self.hub
         for part in ("skills","catalog"):
@@ -203,6 +208,118 @@ The frozen totals agreed for every batch written after the freeze.
             self.assertIn(added,text)
         # The same canonical skill is patched in place, so no second learned package appears.
         self.assertEqual([p.stem for p in (self.hub/"catalog").glob("learned-*.json")],[self.name])
+
+    RELEASED_STEPS=("Read the copied item list and the receipt total with wc -l.",
+                    "Compare the two counts and report one disposition.")
+
+    def frozen_curator(self,request):
+        lines=[item["line"] for item in request["experience_lines"]
+               if "written after the freeze" in item["text"]]
+        return {"route":"candidate","reason":"structured_experience","evidence_lines":lines,
+                "procedure":{"name":"frozen-receipt-check",
+                    "description":"Compare only the receipts written after the freeze with the copied list.",
+                    "goal":"Report one disposition for the frozen batch.",
+                    "steps":["List the receipts written after the freeze and keep their order.",
+                             "Compare only those receipts with the copied item list."],
+                    "verification":"The disposition equals the frozen receipt total.",
+                    "applies_when":["A frozen export batch has receipts written after the freeze."],
+                    "does_not_apply":["Not for tasks that alter a source or operating state."]}}
+
+    def frozen_reader(self,search=None):
+        api=Mock(user="owner",identity="fixture-source")
+        api.experience.return_value=api.memory.return_value=self.FROZEN
+        if search is not None:
+            api.search.return_value=search
+        return api
+
+    def candidate(self,name):
+        return {"root_uri":self.h.PRIVATE,
+            "skills":[{"name":name,"uri":self.h.PRIVATE+"/"+name,
+                       "skill_md_uri":self.h.PRIVATE+"/"+name+"/SKILL.md"}]}
+
+    def cycle(self,event,uri,ts,api):
+        """One learner cycle, including the retry bookkeeping main() keeps around process()."""
+        result=a.process(self.h,api,uri,ts,self.frozen_curator,None,None,self.args,event)
+        state=(result or {}).get("status","done")
+        if state=="waiting":
+            state=a.ls.retry(self.h,event,"inference_unavailable")
+        elif state!="awaiting_feedback":
+            a.ls.mark(self.h,event,state)
+        return result,state
+
+    def run_main(self,*extra):
+        argv=["auto_learn.py","--since","2030-01-01T00:00:00Z",
+              "--endpoint","http://127.0.0.1:4321/v1/chat/completions",
+              "--model","omlx/Any-Model"]+list(extra)
+        env={"SKILLHUB_OV_URL":"","SKILLHUB_OV_READER_KEY":"","SKILLHUB_OV_PUBLISHER_KEY":""}
+        with patch.object(sys,"argv",argv), patch.dict(os.environ,env):
+            a.main()
+
+    def test_an_alias_cannot_rewrite_the_canonical_release_it_stands_for(self):
+        """A learned name reserved as an alias resolves to its release and may only grow it."""
+        import skill_governance as sg
+        self.learned("structured_experience",lambda text:"durable receipt total" in text)
+        sg.merge_alias(self.h,"learned-frozen-receipt-check",self.name)
+        result=a.process(self.h,self.frozen_reader(),a.ROOT_URI+"/frozen.md",1_800_000_001,
+                         self.frozen_curator,None,None,self.args)
+        self.assertEqual((result["skill"],result["status"]),(self.name,"released"))
+        text=self.skill_text()
+        for kept in (*self.RELEASED_STEPS,
+                     "Reconcile a copied item list against the durable receipt total."):
+            self.assertIn(kept,text)
+        self.assertIn("List the receipts written after the freeze and keep their order.",text)
+        self.assertEqual([p.stem for p in (self.hub/"catalog").glob("learned-*.json")],[self.name])
+
+    def test_a_waiting_merge_keeps_its_append_decision_in_the_next_cycle(self):
+        """The merge mode belongs to the queued evidence, so an outage retry cannot rewrite steps."""
+        self.learned("structured_experience",lambda text:"durable receipt total" in text)
+        self.args.duplicate_reviewer=lambda payload:{"merge_into":self.name}
+        def outage(payload):
+            raise q.Offline("model gateway down")
+        self.args.quality_reviewer=outage
+        uri,ts=a.ROOT_URI+"/frozen.md",1_800_000_001
+        event=a.ls.key(uri,ts,"fixture-source")
+        with a.ls.store(self.h) as c:
+            c.execute("INSERT OR IGNORE INTO auto_jobs(id,uri,stamp,source) VALUES (?,?,?,?)",
+                      (event,uri,ts,"fixture-source"))
+        api=self.frozen_reader(self.candidate(self.name))
+        first,first_job=self.cycle(event,uri,ts,api)
+        self.assertEqual((first["skill"],first["status"],first_job),(self.name,"waiting","retry"))
+        with q.db(self.h) as c:
+            waiting=[json.loads(note) for status,note in
+                     c.execute("SELECT status,note FROM q WHERE status='waiting'").fetchall()]
+        self.assertTrue(waiting and all(note.get("_update_mode")=="append" for note in waiting))
+        self.args.quality_reviewer=None
+        second,second_job=self.cycle(event,uri,ts,api)
+        self.assertEqual((second["skill"],second["status"],second_job),
+                         (self.name,"released","released"))
+        text=self.skill_text()
+        for kept in (*self.RELEASED_STEPS,
+                     "Reconcile a copied item list against the durable receipt total."):
+            self.assertIn(kept,text)
+        self.assertIn("List the receipts written after the freeze and keep their order.",text)
+        self.assertEqual(self.h.read_json(self.hub/"catalog"/(self.name+".json"))["version"],"1.0.1")
+
+    def test_hermes_ingest_receives_the_draft_publishing_choice(self):
+        """--publish-drafts must reach the Hermes bridge, not only the managed publisher."""
+        import hermes_bridge
+        asked=[]
+        def ingest(h,home,publisher,sync_clients,apply,include_drafts):
+            asked.append({"home":str(home),"publisher":publisher,"sync_clients":sync_clients,
+                          "apply":apply,"include_drafts":include_drafts})
+            return []
+        with patch.object(hermes_bridge,"ingest_cycle",ingest), \
+             patch.object(a.ov,"api_from_env",lambda kind:SimpleNamespace(identity="fixture-reader")), \
+             patch.object(a.ls,"discover",lambda *args,**kwargs:None), \
+             patch.object(a.ls,"due",lambda *args,**kwargs:[]), \
+             patch.object(a.turn_review,"discover",lambda *args:None), \
+             patch.object(a.turn_review,"Reader",lambda *args:SimpleNamespace(identity="native-turn")):
+            self.run_main("--ingest-hermes-home",str(self.hermes))
+            self.run_main("--ingest-hermes-home",str(self.hermes),"--publish-drafts")
+        self.assertEqual([row["include_drafts"] for row in asked],[False,True])
+        self.assertEqual({row["home"] for row in asked},{str(self.hermes)})
+        self.assertTrue(all(row["apply"] and row["publisher"] is None and row["sync_clients"]==()
+                            for row in asked))
 
     def test_hypothetical_steps_are_downgraded_and_never_released(self):
         """A purely hypothetical citation cannot reach publication, even with a full draft."""

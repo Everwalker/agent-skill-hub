@@ -36,6 +36,17 @@ class Triage(unittest.TestCase):
             x=Projection(("Compare results",bad))
             self.assertEqual(choose(answer,x,{})[:2],("needs_evidence","no_observed_outcome"))
         self.assertEqual(choose(answer,Projection(("Compare results","Observed result: 9 tests passed.")),{})[0],"candidate")
+    def test_planned_count_behind_an_observation_marker_is_not_evidence(self):
+        """The marker proves the line was formatted as a result, never that the run happened."""
+        def answer(_):
+            return dict(route="candidate",reason="verified_observations",evidence_lines=[1],procedure=skill())
+        for planned in ("Observed result: planned 5 tests passed.",
+                        "Observed result: 12 checks planned, none run.",
+                        "actual result: hypothetical 3 files verified"):
+            self.assertEqual(choose(answer,Projection((planned,"Compare results")),{})[:2],
+                             ("needs_evidence","no_observed_outcome"),planned)
+        self.assertEqual(choose(answer,Projection(("Observed result: 5 tests passed.",
+                                                  "Compare results")),{})[0],"candidate")
     def test_draft_can_note_missing_evidence_without_fabricating_it(self):
         row=dict(skill(),verification="",applies_when=[],does_not_apply=[])
         self.assertIn("No observed",prepare_draft(row,"needs_evidence")["verification"])
