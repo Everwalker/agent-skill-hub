@@ -14,9 +14,9 @@ def managed(h, name, version=None):
            "expected an active local private skill")
     meta = h.read_json(path)
     h.check(meta.get("name") == name and meta.get("scope") == "private"
-           and meta.get("reviewer") == "automatic-heldout-v1"
+           and meta.get("reviewer") in ("automatic-heldout-v1", "automatic-quality-gate-v1")
            and isinstance(meta.get("version"), str) and VERSION.fullmatch(meta["version"]),
-           "expected a held-out-tested private skill")
+           "expected a governed private skill")
     h.check(version is None or version == meta["version"], "stale skill correction base")
     return meta
 
@@ -59,12 +59,12 @@ def merge_alias(h, alias, canonical):
     return {"alias": alias, "canonical": canonical}
 
 
-def hints(h, api, record, catalog):
-    """Search only the private skills root using a normalized description, never raw Experience."""
-    if not catalog or not getattr(api, "user", None):
+def _searched(h, api, query, catalog, exclude, limit):
+    """Managed private skill text for a normalized query, never raw Experience."""
+    if not catalog or not getattr(api, "user", None) or not isinstance(query, str) or not query.strip():
         return {}
     try:
-        data = api.search(h.PRIVATE, record["description"])
+        data = api.search(h.PRIVATE, query)
     except (AttributeError, OSError, ValueError):
         return {}
     if not isinstance(data, dict) or not isinstance(data.get("skills"), list):
@@ -73,11 +73,11 @@ def hints(h, api, record, catalog):
     if data.get("root_uri") not in roots:
         return {}
     out = {}
-    for item in data["skills"][:10]:
+    for item in data["skills"][:limit]:
         if not isinstance(item, dict):
             continue
         name = item.get("name")
-        if not isinstance(name,str) or name not in catalog or name == record["skill"]:
+        if not isinstance(name,str) or name not in catalog or name == exclude:
             continue
         if any(item.get("uri")==root+"/"+name and
                item.get("skill_md_uri")==root+"/"+name+"/SKILL.md" for root in roots):
@@ -90,6 +90,15 @@ def hints(h, api, record, catalog):
             except (KeyError, OSError, ValueError):
                 pass
     return out
+
+def hints(h, api, record, catalog):
+    """Candidates for one proposal, keyed by managed private skill name."""
+    return _searched(h, api, record["description"], catalog, record["skill"], 10)
+
+
+def find_similar(h, api, query, catalog, limit=3):
+    """{name: SKILL.md text} for the closest managed private skills, to inspect before writing a new one."""
+    return _searched(h, api, query, catalog, None, max(1, min(int(limit), 10)))
 
 
 def _same_procedure(h, record, name, existing):
@@ -106,19 +115,37 @@ def _same_procedure(h, record, name, existing):
 
 
 def duplicate(h, api, record, catalog, reviewer):
-    if reviewer is None:
-        return None
+    """Name of the managed private skill that already covers, or should absorb, this proposal."""
+    return deduplicate_or_merge(h, api, record, catalog, reviewer)[1]
+
+
+def deduplicate_or_merge(h, api, record, catalog, reviewer):
+    """Return ("duplicate", name), ("merge", name) or (None, None) for a proposed private skill.
+
+    Identical procedure text is settled locally and immediately. Anything short of that goes to
+    the reviewer with the full candidate skill text, because a search score alone is not proof that
+    an Experience is already covered; the reviewer may report an exact duplicate or name the
+    canonical skill whose procedure this proposal should be folded into.
+    """
     candidates = hints(h, api, record, catalog)
-    candidates = {n:text for n,text in candidates.items() if _same_procedure(h,record,n,text)}
     if not candidates:
-        return None
-    procedure = {k:record[k] for k in ("description","steps","verification","applies_when","does_not_apply")}
-    verdict = reviewer({"proposed":procedure,"existing":candidates})
-    if (isinstance(verdict,dict) and set(verdict)=={"exact_duplicate"}
-            and isinstance(verdict["exact_duplicate"],str)
-            and verdict["exact_duplicate"] in candidates):
-        return verdict["exact_duplicate"]
-    return None
+        return (None, None)
+    for name in sorted(candidates):
+        if _same_procedure(h, record, name, candidates[name]):
+            return ("duplicate", name)
+    if reviewer is None:
+        return (None, None)
+    procedure = {k: record[k] for k in ("description", "steps", "verification",
+                                        "applies_when", "does_not_apply")}
+    verdict = reviewer({"proposed": procedure, "existing": candidates})
+    if not isinstance(verdict, dict):
+        return (None, None)
+    for key, action in (("exact_duplicate", "duplicate"), ("merge_into", "merge")):
+        name = verdict.get(key)
+        if name is None:
+            continue
+        return (action, name) if isinstance(name, str) and name in candidates else (None, None)
+    return (None, None)
 
 
 def queue_correction(h, record, base):

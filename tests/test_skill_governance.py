@@ -51,21 +51,49 @@ class Governance(unittest.TestCase):
         with self.assertRaises(ValueError):
             g.merge_alias(self.h,"learned-third","learned-other")
 
-    def test_private_search_and_duplicate_require_exact_procedure(self):
+    def search(self, root="viking://user/fixture/skills"):
         api=Mock(user="fixture")
-        root="viking://user/fixture/skills"
         entry=dict(name=self.name,uri=root+"/"+self.name,
                    skill_md_uri=root+"/"+self.name+"/SKILL.md")
         api.search.return_value=dict(root_uri=root,skills=[entry])
+        return api
+
+    def test_identical_procedure_is_duplicate_without_a_model_call(self):
+        api=self.search()
         proposal=dict(self.rec,skill="learned-other",description="Sample classification")
-        review=Mock(return_value={"exact_duplicate":self.name})
+        review=Mock(side_effect=AssertionError("an identical procedure needs no reviewer"))
         self.assertEqual(g.duplicate(self.h,api,proposal,{self.name:"desc"},review),self.name)
+        self.assertEqual(g.deduplicate_or_merge(self.h,api,proposal,{self.name:"desc"},review),
+                         ("duplicate",self.name))
         api.search.assert_called_with("viking://~/skills","Sample classification")
-        self.assertIsNone(g.duplicate(self.h,api,dict(proposal,does_not_apply=["Condition C"]),{self.name:"desc"},review))
-        self.assertIsNone(g.duplicate(self.h,api,dict(proposal,steps=["Label sample violet-b on condition A"]),{self.name:"desc"},review))
-        review.assert_called_once()
-        api.search.return_value=dict(root_uri="viking://agent/skills",skills=[entry])
+
+    def test_semantic_reviewer_may_merge_into_the_canonical_skill(self):
+        api=self.search()
+        # Same technique in different wording: nothing matches line for line any more.
+        proposal=dict(self.rec,skill="learned-other",description="Sample classification",
+                      steps=["Label sample violet-b on condition A"],verification="Output violet-b")
+        review=Mock(return_value={"merge_into":self.name})
+        self.assertEqual(g.deduplicate_or_merge(self.h,api,proposal,{self.name:"desc"},review),
+                         ("merge",self.name))
+        self.assertEqual(g.duplicate(self.h,api,proposal,{self.name:"desc"},review),self.name)
+        asked=review.call_args.args[0]
+        self.assertEqual(asked["proposed"]["steps"],proposal["steps"])
+        self.assertIn("操作步骤",asked["existing"][self.name])
+        review.return_value={"exact_duplicate":None}
         self.assertIsNone(g.duplicate(self.h,api,proposal,{self.name:"desc"},review))
+        review.return_value={"merge_into":"learned-unlisted"}
+        self.assertIsNone(g.duplicate(self.h,api,proposal,{self.name:"desc"},review))
+        api.search.return_value=dict(root_uri="viking://agent/skills",skills=[])
+        self.assertIsNone(g.duplicate(self.h,api,proposal,{self.name:"desc"},review))
+
+    def test_find_similar_shows_managed_skill_text_before_a_new_write(self):
+        api=self.search("viking://~/skills")
+        similar=g.find_similar(self.h,api,"sample classification",{self.name:"desc"})
+        self.assertEqual(list(similar),[self.name])
+        self.assertIn("Label sample violet-a on condition A",similar[self.name])
+        self.assertEqual(api.search.call_args.args,("viking://~/skills","sample classification"))
+        self.assertEqual(g.find_similar(self.h,api,"sample classification",{}),{})
+
 
     def test_correction_removes_stale_rule_only_after_replay(self):
         p=self.h.ROOT/"evaluations"/"heldout"/(self.name+".json")
