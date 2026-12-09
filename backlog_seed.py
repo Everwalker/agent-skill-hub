@@ -11,6 +11,7 @@ import sys
 
 import auto_learn as learn
 import hub_v3 as q
+import experience_triage as triage
 import learner_state as ls
 import ov_hub as ov
 
@@ -20,8 +21,14 @@ SIDECARS=(".abstract.md",".overview.md",".source.json")
 MAX_MEMORY_BYTES=64_000
 MIN_CHARS=80
 PAGES=20
-SECRET=re.compile(r"(?i)-----BEGIN [A-Z ]*PRIVATE KEY-----|private key|\bsk-[A-Za-z0-9_-]{8,}"
-                  r"|\bgh[pousr]_[A-Za-z0-9]{8,}|\{\{ov_privacy:|[\w.+-]+@[\w.-]+\.[a-z]{2,}")
+# The same hard lines experience_triage refuses to project, plus the ordinary key=value
+# spellings a configuration note carries, so a mined memory never reaches a model prompt
+# with a credential in it.
+SECRETS=(triage.HARD,re.compile(r"(?i)(?:api[_-]?key|password|passphrase|secret|token|bearer)\s*[:=]"))
+# ov_hub.SEGMENT is the grammar every later ov_hub path check uses; validating with it here
+# means backlog_seed never queues a URI the rest of the pipeline would reject.
+MEMORY_URI=re.compile(r"viking://(?:~|user/[^/]+)/memories/(?:" + ov.SEGMENT + r"/)*"
+                      + ov.SEGMENT + r"\.md\Z")
 # Section names the hub and OpenViking actually produce, in both languages.
 STRUCTURE=((re.compile(r"(?im)^\s{0,3}#{1,4}\s*(?:(?:situation|context)\b|场景|背景)"),"situation"),
            (re.compile(r"(?im)^\s{0,3}#{1,4}\s*(?:(?:approach|method)\b|方法|做法)"),"approach"),
@@ -43,6 +50,9 @@ def accepted_path(rel):
     if path.name in SIDECARS or any(part.startswith(".") for part in path.parts):
         return False
     return path.suffix.lower()==".md"
+
+def contains_secret(text):
+    return any(pattern.search(text) for pattern in SECRETS)
 
 def listing(api,root,offset):
     """One bounded page of memory files under one explicitly configured root."""
@@ -67,6 +77,8 @@ def listing(api,root,offset):
         reported=row.get("uri")
         # The service may answer with the account-expanded form; keep the configured form.
         if reported!=uri and not (canonical and reported==canonical+rel):
+            continue
+        if not MEMORY_URI.fullmatch(uri):
             continue
         try:
             stamp=learn.epoch(row.get("modTime"))
@@ -96,7 +108,7 @@ def score_memory(uri,raw_text,min_chars=MIN_CHARS):
     """Rate how well one memory reads as a reusable, checkable procedure."""
     text=raw_text if isinstance(raw_text,str) else ""
     detail={"uri":uri,"chars":len(text)}
-    if SECRET.search(text):
+    if contains_secret(text):
         return dict(detail,eligible=False,score=0,reason="possible secret or private address")
     sections=[label for pattern,label in STRUCTURE if pattern.search(text)]
     bullets=len(BULLET.findall(text))
@@ -155,8 +167,13 @@ def seed_queue(h,api,roots=ROOTS,limit=10,min_chars=MIN_CHARS,query=None,apply=F
                 if c.execute("SELECT 1 FROM auto_seen WHERE id IN (?,?)",(job_id,legacy)).fetchone():
                     status="already processed"
                 else:
-                    added=c.execute("""INSERT OR IGNORE INTO auto_jobs(id,uri,stamp,source)
-                                      VALUES (?,?,?,?)""",
+                    # Seeded jobs carry seeded=1 so the learner can tell a deliberate backlog
+                    # queueing from a poll and consume memories older than --since.
+                    columns={r[1] for r in c.execute("PRAGMA table_info(auto_jobs)")}
+                    if "seeded" not in columns:
+                        c.execute("ALTER TABLE auto_jobs ADD COLUMN seeded INTEGER NOT NULL DEFAULT 0")
+                    added=c.execute("""INSERT OR IGNORE INTO auto_jobs(id,uri,stamp,source,seeded)
+                                      VALUES (?,?,?,?,1)""",
                                 (job_id,row["uri"],row["mod_time"],source)).rowcount
                     status="queued" if added else "already queued"
         jobs.append({"uri":row["uri"],"score":row["score"],"mod_time":row["mod_time"],"status":status})

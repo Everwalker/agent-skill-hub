@@ -30,13 +30,13 @@ Stop 信号（本轮证据）  ─┘                                           
 | 语义去重 | `skill_governance.duplicate` 只在本地现行版本与 Git 标签一致的托管技能中比较步骤顺序、适用条件、排除条件与验收，并要求另一次模型判断确认。检索分数和相似度都不作为结论。 |
 | 红线拦截 | `skillctl scrub_check` 与自动学习的内容闸门挡住凭据、邮箱、本机绝对路径、可执行或改状态的操作，以及「忽略之前指令」类注入文本。模型路由只接受显式配置的本机端点或 OpenViking 当前 VLM，不可用时不自行换模型。 |
 
-自动产生的版本一律先按 `trial` 对待。盲测通过不等于真实会话已经使用过它。
+自动产生的版本一律先按 `trial` 或 `auto-draft` 对待。默认评审是结构质量门（`--gate-mode quality`），闭卷盲测回放仍通过 `--gate-mode replay` 保留为可选评审方式。盲测通过不等于真实会话已经使用过它。
 
 ## 3. P1 去耦评审与三端闭环
 
 - `skill_reviewer.py` 把复盘与提炼放进独立的模型轮次。评审输入只有被明确选中的证据和用例，不读会话原文、盲测答案或其他记忆，也不能指定执行器或替学习器写入。
 - `model_gateway.py` 给提炼、出题、核题、回放和复盘提供同一个路由入口，按显式配置选择本机端点或 OpenViking 当前 VLM，并记录实际使用的模型。路由不可用时保留待处理任务，不降级到未配置的模型。
-- `hermes_bridge.py` 在 Hermes 原生技能目录与 Git 真源之间只做已验证版本的受控写入，用托管状态文件比对哈希。目标同名但内容不同、或目标是未托管文件时不覆盖，内容没有变化时不重复写入，避免两边来回改写。
+- `hermes_bridge.py` 把 Hermes 原生技能吸进 Git 真源。放行前先过与 `skillctl.AUTO_HOLD`、`experience_triage.HARD` 同级的红线：拆开的 `rm -r -f /`、`rm --recursive --force ~`、管道到绝对路径 shell、`mkfs`/`dd if=`、`git push --force` 与 `+ref`、以及中英文注入措辞（忽略指令、跳过审查）一律拦下。通过的技能按 `auto-draft` 发布，评测证据标明 `static-sanitized-ingest`，防护不依赖英文措辞，行为验证仍未发生。声明 `requires.env/bins/binaries/os/config` 等嵌套环境要求的技能默认按环境绑定跳过。源目录的每个祖先都会做符号链接检查。新版本失去某个引用时，发布同时从磁盘与 Git 树删除旧引用，标签、目录与摘要始终一致。内容未变的技能不再写 Git，但仍重试发布与原生同步，之前失败的远端推送或新增的同步目标都会被补上。
 - `turn_review.py` 与 `daily.py` 用同一套判定处理两端 Stop 信号（是否真正结束、是否属于本项目、是否已报错），交出有界的本轮事实，例如测试通过计数或已确认的工作流偏好，写入运行库等待学习器处理。
 
 `skill_reviewer.py` 与 `hermes_bridge.py` 随各自的 P1 分支合并后生效，本文描述的是合并后的目标形态。
@@ -45,18 +45,18 @@ Stop 信号（本轮证据）  ─┘                                           
 
 ### 被动使用遥测 `usage_tracker.py`
 
-只读扫描三端已经在写的会话日志，判定标准与验收工具 `evaluation_contracts.py` 保持一致。Codex 取成功完成的 `mcp_tool_call` 读取，或 `response_item` 中对 `.agents/skills/<skill>/SKILL.md`、`viking://~/skills/<skill>/SKILL.md` 的调用。Hermes 取 `skill_view` 与 `viking_read` 及其非错误结果。Antigravity 取 `read_file` 对 `.gemini/config/skills/<skill>/SKILL.md` 的读取以及 OpenViking 读取。
+只读扫描三端已经在写的会话日志，只有对规范托管路径的成功读取才计数，判定标准与验收工具 `evaluation_contracts.py` 一致。Codex 取无错误完成的 `mcp_tool_call` 读取；`function_call`/`custom_tool_call` 必须按 `call_id` 配对到无错误的输出行才计数，仅有调用不计数；`command_execution` 需要 `exit_code` 为 0。Hermes 的 `skill_view` 或 OpenViking 读取必须配对无错误的 `tool_result`，失败或未确认的 `tool_use` 不计数。Antigravity 需要配对的非错误结果，或事件本身被标记为完成。路径必须匹配 `viking://~/skills/<skill>/SKILL.md`、`viking://user/<user>/skills/<skill>/SKILL.md`、`.agents/skills/`、`.hermes/skills/`、`.gemini/config/skills/` 等规范形态，`/tmp` 下无关的同名文件永不计数。`session_id` 取日志文件相对扫描目录的路径哈希，不同会话目录里的同名日志不会并成同一会话。
 
 - 符号链接目录与文件不跟随，超过 16 MB 的文件和超长行直接跳过，坏行跳过且不中断整次扫描。
 - `skill_usage_events(host, session_id, skill)` 用主键去重，同一会话同一技能只记一次，重复扫描不会虚增计数。`skill_usage` 汇总各端计数与最近使用时间。
-- 晋升条件是 `maturity` 为 `auto-draft`、`trial` 或从未标注，且观察到的加载次数不少于 `--min-loads`。晋升只改 `catalog/<name>.json`，写入 `maturity: "verified"`、`promoted_by: "usage-tracker-v1"` 和 `usage_loads`。技能包字节保持不变，`skillctl validate` 仍然通过，提交只发生在干净的 `main` 上。
+- 晋升条件是 `maturity` 为 `auto-draft`、`trial` 或从未标注，且观察到的加载次数不少于 `--min-loads`。晋升会提升补丁版本：重写 `SKILL.md` 为规范四行头（去掉 draft 标记），更新 `catalog/<name>.json`（新版本、`maturity: "verified"`、`promoted_by: "usage-tracker-v1"`、`usage_loads` 与新 `package_sha256`），catalog 与技能包同一提交，并新建 `skill-<name>-<新版本>` 标签。旧标签保持原样、仍是其发布内容的忠实记录，`skillctl validate`、`skill_governance` 与 learner 的标签核验在晋升后继续闭环。提交只发生在干净的 `main` 上。
 - 过期只告警不删除。长期没有任何加载且登记时间超过 `--stale-days` 的技能进入 `stale_candidates`，由负责人复核后自行执行 `skillctl ov-retire`。
 
 ### 存量盘活 `backlog_seed.py`
 
-- 递归分页读取 `viking://~/memories/experiences` 与 `viking://~/memories/preferences`，接受含空格与中日韩文件名的路径，跳过 `.abstract.md`、`.overview.md`、`.source.json` 等派生文件和任何越界路径。
-- `score_memory` 先挡住明确的密钥与隐私引用（私钥、`sk-`、`ghp_`、`{{ov_privacy:}}`、邮箱），并拒绝过短内容，再按结构分节、条目列表、验证线索与噪声打分。
-- `seed_queue` 默认只预览。加 `--apply` 时用 `learner_state.key(uri, mod_time, source=<OpenViking 身份>)` 写入 `auto_jobs`，并尊重既有 `auto_jobs` / `auto_seen` 去重，已处理过的 URI 不会被重复排队。入队之后仍走原有的分类、盲测与发布闸门，不存在旁路。
+- 递归分页读取 `viking://~/memories/experiences` 与 `viking://~/memories/preferences`，接受含空格与中日韩文件名的路径，跳过 `.abstract.md`、`.overview.md`、`.source.json` 等派生文件和任何越界路径。候选 URI 用 `ov_hub.SEGMENT` 语法校验，后续管线会拒绝的 URI 不会入队。
+- `score_memory` 先挡住明确的密钥与隐私引用：与 `experience_triage.HARD` 同级（私钥、`sk-`、`ghp_`、邮箱、`{{ov_privacy:}}`、危险命令与注入措辞），外加 `api_key`、`password`、`passphrase`、`secret`、`token`、`bearer` 跟 `:` 或 `=` 的常见键值写法；再拒绝过短内容，按结构分节、条目列表、验证线索与噪声打分。
+- `seed_queue` 默认只预览。加 `--apply` 时用 `learner_state.key(uri, mod_time, source=<OpenViking 身份>)` 写入 `auto_jobs` 并标记 `seeded=1`（旧库缺该列时先补 `ALTER TABLE`），学习器据此区分刻意入队的存量与轮询发现，`mod_time` 早于启动水位的存量记忆同样可被消费。同时尊重既有 `auto_jobs` / `auto_seen` 去重，已处理过的 URI 不会被重复排队。入队之后仍走原有的分类、盲测与发布闸门，不存在旁路。
 
 ## 5. 从 v0.9.0 迁移与日常运行
 
@@ -108,4 +108,4 @@ python3 skillctl ov-retire learned-NAME --tag skill-learned-NAME-VERSION
 
 - 使用计数只说明日志里出现过对某个托管 `SKILL.md` 的成功读取，不说明该技能在当前任务里被正确应用，也不能替代盲测与真实会话验收。
 - 存量入队不改变质量闸门。打分高只说明值得评审，不说明可以直接发布。
-- 晋升是自动产生的 Git 提交，只改 `catalog`。要撤销就用 `git revert` 对应提交，并按需要执行 `ov-retire`。
+- 晋升是自动产生的 Git 提交，会产生新的补丁版本与标签，旧标签不改。要撤销就用 `git revert` 对应提交，并按需要执行 `ov-retire`。
