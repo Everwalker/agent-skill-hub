@@ -200,6 +200,62 @@ class ScanTests(unittest.TestCase):
                 "command":"rg -n verification /home/dev/.agents/skills/"+STALE+"/SKILL.md"}})))+"\n")
         found=u.scan_codex_logs(self.logs/"codex",MANAGED)
         self.assertEqual({x["skill"] for x in found},{AUDIT,BATCH,STALE})
+    def test_nested_failures_and_exit_wording_cancel_the_load(self):
+        # The failure may sit at any nesting depth of the body, as a field or as wording.
+        self.write("codex","rollout-2030-01-04T00-00-00-synthetic.jsonl","\n".join((
+            json.dumps({"type":"response_item","payload":{"type":"function_call","call_id":"n1",
+                "name":"exec","arguments":{"cmd":"cat /root/.agents/skills/"+AUDIT+"/SKILL.md"}}}),
+            json.dumps({"type":"response_item","payload":{"type":"function_call_output",
+                "call_id":"n1","output":{"result":{"ok":False},"stdout":""}}}),
+            json.dumps({"type":"response_item","payload":{"type":"custom_tool_call","call_id":"n2",
+                "name":"exec","input":"head -20 /root/.agents/skills/"+BATCH+"/SKILL.md"}}),
+            json.dumps({"type":"response_item","payload":{"type":"custom_tool_call_output",
+                "call_id":"n2","output":"Process exited with code 2"}}),
+            json.dumps({"type":"response_item","payload":{"type":"custom_tool_call","call_id":"n3",
+                "name":"exec","input":"tail -5 /root/.agents/skills/"+STALE+"/SKILL.md"}}),
+            json.dumps({"type":"response_item","payload":{"type":"custom_tool_call_output",
+                "call_id":"n3","output":json.dumps({"result":{"returncode":2}})}})))+"\n")
+        self.assertEqual(u.scan_codex_logs(self.logs/"codex",MANAGED),[])
+    def test_printed_paths_and_noncanonical_paths_are_not_credited(self):
+        # echo only prints the path, and every near-miss path (missing user segment, .bak
+        # suffix, ../ traversal, /tmp scratch copy) is refused by the exact canonical match.
+        self.write("codex","rollout-2030-01-05T00-00-00-synthetic.jsonl","\n".join((
+            json.dumps({"type":"response_item","payload":{"type":"command_execution","exit_code":0,
+                "command":"echo 'cat /root/.agents/skills/"+AUDIT+"/SKILL.md'"}}),
+            json.dumps({"type":"response_item","payload":{"type":"command_execution","exit_code":0,
+                "command":"cat /Users/.agents/skills/"+BATCH+"/SKILL.md"}}),
+            json.dumps({"type":"response_item","payload":{"type":"command_execution","exit_code":0,
+                "command":"cat /Users/alice/.agents/skills/"+BATCH+"/SKILL.md.bak"}}),
+            json.dumps({"type":"response_item","payload":{"type":"command_execution","exit_code":0,
+                "command":"cat /Users/alice/.hermes/skills/../"+STALE+"/SKILL.md"}}),
+            json.dumps({"type":"response_item","payload":{"type":"command_execution","exit_code":0,
+                "command":"cat /tmp/fake/Users/alice/.agents/skills/"+STALE+"/SKILL.md"}})))+"\n")
+        self.assertEqual(u.scan_codex_logs(self.logs/"codex",MANAGED),[])
+    def test_traversal_and_scratch_copies_are_not_credited_in_hermes_logs(self):
+        base="/Users/alice/.hermes/skills/"
+        self.write("hermes","paths.jsonl","\n".join((
+            hermes_pair("t1","file_read",{"path":base+"../"+STALE+"/SKILL.md"}),
+            json.dumps({"type":"tool_use","tool_call_id":"t2","name":"file_read",
+                        "input":{"path":"/tmp/fake"+base+STALE+"/SKILL.md"}}),
+            json.dumps({"type":"tool_result","tool_call_id":"t2","name":"file_read",
+                        "is_error":False,"output":"---"}),
+            hermes_pair("t3","file_read",{"path":base+"learned-group/"+STALE+"/SKILL.md.bak"}),
+            json.dumps({"type":"tool_use","tool_call_id":"t4","name":"file_read",
+                        "input":{"path":"/Users/.hermes/skills/"+STALE+"/SKILL.md"}}),
+            json.dumps({"type":"tool_result","tool_call_id":"t4","name":"file_read",
+                        "is_error":False,"output":"---"})))+"\n")
+        self.assertEqual(u.scan_hermes_logs(self.logs/"hermes",MANAGED),[])
+    def test_canonical_shell_cat_and_read_file_still_credit_loads(self):
+        self.write("codex","rollout-2030-01-06T00-00-00-synthetic.jsonl","\n".join((
+            json.dumps({"type":"response_item","payload":{"type":"command_execution","exit_code":0,
+                "command":"cat /Users/alice/.agents/skills/"+AUDIT+"/SKILL.md"}}),
+            json.dumps({"type":"response_item","payload":{"type":"function_call","call_id":"g1",
+                "name":"read_file",
+                "arguments":{"path":"/Users/alice/.agents/skills/"+BATCH+"/SKILL.md"}}}),
+            json.dumps({"type":"response_item","payload":{"type":"function_call_output",
+                "call_id":"g1","output":"---\nname: fixture\n"}})))+"\n")
+        found=u.scan_codex_logs(self.logs/"codex",MANAGED)
+        self.assertEqual({x["skill"] for x in found},{AUDIT,BATCH})
     def test_missing_log_directory_is_not_an_error(self):
         self.assertEqual(u.scan_hermes_logs(self.logs/"absent",MANAGED),[])
 
@@ -372,6 +428,50 @@ class TelemetryTests(unittest.TestCase):
             manifest,_,_=reg.snapshot("skill-inspect-flow-1.0.1","inspect-flow")
         self.assertEqual(manifest,promoted)
         self.assertIn("registry validated",self.call(sys.executable,self.hub/"skillctl","validate"))
+
+    def test_legitimate_loads_promote_while_bad_rows_never_do(self):
+        # A real cat, a read_file whose canonical path is an argument value, and a Hermes
+        # skill_view promote the skill; a printed path, a scratch copy, a nested failure body
+        # and exit-code wording leave the other skill untouched at auto-draft.
+        self.release(AUDIT,"auto-draft"); self.release(BATCH,"auto-draft")
+        (self.logs/"codex").mkdir(parents=True)
+        (self.logs/"codex"/"rollout-2030-01-07T00-00-00-synthetic.jsonl").write_text("\n".join((
+            json.dumps({"type":"response_item","payload":{"type":"command_execution","exit_code":0,
+                "command":"cat /Users/alice/.agents/skills/"+AUDIT+"/SKILL.md"}}),
+            json.dumps({"type":"response_item","payload":{"type":"function_call","call_id":"g1",
+                "name":"read_file",
+                "arguments":{"path":"/Users/alice/.agents/skills/"+AUDIT+"/SKILL.md"}}}),
+            json.dumps({"type":"response_item","payload":{"type":"function_call_output",
+                "call_id":"g1","output":"---\nname: fixture\n"}}),
+            json.dumps({"type":"response_item","payload":{"type":"command_execution","exit_code":0,
+                "command":"echo 'cat /Users/alice/.agents/skills/"+BATCH+"/SKILL.md'"}}),
+            json.dumps({"type":"response_item","payload":{"type":"command_execution","exit_code":0,
+                "command":"cat /tmp/fake/Users/alice/.agents/skills/"+BATCH+"/SKILL.md"}}),
+            json.dumps({"type":"response_item","payload":{"type":"custom_tool_call","call_id":"p1",
+                "name":"exec","input":"cat /Users/alice/.agents/skills/"+BATCH+"/SKILL.md"}}),
+            json.dumps({"type":"response_item","payload":{"type":"custom_tool_call_output",
+                "call_id":"p1","output":json.dumps({"result":{"ok":False,"returncode":2}})}}),
+            json.dumps({"type":"response_item","payload":{"type":"custom_tool_call","call_id":"p2",
+                "name":"exec","input":"cat /Users/alice/.agents/skills/"+BATCH+"/SKILL.md"}}),
+            json.dumps({"type":"response_item","payload":{"type":"custom_tool_call_output",
+                "call_id":"p2","output":"Process exited with code 2"}})))+"\n",encoding="utf-8")
+        (self.logs/"hermes").mkdir(parents=True)
+        (self.logs/"hermes"/"session.jsonl").write_text(
+            hermes_pair("c1","skill_view",{"name":AUDIT})+"\n",encoding="utf-8")
+        first=json.loads(self.cli())
+        # One observation per (file, skill): the codex cat and the read_file share a session,
+        # so AUDIT lands as one codex plus one hermes observation, and BATCH never at all.
+        self.assertEqual((first["observations"],first["new_events"]),(2,2))
+        totals={x["skill"]:x for x in first["usage"]}
+        self.assertEqual(set(totals),{AUDIT})
+        self.assertEqual(totals[AUDIT]["total_loads"],2)
+        self.assertEqual([x["skill"] for x in first["lifecycle"]["promote_candidates"]],[AUDIT])
+        applied=json.loads(self.cli("--promote","--apply"))
+        self.assertEqual([(x["skill"],x["status"],x["version"]) for x in applied["promotions"]],
+                         [(AUDIT,"promoted to verified","1.0.1")])
+        self.assertIn("registry validated",self.call(sys.executable,self.hub/"skillctl","validate"))
+        self.assertEqual(self.git("status","--porcelain"),"")
+        self.assertEqual(len(self.git("log","--format=%H","--grep=Promote").splitlines()),1)
 
     def test_promotion_requires_a_clean_main_checkout(self):
         self.release(AUDIT); self.write_logs()
