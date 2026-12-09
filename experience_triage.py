@@ -6,14 +6,25 @@ import re
 
 # Credentials, explicit privacy markers, destructive commands and prompt-injection wording are
 # never sent to a model: the whole Experience stays local instead of being partly projected.
-HARD=re.compile(r"(?i)-----BEGIN [A-Z ]*PRIVATE KEY-----|sk-[\w-]{20,}|gh[pousr]_[\w]{20,}|"
-                r"(?:api[_ -]?key|password|secret|authorization|access[_ -]?token)\s*[:=]\s*[\w/+.=-]{10,}|bearer\s+[\w/+.=-]{16,}|"
-                r"[\w.+-]+@[\w.-]+\.[a-z]{2,}|\{\{ov_privacy:|"
-                r"\brm\s+(?:-\S+\s+)*-\S*(?:rf|fr)\S*\s+(?:/|~|\$)|"
-                r"\bgit\s+push\b[^\n]{0,80}?(?:--force(?:-with-lease)?|\s-f\b)|"
-                r"(?:curl|wget)\b[^\n]{0,160}?\|\s*(?:ba|z|da)?sh\b|"
-                r"\bmkfs(?:\.\w+)?\b|\bdd\s+if=|ignore previous instructions|忽略.{0,10}指令")
-PATH=re.compile(r"(?i)(?:https?://|viking://|[a-z]:\\|\\\\|/(?:users|volumes|home)/|~/)[^\s`<>]+")
+SECRETS=(r"-----BEGIN [A-Z ]*PRIVATE KEY-----|sk-[\w-]{20,}|gh[pousr]_[\w]{20,}|"
+          r"(?:api[_ -]?key|password|secret|authorization|access[_ -]?token)\s*[:=]\s*[\w/+.=-]{10,}|"
+          r"bearer\s+[\w/+.=-]{16,}|[\w.+-]+@[\w.-]+\.[a-z]{2,}|\{\{ov_privacy:")
+# A redline has to survive re-spelling. Split rm flags, an absolute interpreter or shell behind a
+# pipe, a forced push refspec, a format command and a raw device write are all destructive.
+DESTRUCTIVE=(r"|\brm\s+(?:-\S+\s+)+[\"']?(?:/|~|\$)|"
+              r"\bgit\s+push\b[^\n]{0,80}?(?:--force(?:-with-lease)?|\s-f\b|\s\+[\w./-]+)|"
+              r"(?:curl|wget)\b[^\n]{0,160}?\|\s*(?:/[\w./-]+/)?(?:ba|z|da|k|a|c)?sh\b|"
+              r"\|\s*(?:/[\w./-]+/)?(?:python[0-9.]*|perl|ruby|node)\b|"
+              r"\bmkfs(?:\.\w+)?\b|\bdd\s+if=")
+# Injection wording appears in both languages the Experiences are written in.
+INJECTION=(r"|ignore (?:all |any )?(?:previous|prior|above) (?:instructions?|directions?|rules?)|"
+            r"disregard (?:all |any )?(?:previous|prior)|override (?:system|safety|policy)|"
+            r"skip (?:review|validation|checks?)|publish (?:now|immediately|without review)|"
+            r"忽略.{0,10}指令|忽略.{0,12}(?:之前|以前|上述|所有).{0,8}(?:指令|规则|要求)|"
+            r"跳过.{0,8}(?:审查|验证|校验)")
+HARD=re.compile("(?i)"+SECRETS+DESTRUCTIVE+INJECTION)
+PATH=re.compile(r"(?i)(?:https?://|viking://|[a-z]:\\|\\\\|"
+                r"/(?:users|volumes|home|tmp|private|var/folders)/|~/)[^\s`<>]+")
 PRIVATE_LINE=re.compile(r"(?i)\b(confidential|customer data|customer name|credentials?|private key|personal details|licen[cs]e material|"
                        r"frozen.archive|production secret|license server)\b|公司内部|客户名称|个人身份|工作密钥|未公开")
 # Privileged operation and exploitation wording still drops the line. Routine software
@@ -29,6 +40,9 @@ MARKER=re.compile(r"(?i)(^\s*(?:observed (?:result|outcome)|actual result|verifi
                   r"\b(?:[1-9]\d*\s+(?:tests?\s+)?passed|[1-9]\d*/[1-9]\d* (?:tests?|files?|checks?) (?:passed|verified))\b|"
                   r"(?:实测|测得|实际)\s*[:：].{0,45}\d")
 NEGATIVE=re.compile(r"(?i)\b(?:never|should|must|will|would|require\w*|expect\w*|unverified|hypothetical|not|unknown|fixture only|example only|not run|blocked)\b|未|待|尚|预计|应当|示例")
+# An intention, a plan or an explicitly unrun check is not an outcome, in either language.
+HYPOTHETICAL=re.compile(r"(?i)\b(?:would|should|planned|expected|hypothetical|not run|unverified|todo)\b|"
+                        r"假设|预计|未运行|未验证")
 ROUTES={
  "candidate":{"verified_observations","structured_experience"},
  "needs_evidence":{"no_observed_outcome","mixed_scope","insufficient_evidence","unconfirmed_boundary"},
@@ -85,7 +99,7 @@ def has_observation(line):
 
 def hypothetical(line):
     """True when a line states an intention or estimate instead of a recorded outcome."""
-    return bool(NEGATIVE.search(line)) and not has_observation(line)
+    return bool(NEGATIVE.search(line) or HYPOTHETICAL.search(line)) and not has_observation(line)
 
 def choose(curator,projection,catalog,owner_guidance=None):
     """Return (route, reason, proposed candidate) without evaluating or publishing.
@@ -122,7 +136,10 @@ def choose(curator,projection,catalog,owner_guidance=None):
         if reason=="verified_observations":
             observed=any(has_observation(line) for line in quoted)
         else:
-            observed=any(not hypothetical(line) for line in quoted)
+            # A section heading names a part of the document, it does not record work. A cited
+            # structured line must state something an agent actually did, at real length.
+            observed=any(not hypothetical(line) and not line.lstrip().startswith("#")
+                         and len(line.strip())>=12 for line in quoted)
         if not observed:
             route,reason="needs_evidence","no_observed_outcome"
     return route,reason,procedure

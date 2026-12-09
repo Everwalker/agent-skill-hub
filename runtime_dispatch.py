@@ -19,7 +19,8 @@ def command(root,cfg):
     mode=cfg.get("workflow")
     if mode=="automatic":
         need(set(cfg)<={"version","workflow","since","interval","model","targets","native_hermes_root",
-                       "gate_mode","reviewer","update_mode","ingest_hermes_home","scan_usage","promote_by_usage"}
+                       "gate_mode","reviewer","update_mode","ingest_hermes_home","scan_usage",
+                       "promote_by_usage","publish_drafts"}
              and isinstance(cfg.get("since"),str),"invalid automatic workflow")
         model=cfg.get("model",{})
         targets=cfg.get("targets",[])
@@ -43,12 +44,18 @@ def command(root,cfg):
         if "gate_mode" in cfg:
             need(cfg["gate_mode"] in ("quality","replay"),"unsupported gate_mode")
             args+=["--gate-mode",cfg["gate_mode"]]
+        reviewer=cfg.get("reviewer","standalone")
         if "reviewer" in cfg:
-            need(cfg["reviewer"] in ("standalone","single-shot","hermes"),"unsupported reviewer")
-            if cfg["reviewer"]=="hermes":
+            need(reviewer in ("standalone","single-shot","hermes"),"unsupported reviewer")
+            if reviewer=="hermes":
                 need("native_hermes_root" in cfg and selection=="gateway",
                      "hermes reviewer requires native_hermes_root and gateway model")
-            args+=["--reviewer",cfg["reviewer"]]
+            args+=["--reviewer",reviewer]
+        # The standalone reviewer runs its own tool loop, and --follow-openviking only resolves a
+        # model for a single-shot call. Refuse that pairing here instead of letting the learner
+        # start and then quietly lose its review gate.
+        need(not (selection=="follow-openviking" and reviewer=="standalone"),
+             "follow-openviking needs reviewer single-shot; standalone needs its own model route")
         if "update_mode" in cfg:
             need(cfg["update_mode"] in ("rewrite","append"),"unsupported update_mode")
             args+=["--update-mode",cfg["update_mode"]]
@@ -62,6 +69,10 @@ def command(root,cfg):
             args+=["--promote-by-usage"]
         elif "promote_by_usage" in cfg:
             need(type(cfg["promote_by_usage"]) is bool,"promote_by_usage must be a boolean")
+        if cfg.get("publish_drafts") is True:
+            args+=["--publish-drafts"]
+        elif "publish_drafts" in cfg:
+            need(type(cfg["publish_drafts"]) is bool,"publish_drafts must be a boolean")
         interval=cfg.get("interval")
         if interval is not None:
             need(type(interval) is int and interval>=120,"interval must be at least 120 seconds")

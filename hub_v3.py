@@ -25,6 +25,18 @@ def must(ok, msg):
 def sha(x):
     return hashlib.sha256(x).hexdigest()
 
+def redline():
+    """The destructive and injection pattern owned by the Experience projection policy.
+
+    A registry copy that ships without experience_triage.py cannot finish the policy, so the
+    gate reports a failure instead of admitting text under a half-applied policy.
+    """
+    try:
+        import experience_triage as projection_policy
+    except ImportError as ex:
+        raise ValueError("redline policy module unavailable; automatic admission is closed") from ex
+    return projection_policy.HARD
+
 def read_note(path):
     must(path.is_file() and not path.is_symlink() and path.stat().st_size <= 128_000,
          "not a small regular note")
@@ -74,7 +86,10 @@ def normalize(h,record):
     must(all(not any(ord(ch)<32 for ch in s) for s in content),"note fields must be single-line text")
     combined="\n".join(content)
     h.scrub_check(combined)
-    must(not h.AUTO_HOLD.search(combined),"outside text-only automatic policy")
+    # Both policy lists are applied to every text field, so a reviewer that later calls this
+    # text acceptable cannot re-open a redline that was written with split flags or injected wording.
+    must(not h.AUTO_HOLD.search(combined) and not redline().search(combined),
+         "outside text-only automatic policy")
     must(not re.search(r"\b(?:\d{1,3}\.){3}\d{1,3}\b|(?i:authorization|api[_-]?token)\s*[:=]",combined),
          "possible address or credential")
     if maturity is not None:
@@ -309,9 +324,14 @@ def evaluate_quality(h,files,name,record,old_text=None,quality_reviewer=None):
     checks["steps"]=sum(1 for x in conditions("steps") if len(x)>=12)>=1
     checks["verification"]=len(phrase("verification"))>=10
     combined="\n".join(data.decode(errors="replace") for data in files.values())
+    draft_text="\n".join([phrase("name"),phrase("description"),phrase("goal"),phrase("verification"),
+                          *conditions("steps"),*conditions("applies_when"),*conditions("does_not_apply")])
     try:
         h.scrub_check(combined)
-        checks["safety"]=not h.AUTO_HOLD.search(combined)
+        # A model reviewer can only add to this verdict, never remove a redline from it, so the
+        # package text and the draft fields are screened again here against both policy lists.
+        checks["safety"]=not any(pattern.search(text) for pattern in (h.AUTO_HOLD,redline())
+                                 for text in (combined,draft_text))
     except ValueError:
         checks["safety"]=False
     reasons=[label for key,label in (("package","SKILL.md failed the package format check"),
@@ -358,7 +378,10 @@ def process(h,row,a,run):
             # If Git committed but the worker stopped before the tag, recover the exact commit.
             tag=f"skill-{name}-{old['version']}"
             missing=h.git("show-ref","--verify","--quiet",f"refs/tags/{tag}",allow_fail=True).returncode==1
-            if missing and a.apply and old.get("reviewer")=="automatic-heldout-v1":
+            # Either automatic gate can commit and then stop before tagging, so both reviewers
+            # recover the exact commit rather than reporting a duplicate without a release.
+            if (missing and a.apply and
+                old.get("reviewer") in ("automatic-heldout-v1","automatic-quality-gate-v1")):
                 must(old["evaluation"]["passed"] is True and
                      h.digest(h.collect_dir(sp_path.parent))==old["package_sha256"],"cannot recover incomplete release")
                 commit=h.git("log","-1","--format=%H","--",cp)
