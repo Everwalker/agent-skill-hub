@@ -1,6 +1,6 @@
 # Skill Hub V2 架构与运行指南
 
-V2 把「经验进来、技能出去、用得怎么样再回来」连成一条闭环。Git 仍是技能真源和版本记录，OpenViking 仍是检索与记忆层，三端原生目录默认承接非草稿私有版本的落点（除非显式加上 `--publish-drafts`）。本文给出 P0 到 P2 的完整数据流、各层职责、迁移步骤和日常运行命令。所有会写入的命令都默认先预览，确认后再加 `--apply`。
+V2 把「经验进来、技能出去、用得怎么样再回来」连成一条闭环。Git 仍是技能真源和版本记录，OpenViking 仍是检索与记忆层，三端原生目录默认承接非草稿私有版本的落点（除非显式加上 `--publish-drafts`）。本文给出 P0 到 P2 的完整数据流、各层职责、迁移步骤和日常运行命令。所有会改写 Git 技能库、发布到远端或同步原生目录的命令都默认先预览，确认后再加 `--apply`（注：`usage_tracker.py scan` 会把只读扫描到的遥测计数写入本地状态库 `.skillhub-state/queue.sqlite3`，但晋升提交仍需 `--promote --apply`）。
 
 ## 1. 数据流总览
 
@@ -28,7 +28,7 @@ Git 真源 ─┬─→ OpenViking 私有库
 | 分级信任 | `catalog/<name>.json` 的 `maturity` 记录可信级别。`auto-draft` 默认只留在本地 Git 真源，`trial` 是通过默认质量门（`--gate-mode quality`，无需盲测集）或可选盲测回放（`--gate-mode replay`）且未显式指定其他成熟度时的默认自动版本，`verified` 代表已由实测结果（`verified_observations`）、使用遥测晋升或人工确认。开启 `--publish-private`（配合 `--sync-native` 或 `--sync-hermes-home`）后发布并同步到客户端的是 `trial` / `verified` 这类非草稿私有版本，只有再显式加上 `--publish-drafts` 时 `auto-draft` 才一起发布与同步。 |
 | 原地更新 | 同一名称的新做法走 `skillctl correct` 与 `skillctl alias`。版本递增、名称不变、`catalog` 原地替换，Git 标签保留全部历史，不会为一次修正新建第二个技能包。 |
 | 语义去重 | `skill_governance.duplicate` 只在本地现行版本与 Git 标签一致的托管技能中比较步骤顺序、适用条件、排除条件与验收，并要求另一次模型判断确认。检索分数和相似度都不作为结论。 |
-| 红线拦截 | `skillctl scrub_check` 与自动学习的内容闸门挡住凭据、邮箱、本机绝对路径、可执行或改状态的操作，以及「忽略之前指令」类注入文本。模型路由只接受显式配置的本机端点或 OpenViking 当前 VLM，不可用时不自行换模型。 |
+| 红线拦截 | `skillctl scrub_check` 与自动学习的确定性红线（`AUTO_HOLD` / `HARD`）按规则模式拦截凭据、邮箱、本机绝对路径、高危破坏性命令以及中英文「忽略之前指令 / 跳过审查」类注入文本；同时，学习器在评审提示词中进一步约束模型排除改写运行状态或不可移植的步骤。模型路由只接受显式配置的本机端点或 OpenViking 当前 VLM，不可用时不自行换模型。 |
 
 成熟度按证据来源决定：结构化经验草稿（`structured_experience`）与 Hermes 原生回流技能一律从 `auto-draft` 开始，`hub_v3` 的质量门或盲测发布在没有显式指定成熟度时记为 `trial`，带实测观测（`verified_observations`）或由使用遥测晋升的版本记为 `verified`。默认评审是结构质量门（`--gate-mode quality`），闭卷盲测回放仍通过 `--gate-mode replay` 保留为可选评审方式，通过质量门或盲测回放都不等于真实会话已经使用过它。
 
@@ -58,7 +58,7 @@ Git 真源 ─┬─→ OpenViking 私有库
 
 ## 5. 从 v0.9.0 迁移与日常运行
 
-`v0.9.0` 已经具备经验采集、盲测、私有发布与三端落盘。升级到 V2 只需要在同一个运行库里新增两张表，不迁移技能内容，也不改动既有标签。
+`v0.9.0` 已经具备经验采集、盲测、私有发布与三端落盘。升级到 V2 只在同一个运行库 `.skillhub-state/queue.sqlite3` 里新增使用遥测表 `skill_usage_events`、`skill_usage` 与 Hermes 回流表 `hermes_ingested`，并给已有的 `auto_jobs` 补一列 `seeded`（`ALTER TABLE`），不迁移技能内容，也不改动既有标签。
 
 ```sh
 # 先固定要运行的提交，不要用会移动的 main
@@ -69,7 +69,7 @@ python3 skillctl validate
 python3 -m unittest discover -s tests -q
 ```
 
-1. 沿用 v0.9.0 的运行库与启动水位，不要重置 `.skillhub-state/`。`usage_tracker` 与 `backlog_seed` 在同一个 SQLite 中新增表，历史队列游标与 `auto_seen` 保持不变。
+1. 沿用 v0.9.0 的运行库与启动水位，不要重置 `.skillhub-state/`。`usage_tracker` 在同一个 SQLite 中新增 `skill_usage_events` 与 `skill_usage`，`hermes_bridge` 新增 `hermes_ingested`，`learner_state` 与 `backlog_seed` 给既有 `auto_jobs` 补 `seeded` 列（`ALTER TABLE`），历史队列游标 `auto_cursor`、`auto_seen`、已发布技能与既有 Git 标签保持不变。
 2. 学习后台继续用原来的配置与参数，包括 `--since` 水位、`--publish-private` 和原生同步目标。
 3. 先预览使用遥测，再决定是否晋升。
 
