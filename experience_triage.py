@@ -95,7 +95,9 @@ def project(raw,scrub_check):
     return Projection(tuple(selected),sanitized=(path_only or out!=raw))
 
 def has_observation(line):
-    return bool(MARKER.search(line) and not NEGATIVE.search(line))
+    # A planned or unverified run still prints an observation marker, so the wording around the
+    # count decides whether a result was actually recorded.
+    return bool(MARKER.search(line) and not NEGATIVE.search(line) and not HYPOTHETICAL.search(line))
 
 def hypothetical(line):
     """True when a line states an intention or estimate instead of a recorded outcome."""

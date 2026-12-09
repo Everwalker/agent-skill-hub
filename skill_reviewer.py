@@ -9,6 +9,8 @@ import json
 import ipaddress
 import os
 import re
+import sqlite3
+from contextlib import closing
 import urllib.parse
 import urllib.request
 
@@ -57,19 +59,39 @@ class Catalog:
     all_existing keeps every managed name the projection declared, including the skills
     omitted from the copied pages, so an omitted skill still cannot be created over or
     rewritten without being read first.
+
+    aliases maps a reserved alternate name onto the canonical private release it stands for,
+    so a proposal written under the alias is judged against the canonical skill.
     """
 
-    def __init__(self, descriptions, pages, scrub_check, all_existing=None):
+    def __init__(self, descriptions, pages, scrub_check, all_existing=None, aliases=None):
         self.descriptions = descriptions
         self.pages = pages
         self.scrub_check = scrub_check
         self.all_existing = set(descriptions) if all_existing is None else set(all_existing)
+        self.aliases = dict(aliases or {})
 
     def names(self):
         return dict(self.descriptions)
 
     def read(self, name):
         return self.pages.get(name)
+
+def read_aliases(h):
+    """Reserved learned-name aliases from the queue database, read without touching the writer."""
+    path = h.ROOT / ".skillhub-state" / "queue.sqlite3"
+    if not (path.is_file() and not path.is_symlink()):
+        return {}
+    aliases = {}
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)) as c:
+            for alias, canonical in c.execute("SELECT alias, canonical FROM skill_alias"):
+                if safe_name(alias) and safe_name(canonical) and alias != canonical:
+                    aliases[alias] = canonical
+    except sqlite3.OperationalError:
+        # The table only appears with the first reserved alias.
+        pass
+    return aliases
 
 def read_catalog(h, existing):
     """Copy only exact known, bounded managed text, never project files or raw files."""
@@ -102,9 +124,9 @@ def read_catalog(h, existing):
         descriptions[name] = _description
         if len(descriptions) >= MAX_CATALOG:
             break
-    return Catalog(descriptions, pages, h.scrub_check, existing)
+    return Catalog(descriptions, pages, h.scrub_check, existing, read_aliases(h))
 
-def propose(args, catalog, viewed, evidence, catalog_reader, all_existing):
+def propose(args, catalog, viewed, evidence, catalog_reader, all_existing, aliases=None):
     """Validate one proposal. The optional action is advisory, the envelope stays the triage contract."""
     required = ("route", "reason", "evidence_lines", "procedure")
     if set(args) - {*required, "action"} or not set(required) <= set(args):
@@ -120,11 +142,16 @@ def propose(args, catalog, viewed, evidence, catalog_reader, all_existing):
     if procedure is not None:
         if not isinstance(procedure, dict) or not safe_name(procedure.get("name")):
             raise ValueError("nonportable proposal name")
-        if procedure["name"] in all_existing and procedure["name"] not in viewed:
+        # A reserved alias names an existing canonical release, so the read gate and the
+        # create/patch boundaries are judged against the skill the proposal would actually change.
+        resolved = (aliases or {}).get(procedure["name"], procedure["name"])
+        if resolved in all_existing and resolved not in viewed:
             raise ValueError("read the existing skill before proposing a change")
-    if action == "patch" and (procedure is None or procedure["name"] not in catalog):
+    else:
+        resolved = None
+    if action == "patch" and (procedure is None or resolved not in catalog):
         raise ValueError("patch needs a skill already in the catalog")
-    if action == "create" and (procedure is None or procedure["name"] in all_existing):
+    if action == "create" and (procedure is None or resolved in all_existing):
         raise ValueError("create needs a name outside the catalog")
     if action == "ask_scope" and route != "needs_evidence":
         raise ValueError("ask_scope needs the needs_evidence route")
@@ -145,6 +172,7 @@ def run_tool_loop(completion_fn, projected, catalog_reader, max_iters=6):
     evidence = projected.get("experience_lines") or []
     viewed, submitted = set(), {}
     all_existing = set(catalog_reader.all_existing)
+    aliases = dict(catalog_reader.aliases)
     tools = [proto.TOOLS[name] for name in TOOL_ORDER]
 
     def execute(call, viewed_before_turn):
@@ -166,7 +194,7 @@ def run_tool_loop(completion_fn, projected, catalog_reader, max_iters=6):
                 if submitted:
                     raise ValueError("proposal already submitted")
                 submitted["verdict"] = propose(arguments, catalog, viewed_before_turn, evidence,
-                                               catalog_reader, all_existing)
+                                               catalog_reader, all_existing, aliases)
                 return {"ok": True, "status": "proposal_only"}
             raise ValueError("unadvertised review tool")
         except (ValueError, TypeError, KeyError) as exc:
