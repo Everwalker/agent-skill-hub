@@ -133,17 +133,28 @@ def verify_codex_trace(root,trace_path,skill,answer,*,installed=None):
             "host":"codex","skill_read_observed":read,"local_tool_observed":tool,
             "structured_answer_matched":exact,"turn_completed":completed}
 
-def verify_hermes_trace(root,trace_path,skill,answer,*,installed=None):
+def verify_hermes_trace(root,trace_path,skill,answer,*,installed=None,artifact_checks=()):
     require(re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*",skill),"invalid skill")
     p=within(root,trace_path)
     pending={}
     skill_read=artifact_read=completed=exact=False
+    session_ids=set()
+    ends=0
+    started=False
     for line in p.read_text().splitlines():
         try:
             event=json.loads(line)
         except ValueError:
             continue
         kind=event.get("type")
+        if installed is not None:
+            sid=event.get("session_id")
+            if isinstance(sid,str) and sid:
+                session_ids.add(sid)
+            if kind=="system" and event.get("subtype")=="init":
+                started=True
+            if not started or (ends and kind!="result"):
+                continue
         if kind=="tool_use":
             pending[event.get("tool_call_id")]=(event.get("name"),event.get("input") or {})
         elif kind=="tool_result" and event.get("is_error") is False:
@@ -171,18 +182,52 @@ def verify_hermes_trace(root,trace_path,skill,answer,*,installed=None):
                     pass
             if name=="read_file" and event.get("name")==name and skill_read:
                 try:
-                    source=Path(args["path"]).resolve().relative_to(root.resolve())
+                    source=Path(args["path"])
+                    if not source.is_absolute():
+                        source=root/source
+                    source=source.resolve().relative_to(root.resolve())
                     within(root,str(source))
-                    artifact_read=True
+                    if installed is None or str(source) in {c["file"] for c in artifact_checks}:
+                        artifact_read=True
+                except (KeyError,OSError,TypeError,ValueError):
+                    pass
+            if installed is not None and name=="terminal" and event.get("name")==name and skill_read:
+                # A successful digest command with the independently expected file hash is a
+                # concrete task step; a blocked call or arbitrary exit-zero command isn't.
+                try:
+                    observed=json.loads(event["output"])
+                    cmd=args["command"]
+                    raw=observed["output"]
+                    import usage_tracker as u
+                    parts=u._shell_segments(cmd)
+                    eligible={c["expected"]:within(root,c["file"]) for c in artifact_checks
+                              if c.get("kind")=="sha256"}
+                    if observed.get("exit_code")==0 and not observed.get("error") and parts:
+                        for group in parts:
+                            for segment in group:
+                                words=shlex.split(segment,comments=True)
+                                if not words or Path(words[0]).name not in ("shasum","sha256sum"):
+                                    continue
+                                for digest,file in eligible.items():
+                                    # Relative paths are only allowed when the command positively
+                                    # anchors the working directory, not an unrelated same-named file.
+                                    anchored=any(
+                                        shlex.split(x,comments=True)==["cd",str(file.parent)]
+                                        for x in parts[0])
+                                    if (str(file) in words[1:] or (anchored and file.name in words[1:])) and re.search(
+                                            r"(?m)^"+re.escape(digest)+r"\s+[ *]?"+re.escape(file.name)+r"$",raw):
+                                        artifact_read=True
                 except (KeyError,OSError,TypeError,ValueError):
                     pass
         elif kind=="result":
+            ends+=1
             completed=event.get("exit_code")==0
             try:
                 value=json.loads(event.get("text",""))
                 exact=isinstance(value,dict) and value==answer and all(type(value[k]) is type(v) for k,v in answer.items())
             except (TypeError,ValueError):
                 exact=False
+    completed=completed and (installed is None or (started and ends==1 and len(session_ids)==1))
     return {"passed":bool(completed and skill_read and artifact_read and exact),
             "host":"hermes","skill_read_observed":skill_read,"local_tool_observed":artifact_read,
             "structured_answer_matched":exact,"turn_completed":completed}

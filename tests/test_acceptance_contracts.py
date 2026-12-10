@@ -48,6 +48,33 @@ class AcceptanceTests(unittest.TestCase):
         write(valid)
         self.assertFalse(checks.verify_codex_trace(self.root,trace.name,skill,dict(expected,ready="20"))["passed"])
 
+    def test_hermes_exact_native_version_and_digest_step(self):
+        self.root=self.root.resolve()
+        skill=self.root/"native/learned-kite/SKILL.md"; skill.parent.mkdir(parents=True)
+        skill.write_text("specific native release")
+        document=self.root/"rows.csv"
+        digest=hashlib.sha256(document.read_bytes()).hexdigest()
+        evidence=[{"kind":"sha256","file":"rows.csv","expected":digest}]
+        oracle={"ready":20}
+        view={"success":True,"name":"learned-kite","skill_dir":str(skill.parent),"content":skill.read_text()}
+        def report(output,failed):
+            rows=[
+              {"type":"system","subtype":"init","session_id":"fixture"},
+              {"type":"tool_use","name":"skill_view","input":{"name":"learned-kite"},"tool_call_id":"view"},
+              {"type":"tool_result","name":"skill_view","output":json.dumps(view),"is_error":False,"tool_call_id":"view"},
+              {"type":"tool_use","name":"terminal","input":{"command":f"cd {self.root} && shasum -a 256 rows.csv"},"tool_call_id":"check"},
+              {"type":"tool_result","name":"terminal","output":json.dumps(output),"is_error":failed,"tool_call_id":"check"},
+              {"type":"result","session_id":"fixture","exit_code":0,"text":json.dumps(oracle)}]
+            (self.root/"hermes.jsonl").write_text("\n".join(map(json.dumps,rows)))
+            return checks.verify_hermes_trace(self.root,"hermes.jsonl","learned-kite",oracle,
+                       installed=skill,artifact_checks=evidence)["passed"]
+        digested={"output":f"{digest}  rows.csv","exit_code":0,"error":None}
+        self.assertTrue(report(digested,False))
+        self.assertFalse(report(digested,True))
+        self.assertFalse(report(dict(digested,output="a count alone"),False))
+        view["content"]="another release"
+        self.assertFalse(report(digested,False))
+
     def test_declarative_run_targets_require_private_release(self):
         cfg={"version":1,"workflow":"automatic","since":"2030-01-01T00:00:00Z",
              "model":{"type":"gateway","socket":"/tmp/test.sock"},

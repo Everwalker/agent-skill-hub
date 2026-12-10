@@ -26,7 +26,7 @@ def target(h,home,host):
     q.must(not marker.is_symlink() and stat.S_ISREG(mode.st_mode) and mode.st_uid==os.getuid()
            and not mode.st_mode & 0o077 and mode.st_size<=128,"missing protected pilot marker")
     q.must(h.read_json(marker)=={"host":host,"version":1},"pilot marker does not bind this native host")
-    return home/h.TARGETS[host]
+    return home/(".agents/skills" if host=="antigravity" else h.TARGETS[host])
 
 @contextmanager
 def ledger(h):
@@ -112,10 +112,11 @@ def withdraw(h,root,name,tag,digest):
 def outcome(h,home,host,name,tag,fixture,contract):
     """Verify the exact installed version and an independently approved fixture/trace."""
     root=target(h,home,host)
-    q.must(host in ("codex","hermes"),"native outcome adapter unavailable for this host")
+    q.must(host in HOSTS,"native outcome adapter unavailable for this host")
     name=h.skill_name(name)
     c=json.loads(checks.within(fixture,contract).read_bytes())
-    q.must(isinstance(c,dict) and set(c)=={"tag","skill","package_sha256","checks","trace","expected"}
+    q.must(isinstance(c,dict) and set(c)==({"tag","skill","package_sha256","checks","trace","expected"} |
+                        ({"conversation","input","result"} if host=="antigravity" else set()))
            and c["tag"]==tag and c["skill"]==name and isinstance(c["checks"],list)
            and 1<=len(c["checks"])<=16 and isinstance(c["expected"],dict) and bool(c["expected"]),
            "invalid approved outcome contract")
@@ -125,8 +126,16 @@ def outcome(h,home,host,name,tag,fixture,contract):
                        (key(root),name,tag)).fetchone()
         q.must(row and row[1]=="installed" and c["package_sha256"]==row[0],"outcome not bound to an active trial")
         verify_installed(h,root,name,tag,row[0])
-        verify=checks.verify_codex_trace if host=="codex" else checks.verify_hermes_trace
-        result=verify(fixture,c["trace"],name,c["expected"],installed=root/name/"SKILL.md")
+        installed=root/name/"SKILL.md"
+        if host=="antigravity":
+            import antigravity_trial_receipt
+            result=antigravity_trial_receipt.verify(fixture,c["trace"],installed,c["expected"],
+                                                    c["conversation"],tag,c["input"],c["result"])
+        elif host=="codex":
+            result=checks.verify_codex_trace(fixture,c["trace"],name,c["expected"],installed=installed)
+        else:
+            result=checks.verify_hermes_trace(fixture,c["trace"],name,c["expected"],installed=installed,
+                                              artifact_checks=tuple(c["checks"]))
         validation_error=False
         try:
             evidence=[checks.verify_artifact(fixture,x) for x in c["checks"]]
