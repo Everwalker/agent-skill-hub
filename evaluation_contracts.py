@@ -10,6 +10,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shlex
 
 MAX_BYTES=2*1024*1024
 
@@ -63,13 +64,15 @@ def verify_artifact(root,check):
         raise ValueError("unsupported deterministic verifier")
     return {"passed":True,"verifier":check["kind"],"sha256":hashlib.sha256(p.read_bytes()).hexdigest()}
 
-def verify_codex_trace(root,trace_path,skill,answer):
+def verify_codex_trace(root,trace_path,skill,answer,*,installed=None):
     """Validate an isolated Codex exec JSON trace, not exported regular chat history."""
     require(re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*",skill),"invalid skill")
     p=within(root,trace_path)
+    body=installed.read_text().strip() if installed is not None else None
     read=False
     tool=False
     started=completed=False
+    start_count=end_count=0
     exact=False
     for raw in p.read_text().splitlines():
         try:
@@ -79,8 +82,12 @@ def verify_codex_trace(root,trace_path,skill,answer):
         typ=event.get("type")
         if typ=="thread.started":
             started=True
+            start_count+=1
         if typ=="turn.completed":
             completed=True
+            end_count+=1
+        if installed is not None and (not started or completed):
+            continue
         item=event.get("item") or {}
         if typ!="item.completed":
             continue
@@ -88,12 +95,30 @@ def verify_codex_trace(root,trace_path,skill,answer):
         if kind=="mcp_tool_call" and item.get("status")=="completed" and not item.get("error"):
             requested=json.dumps(item.get("arguments",{}),ensure_ascii=False)
             # Support the OpenViking read tool and its namespaced provider equivalents.
-            if item.get("tool","").endswith("read") and "/"+skill+"/SKILL.md" in requested:
+            if installed is None and item.get("tool","").endswith("read") and "/"+skill+"/SKILL.md" in requested:
                 read=True
         elif kind=="command_execution" and item.get("exit_code")==0:
-            tool=True
+            if installed is None:
+                tool=True
+            else:
+                import usage_tracker as usage
+                cmd=item.get("command","")
+                output=item.get("aggregated_output","")
+                try:
+                    head=shlex.split(cmd)
+                except ValueError:
+                    head=[]
+                if len(head)==3 and head[0] in ("/bin/zsh","/bin/bash","/bin/sh") and head[1] in ("-lc","-c"):
+                    cmd=head[2]
+                exact_scope=re.compile(re.escape(str(installed.parent.parent))+"/("+re.escape(skill)+r")/SKILL\.md\Z")
+                if body and body in output and usage.shell_read_hits(cmd,{skill},exact_scope):
+                    read=True
+                elif read and str(installed) not in cmd:
+                    tool=True
         elif kind=="agent_message":
-            text=item.get("text","").strip()
+            if installed is not None and not (read and tool):
+                continue
+            text=(item.get("text") or "").strip()
             fence=chr(96)*3
             if text.startswith(fence) and text.endswith(fence) and "\n" in text:
                 text=text.split("\n",1)[1][:-3].strip()
@@ -103,11 +128,12 @@ def verify_codex_trace(root,trace_path,skill,answer):
                 continue
             exact=isinstance(out,dict) and set(out)==set(answer) and all(
                 type(out[k]) is type(answer[k]) and out[k]==answer[k] for k in answer)
+    completed=completed and (installed is None or (start_count,end_count)==(1,1))
     return {"passed":bool(started and completed and read and tool and exact),
             "host":"codex","skill_read_observed":read,"local_tool_observed":tool,
             "structured_answer_matched":exact,"turn_completed":completed}
 
-def verify_hermes_trace(root,trace_path,skill,answer):
+def verify_hermes_trace(root,trace_path,skill,answer,*,installed=None):
     require(re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*",skill),"invalid skill")
     p=within(root,trace_path)
     pending={}
@@ -122,18 +148,24 @@ def verify_hermes_trace(root,trace_path,skill,answer):
             pending[event.get("tool_call_id")]=(event.get("name"),event.get("input") or {})
         elif kind=="tool_result" and event.get("is_error") is False:
             name,args=pending.pop(event.get("tool_call_id"),(None,{}))
-            if name=="viking_read" and event.get("name")==name:
+            if installed is None and name=="viking_read" and event.get("name")==name:
                 if args.get("uri") and args["uri"].endswith("/"+skill+"/SKILL.md") and args.get("level")=="full":
                     skill_read=True
             if name=="skill_view" and event.get("name")==name and args.get("name")==skill and not args.get("file_path"):
                 try:
                     loaded=json.loads(event.get("output", ""))
-                    directory=Path(loaded["skill_dir"]).relative_to(root.resolve())
-                    skill_file=within(root,str(directory/"SKILL.md"))
+                    directory=Path(loaded["skill_dir"])
+                    if installed is None:
+                        skill_file=within(root,str(directory.relative_to(root.resolve())/"SKILL.md"))
+                    else:
+                        require(directory==installed.parent,"read came from another native directory")
+                        skill_file=installed
                     body=loaded["content"]
                     if (loaded.get("success") is True and loaded.get("name")==skill
-                            and skill_file.parent.name==skill and isinstance(body,str)
-                            and bool(body.strip()) and body.strip() in skill_file.read_text().strip()):
+                            and skill_file.parent.name==skill and isinstance(body,str) and bool(body.strip())
+                            and ((installed is None and body.strip() in skill_file.read_text().strip())
+                                 or (installed is not None and skill_file==installed
+                                     and body.strip()==skill_file.read_text().strip()))):
                         skill_read=True
                 except (KeyError,OSError,TypeError,ValueError):
                     pass

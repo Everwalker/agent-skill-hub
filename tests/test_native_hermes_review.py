@@ -68,7 +68,7 @@ class NativeRealLoopFixtureTest(unittest.TestCase):
                 self_test.assertEqual(set(body["tool_names"]),protocol.NAMES)
                 if not any(m["role"]=="tool" for m in body["messages"]):
                     return {"message":{"role":"assistant","content":None,"tool_calls":[{"id":"call_test_one",
-                        "type":"function","function":{"name":"skillhub_propose","arguments":json.dumps(FIXTURE)}}]}}
+                        "type":"function","function":{"name":"skillhub_propose","arguments":json.dumps(dict(FIXTURE,action="skip"))}}]}}
                 self_test.assertIn('"proposal_only"',body["messages"][-1]["content"])
                 return {"message":{"role":"assistant","content":"Review complete."}}
         self_test=self

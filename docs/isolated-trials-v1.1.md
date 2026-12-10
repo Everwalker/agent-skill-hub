@@ -1,0 +1,15 @@
+# v1.1.0 isolated trial operation
+
+The v1.0.0 Git tags, queue/cursor, opt-in replay, structured evidence, native Hermes ingestion, private OpenViking publication, and existing sync paths are retained. Both proposal engines use the same pre-acceptance schema and tool checks. The native fork remains optional. No model fallback is added. Production installs and publishing are not implied by upgrading source.
+
+## Activate only a dedicated native trial home
+
+An owner provisions a separate directory, mode 0700, not their normal account home; place a mode-0600 file `.skillhub-trial-home.json` in it, containing `{"host":"codex","version":1}` (or the selected host `hermes` / `antigravity`). The runtime config may opt into `"trial":{"host":"codex","home":"/absolute/path/to/separate-pilot-home"}`; do not combine with bulk draft publication. The host must be started in its isolated native context to see this folder. Keeping production settings outside the pilot is intentional.
+
+In this mode, an automatically proposed skill with cited completed observations still goes through the quality or replay gate; only the resulting tagged private trial can stage. Structured-only candidates and native-import drafts follow the existing local-only policy. Values proposed merely as plans or with unresolved scope do not stage. The pilot stages at most three active skills per target and requires an exact Git tag, package digest and owned native readback. It does not write them into OpenViking or into regular user libraries. A later cycle retries failed staging and leaves existing hand edits alone.
+
+## Keep install, loading and outcome separate
+
+`usage_tracker` retains passive load statistics. For automatic promotion the current trial version requires an independently checked outcome; old name-level load counts are telemetry only. The manual promotion command cannot bypass that gate for an isolated trial. An authorized fixture evaluator, not the learned skill, prepares the expected answers and its output checks. The `trial_rollout.py` command takes a dedicated home/host, skill/tag, fixture root and an approved JSON contract. The contract binds `skill`, `tag`, `package_sha256`, `trace`, `expected`, and `checks`. It verifies exact native skill readback, a subsequent successful task tool step, a completed run, and the substantive result independently. A complete, skill-backed run that fails the contract archives only its unchanged managed copy. Missing or mismatched trace evidence is not proof of a failed task and will not cause withdrawal. The outcome verifier is currently connected for Codex and Hermes. Antigravity trial distribution is supported, but its verified outcome input is not connected yet; it must not auto-promote. Never substitute a model self-report or a different version's trace.
+
+Do not enable production until native round trips have been observed and compared. Existing manual ops and rollback tags remain available; pure passive reads are evidence of visibility, not usage quality or permission to upgrade.

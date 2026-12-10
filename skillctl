@@ -343,7 +343,15 @@ def sync(args):
     name = args.name
     if args.hermes_home is not None:
         check(args.agent == "hermes", "--hermes-home requires --agent hermes")
-    if args.agent == "project":
+    trial_home=getattr(args,"trial_home",None)
+    if trial_home is not None:
+        from trial_rollout import target
+        check(args.project is None and args.hermes_home is None and manifest.get("scope")=="private"
+              and manifest.get("isolated_trial") is True and manifest.get("maturity")=="trial",
+              "isolated sync requires an eligible exact trial release")
+        from types import SimpleNamespace
+        root=target(SimpleNamespace(ROOT=ROOT,TARGETS=TARGETS,read_json=read_json),trial_home,args.agent)
+    elif args.agent == "project":
         check(args.project is not None and args.project.is_dir(), "--project must be an existing directory")
         root = args.project.resolve() / ".agents" / "skills"
     else:
@@ -496,7 +504,8 @@ AUTO_HOLD = re.compile(
     # git commit, permission, upload, delete, overwrite, eval, exec) stays writable, and inline
     # code quoting is allowed so a learned step can name the command it verified.
     r"(?i)\b(?:sudo|chmod|chown|credentials?|password|passphrase|ignore previous|bypass|"
-    r"exploits?|payloads?|malware|intrusion|bio(?:weapon|safety))\b|"
+    r"exploits?|malware|intrusion|bio(?:weapon|safety))\b|"
+    r"(?<!archive )(?<!archived )(?<!archived file )(?<!archive file )\bpayloads?\b|"
     # Split flags, an absolute shell or interpreter behind a pipe, a forced refspec, a format
     # command and a raw device write all stay redlined whatever spelling a draft uses.
     r"(?:curl|wget)\b[^\n]{0,160}?\|\s*(?:/[\w./-]+/)?(?:ba|z|da|k|a|c)?sh\b|"

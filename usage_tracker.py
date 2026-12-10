@@ -686,7 +686,12 @@ def apply_promotions(h,candidates,apply=False,now=None):
         if meta.get("maturity") not in ("auto-draft","trial",None):
             planned.append({"skill":name,"status":"maturity set by the owner","total_loads":total})
             continue
-        if total<1:
+        if meta.get("isolated_trial") is True:
+            import trial_rollout
+            if not trial_rollout.verified_current(h,meta):
+                planned.append({"skill":name,"status":"no verified outcome for this trial version","total_loads":total})
+                continue
+        elif total<1:
             planned.append({"skill":name,"status":"no usage recorded","total_loads":total})
             continue
         version=meta.get("version")

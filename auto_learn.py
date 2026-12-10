@@ -176,7 +176,8 @@ def process(h,api,uri,ts,chooser,bench,review,a,event_id=None):
                          result="verified" if route=="candidate" else "unverified",
                          # A structured Experience stays a draft until an observed outcome backs it;
                          # an observed measurement or an owner-confirmed correction is verified.
-                         _maturity="auto-draft" if reason=="structured_experience" else "verified")
+                         _maturity=("auto-draft" if reason=="structured_experience" else
+                                    "trial" if route=="candidate" and getattr(a,"trial_home",None) else "verified"))
                 for field in ("applies_when","does_not_apply"):
                     if isinstance(rec[field],str):rec[field]=[rec[field]]
                 rec=q.normalize(h,rec)
@@ -319,6 +320,8 @@ def publish_managed(h,publisher,hermes_home=None,clients=(),include_drafts=False
         # An unpromoted auto-draft stays local in Git until usage or an owner promotes it; an
         # explicit --publish-drafts run opts that maturity level in. Older releases without a
         # maturity marker keep publishing as before.
+        if m.get("isolated_trial") is True and m.get("maturity")=="trial":
+            continue
         if not include_drafts and m.get("maturity")=="auto-draft":
             continue
         # Metrics and canary Git tags are never eligible through this automatic learner.
@@ -429,6 +432,8 @@ def main():
                    help="triage reviewer: standalone tool loop, single-shot JSON, or detached Hermes")
     p.add_argument("--ingest-hermes-home",type=Path,
                    help="also ingest new/updated native Hermes skills from this profile into Git/OpenViking/clients")
+    p.add_argument("--trial-home",type=Path,help="one explicitly marked isolated native pilot home")
+    p.add_argument("--trial-host",choices=("codex","antigravity","hermes"))
     p.add_argument("--scan-usage",action="store_true",
                    help="scan Codex/Hermes/Antigravity session logs for passive skill usage telemetry")
     p.add_argument("--promote-by-usage",action="store_true",
@@ -438,6 +443,11 @@ def main():
         print(json.dumps(ls.summary(h) if a.queue_status else ls.revive(h,a.retry_job),ensure_ascii=False))
         return
     q.must(a.since,"--since is required for automatic learning")
+    q.must(bool(a.trial_home)==bool(a.trial_host),"specify both isolated trial options")
+    if a.trial_home:
+        import trial_rollout
+        trial_rollout.target(h,a.trial_home,a.trial_host)
+        q.must(not a.publish_drafts,"bulk draft publishing is incompatible with isolated trials")
     q.must(a.interval is None or a.interval>=120,"minimum interval is 120 seconds")
     if a.model_gateway_socket:
         q.must(not any((a.follow_openviking,a.endpoint,a.model,a.ov_python,a.ov_account)),
@@ -530,6 +540,8 @@ def main():
                 except (ValueError,KeyError,TypeError):
                     state=ls.retry(h,event_id,"invalid_input",ls.FORMAT_LIMIT)
                     results.append({"status":state,"reason":"input or model output rejected"})
+            if a.trial_home and a.only is None:
+                results.extend(trial_rollout.stage(h,a.trial_home,a.trial_host))
             if publisher:
                 results.extend(publish_managed(h,publisher,a.sync_hermes_home,a.sync_native,
                                                a.publish_drafts))
@@ -547,8 +559,15 @@ def main():
                 if scanned.get("new_events"):
                     results.append({"job":"usage-scan","new_events":scanned["new_events"]})
                 if a.promote_by_usage:
-                    life=usage_tracker.evaluate_lifecycle(h)
-                    promoted=usage_tracker.apply_promotions(h,life["promote_candidates"],apply=True)
+                    import trial_rollout
+                    # Old name-level loads remain telemetry; this path uses only a completed
+                    # outcome for the exact current package, not a historical read threshold.
+                    verified=trial_rollout.confirmed(h,[
+                        {"skill":name,"version":meta["version"]}
+                        for name,meta in usage_tracker.managed_meta(h).items()
+                        if meta.get("isolated_trial") is True and meta.get("maturity")=="trial"
+                    ])
+                    promoted=usage_tracker.apply_promotions(h,verified,apply=True)
                     results.extend(dict(row,job="usage-promote") for row in promoted.get("promotions",[]))
         except (ValueError,OSError,KeyError,q.Offline,subprocess.SubprocessError):
             results.append({"status":"cycle unavailable; will retry"})

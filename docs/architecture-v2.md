@@ -1,6 +1,6 @@
 # Skill Hub V2 架构与运行指南
 
-V2 把「经验进来、技能出去、用得怎么样再回来」连成一条闭环。Git 仍是技能真源和版本记录，OpenViking 仍是检索与记忆层，三端原生目录默认承接非草稿私有版本的落点（除非显式加上 `--publish-drafts`）。本文给出 P0 到 P2 的完整数据流、各层职责、迁移步骤和日常运行命令。手工运维与单次写入命令（如 `skillctl sync/publish/ov-release/ov-retire`、`hermes_bridge.py`、`skillctl hermes-ingest`、`backlog_seed.py` 以及 `usage_tracker.py scan --promote`）默认先预览，确认后再加 `--apply`；其中 `usage_tracker.py scan` 会把只读扫描到的遥测计数写入本地状态库 `.skillhub-state/queue.sqlite3`（晋升提交仍需 `--promote --apply`），`hermes_bridge.py` / `skillctl hermes-ingest` 在不加 `--apply` 预览时仅不写 Git 技能、发布与原生同步，但其查库步骤可能初始化空的 `.skillhub-state/queue.sqlite3` 结构（`q` / `hermes_ingested` 表，0 条吸收记录）。自动学习主程序 `auto_learn.py` 则按传入开关（如 `--publish-private`、`--ingest-hermes-home`、`--promote-by-usage`）直接执行本地 Git 写入、发布或晋升，不接受 `--apply` 参数。
+V2 把「经验进来、技能出去、用得怎么样再回来」连成一条闭环。Git 仍是技能真源和版本记录，OpenViking 仍是检索与记忆层，三端原生目录承接普通非草稿私有版本；v1.1.0 隔离试用版本只下发到指定试用端（普通草稿仍需显式 `--publish-drafts`）。本文给出 P0 到 P2 的完整数据流、各层职责、迁移步骤和日常运行命令。手工运维与单次写入命令（如 `skillctl sync/publish/ov-release/ov-retire`、`hermes_bridge.py`、`skillctl hermes-ingest`、`backlog_seed.py` 以及 `usage_tracker.py scan --promote`）默认先预览，确认后再加 `--apply`；其中 `usage_tracker.py scan` 会把只读扫描到的遥测计数写入本地状态库 `.skillhub-state/queue.sqlite3`（晋升提交仍需 `--promote --apply`），`hermes_bridge.py` / `skillctl hermes-ingest` 在不加 `--apply` 预览时仅不写 Git 技能、发布与原生同步，但其查库步骤可能初始化空的 `.skillhub-state/queue.sqlite3` 结构（`q` / `hermes_ingested` 表，0 条吸收记录）。自动学习主程序 `auto_learn.py` 则按传入开关（如 `--publish-private`、`--ingest-hermes-home`、`--promote-by-usage`）直接执行本地 Git 写入、发布或晋升，不接受 `--apply` 参数。
 
 ## 1. 数据流总览
 
@@ -47,7 +47,7 @@ Git 真源 ─┬─→ OpenViking 私有库
 
 - 符号链接目录与文件不跟随，超过 16 MB 的文件和超长行直接跳过，坏行跳过且不中断整次扫描。
 - `skill_usage_events(host, session_id, skill)` 用主键去重，同一会话同一技能只记一次，重复扫描不会虚增计数。`skill_usage` 汇总各端计数与最近使用时间。
-- 晋升条件是 `maturity` 为 `auto-draft`、`trial` 或从未标注，且观察到的加载次数不少于 `--min-loads`。晋升会提升补丁版本：重写 `SKILL.md` 为规范四行头（去掉 draft 标记），更新 `catalog/<name>.json`（新版本、`maturity: "verified"`、`promoted_by: "usage-tracker-v1"`、`usage_loads` 与新 `package_sha256`），catalog 与技能包同一提交，并新建 `skill-<name>-<新版本>` 标签。旧标签保持原样、仍是其发布内容的忠实记录，`skillctl validate`、`skill_governance` 与 learner 的标签核验在晋升后继续闭环。提交只发生在干净的 `main` 上。
+- 加载统计的候选条件仍为 `maturity` 是 `auto-draft`、`trial` 或从未标注，且加载次数不少于 `--min-loads`。v1.1.0 常驻自动晋升还需同版本的已验证试用结果；手动运维命令保持兼容。晋升会提升补丁版本：重写 `SKILL.md` 为规范四行头（去掉 draft 标记），更新 `catalog/<name>.json`（新版本、`maturity: "verified"`、`promoted_by: "usage-tracker-v1"`、`usage_loads` 与新 `package_sha256`），catalog 与技能包同一提交，并新建 `skill-<name>-<新版本>` 标签。旧标签保持原样、仍是其发布内容的忠实记录，`skillctl validate`、`skill_governance` 与 learner 的标签核验在晋升后继续闭环。提交只发生在干净的 `main` 上。
 - 过期只告警不删除。长期没有任何加载且登记时间超过 `--stale-days` 的技能进入 `stale_candidates`，由负责人复核后自行执行 `skillctl ov-retire`。
 
 ### 存量盘活 `backlog_seed.py`

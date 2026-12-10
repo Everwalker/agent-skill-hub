@@ -42,7 +42,9 @@ PRIVATE_LINE=re.compile(r"(?i)\b(confidential|customer data|customer name|creden
 # Privileged operation and exploitation wording still drops the line. Routine software
 # engineering verbs (install, remove, replace, patch, shell, git commit, permission) describe
 # ordinary work and must survive projection, including inside a fenced command.
-MUTATING=re.compile(r"(?i)\b(?:sudo|chmod|chown|bypass|exploits?|payloads?|malware|intrusion|"
+# Preserve a narrow analytics/backup phrase without weakening unrelated indicators.
+ARCHIVE_PAYLOAD=r"(?<!archive )(?<!archived )(?<!archived file )(?<!archive file )\bpayloads?\b"
+MUTATING=re.compile(r"(?i)\b(?:sudo|chmod|chown|bypass|exploits?|malware|intrusion|" + ARCHIVE_PAYLOAD + r"|"
                      r"privilege\w*|elevat(?:e|es|ed|ion)|authorization)\b|"
                      r"口令|密码|绕过|提权|漏洞利用|凭据")
 # A structured Experience states its own Situation/Approach/Steps, so redaction alone is enough
@@ -140,6 +142,23 @@ def hypothetical(line):
     return not has_observation(line) and bool(NEGATIVE.search(line) or HYPOTHETICAL.search(line)
                                              or MARKER_PREFIX.match(line))
 
+def validate_verdict(verdict,evidence_count):
+    if not isinstance(verdict,dict) or set(verdict)!={"route","reason","evidence_lines","procedure"}:
+        raise ValueError("invalid triage envelope")
+    route,reason,selected,procedure=(verdict[k] for k in ("route","reason","evidence_lines","procedure"))
+    if not isinstance(route,str) or route not in ROUTES or not isinstance(reason,str) or reason not in ROUTES[route]:
+        raise ValueError("invalid triage reason")
+    if (not isinstance(selected,list) or len(selected)>5 or
+        any(type(n) is not int or not 1<=n<=evidence_count for n in selected)):
+        raise ValueError("invalid evidence references")
+    if procedure is not None and (not isinstance(procedure,dict) or set(procedure)!=FIELDS or len(json.dumps(procedure))>20000):
+        raise ValueError("invalid triage procedure")
+    if route not in ("candidate","needs_evidence") and (procedure is not None or selected):
+        raise ValueError("non-candidate has procedure or evidence")
+    if route=='candidate' and procedure is None:
+        raise ValueError('missing candidate procedure')
+    return route,reason,selected,procedure
+
 def choose(curator,projection,catalog,owner_guidance=None):
     """Return (route, reason, proposed candidate) without evaluating or publishing.
 
@@ -156,18 +175,7 @@ def choose(curator,projection,catalog,owner_guidance=None):
     if owner_guidance:
         request["owner_scope_guidance_not_evidence"]=owner_guidance
     verdict=curator(request)
-    if not isinstance(verdict,dict) or set(verdict)!={"route","reason","evidence_lines","procedure"}:
-        raise ValueError("invalid triage envelope")
-    route,reason,selected,procedure=(verdict[k] for k in ("route","reason","evidence_lines","procedure"))
-    if not isinstance(route,str) or route not in ROUTES or not isinstance(reason,str) or reason not in ROUTES[route]:
-        raise ValueError("invalid triage reason")
-    if (not isinstance(selected,list) or len(selected)>5 or
-        any(type(n) is not int or not 1<=n<=len(projection.lines) for n in selected)):
-        raise ValueError("invalid evidence references")
-    if procedure is not None and (not isinstance(procedure,dict) or set(procedure)!=FIELDS or len(json.dumps(procedure))>20000):
-        raise ValueError("invalid triage procedure")
-    if route not in ("candidate","needs_evidence") and (procedure is not None or selected):
-        raise ValueError("non-candidate has procedure or evidence")
+    route,reason,selected,procedure=validate_verdict(verdict,len(projection.lines))
     if route=="candidate":
         if procedure is None:
             raise ValueError("missing candidate procedure")

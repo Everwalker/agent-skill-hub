@@ -20,7 +20,7 @@ def command(root,cfg):
     if mode=="automatic":
         need(set(cfg)<={"version","workflow","since","interval","model","targets","native_hermes_root",
                        "gate_mode","reviewer","update_mode","ingest_hermes_home","scan_usage",
-                       "promote_by_usage","publish_drafts"}
+                       "promote_by_usage","publish_drafts","trial"}
              and isinstance(cfg.get("since"),str),"invalid automatic workflow")
         model=cfg.get("model",{})
         targets=cfg.get("targets",[])
@@ -73,6 +73,12 @@ def command(root,cfg):
             args+=["--publish-drafts"]
         elif "publish_drafts" in cfg:
             need(type(cfg["publish_drafts"]) is bool,"publish_drafts must be a boolean")
+        if "trial" in cfg:
+            trial=cfg["trial"]
+            need(isinstance(trial,dict) and set(trial)=={"host","home"}
+                 and trial["host"] in ("codex","antigravity","hermes") and not cfg.get("publish_drafts"),
+                 "invalid isolated trial configuration")
+            args+=["--trial-host",trial["host"],"--trial-home",absolute(trial["home"])]
         interval=cfg.get("interval")
         if interval is not None:
             need(type(interval) is int and interval>=120,"interval must be at least 120 seconds")

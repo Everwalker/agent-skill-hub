@@ -70,7 +70,7 @@ def normalize(h,record):
     # contract but is not part of the required-field check.
     must(isinstance(record,dict) and set(record)<=(fields|{"_maturity"}),"invalid experience fields")
     maturity=record.get("_maturity")
-    must(maturity is None or maturity in ("verified","auto-draft"),"invalid maturity marker")
+    must(maturity is None or maturity in ("verified","auto-draft","trial"),"invalid maturity marker")
     r={k:record[k] for k in fields}
     h.skill_name(r["skill"])
     must(isinstance(r["id"],str) and h.ID.fullmatch(r["id"]),"invalid evidence ID")
@@ -422,7 +422,7 @@ def process(h,row,a,run):
         must(isinstance(correction,str) and r["scope"]=="private" and old,
              "invalid private correction")
         sg.managed(h,name,correction)
-    draft=render(h,r,None if correction is not None else prior,v,update_mode,maturity)
+    draft=render(h,r,None if correction is not None else prior,v,update_mode,maturity if maturity!="trial" else None)
     files={"SKILL.md":draft.encode()}
     h.check_package(files,name)
     if gate=="quality":
@@ -448,6 +448,8 @@ def process(h,row,a,run):
           "evidence":[*(old["evidence"] if old else []),eid],
           "evidence_hashes":[*(old.get("evidence_hashes",[]) if old else []),fp]}
     meta["maturity"]=maturity or "trial"
+    if maturity=="trial":
+        meta["isolated_trial"]=True
     meta["evaluation_level"]="L1"
     tag=f"skill-{name}-{v}"
     must(h.git("show-ref","--verify","--quiet",f"refs/tags/{tag}",allow_fail=True).returncode==1,"release tag collision")
