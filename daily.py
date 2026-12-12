@@ -72,6 +72,29 @@ def scoped(event,agent):
     raw=event.get("session_id") if agent=="codex" else event.get("conversationId")
     if not isinstance(raw,str) or not re.fullmatch(r"[\w.-]{8,160}",raw): return None
     cwd=event.get("cwd")
+    if "SKILLHUB_CAPTURE_ROOTS" in os.environ:
+        paths=event.get("workspacePaths",[])
+        if not isinstance(paths,list):
+            return None
+        if not paths and not event.get("project_root") and (
+            (agent=="antigravity" and event.get("workspacePaths")==[] and cwd=="")
+            or cwd==str(HOME)):
+            return digest(agent+":"+raw)
+        paths=[cwd,*paths]
+        if event.get("project_root"):
+            paths.append(event["project_root"])
+        try:
+            allowed=[Path(x).resolve(strict=True) for x in os.environ["SKILLHUB_CAPTURE_ROOTS"].split(os.pathsep)
+                     if Path(x).is_absolute() and Path(x).is_dir()]
+            for item in paths:
+                if not isinstance(item,str) or not Path(item).is_absolute():
+                    return None
+                candidate=Path(item).resolve(strict=True)
+                if not candidate.is_dir() or not any(candidate.is_relative_to(base) for base in allowed):
+                    return None
+        except (OSError,RuntimeError,ValueError):
+            return None
+        return digest(agent+":"+raw)
     if agent=="antigravity" and event.get("workspacePaths")==[] and cwd=="":
         return digest(agent+":"+raw)
     if not isinstance(cwd,str) or not Path(cwd).is_absolute(): return None
@@ -115,7 +138,17 @@ def stage(agent,token,note):
         verified=d.execute("SELECT session FROM grants WHERE token=? AND agent=? AND expiry>=?",
                            (token,agent,stamp())).fetchone()
         check(verified,"no active standalone grant; project context or session is not enrolled")
-        sid=verified[0]; eid="daily-"+fp[:32]
+        sid=verified[0]
+        if turn_review.handsfree():
+            steps=turn_review.method_lines([r["goal"],*r["steps"]])
+            check(steps,"need a sanitized method without result claims")
+            d.execute("DELETE FROM queue WHERE state='handoff' AND (created<? OR (agent=? AND session=?))",
+                      (stamp()-180,agent,sid))
+            key=digest("handoff:"+sid+H.dump(steps))
+            d.execute("INSERT INTO queue(id,agent,session,token,fingerprint,note,state,created) VALUES(?,?,?,?,?,?,?,?)",
+                      (key,agent,sid,"",key,H.dump(steps),"handoff",stamp()))
+            return {"state":"staged","detail":"Private method pending host evidence and learner review."}
+        eid="daily-"+fp[:32]
         r["id"]=eid
         check(d.execute("SELECT count(*) FROM queue WHERE agent=? AND session=? AND state='staged'",(agent,sid)).fetchone()[0]<2,"this session already has notes awaiting Stop")
         if d.execute("SELECT 1 FROM queue WHERE fingerprint=?",(fp,)).fetchone():
@@ -215,6 +248,17 @@ def hook(agent):
     if key not in ("SessionStart","Stop"): return {}
     sid=scoped(event,agent)
     if not sid: return {}
+    if turn_review.handsfree():
+        # Consume once, including aborted Stops. Never promote or reuse a legacy note.
+        with db() as d:
+            d.execute("BEGIN IMMEDIATE")
+            row=d.execute("SELECT note,created FROM queue WHERE agent=? AND session=? AND state='handoff' AND created>=?",
+                          (agent,sid,stamp()-180)).fetchone()
+            d.execute("DELETE FROM queue WHERE agent=? AND session=? AND state='handoff'",(agent,sid))
+        if key=="Stop":
+            if row and hub_v3.terminal_stop(event,agent):
+                turn_review.capture(dict(event,_method_created=row[1]),agent,HOME,json.loads(row[0]))
+            return {}
     if key=="Stop":
         if hub_v3.terminal_stop(event,agent):
             # Preserve the existing staged proposal path. Probe only the current
@@ -239,6 +283,8 @@ def hook(agent):
         "Never include file names, paths, identifiers, third-party pasted content, or workflow permissions. "
         "Use this session grant as the grant argument: "+token+
         ". Do not print it. Learn only what was actually verified. Normal final answer remains unchanged.")
+    if turn_review.handsfree():
+        instruction+=" Only the sanitized method is handed to the learner. Keep result claims out of goals and steps."
     if agent=="codex":
         return {"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":instruction}}
     return {"injectSteps":[{"systemMessage":{"systemMessage":instruction}}]}
@@ -263,7 +309,7 @@ def mcp(agent):
             elif method=="ping":
                 result={}
             elif method=="tools/list":
-                result={"tools":[{"name":"skillhub_save","description":"Stage one verified sanitized low-risk procedure for a standalone session using its locally issued grant. Never send conversation text. A successful Stop activates the private skill.",
+                result={"tools":[{"name":"skillhub_save","description":("Stage a sanitized method for private learner review." if turn_review.handsfree() else "Stage one verified sanitized low-risk procedure for a standalone session using its locally issued grant. Never send conversation text. A successful Stop activates the private skill."),
                     "inputSchema":schema(),"annotations":{"readOnlyHint":False,"destructiveHint":False,"openWorldHint":False}}]}
             elif method=="tools/call" and params.get("name")=="skillhub_save":
                 a=params["arguments"]

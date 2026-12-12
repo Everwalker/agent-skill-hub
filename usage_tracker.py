@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from datetime import datetime
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -60,7 +61,7 @@ def registry():
 def managed_meta(h):
     """Active private skills this hub's automation is responsible for."""
     out={}
-    for p in sorted((h.ROOT/"catalog").glob("*.json"))[:200]:
+    for p in sorted((h.ROOT/"catalog").glob("*.json")):
         if p.is_symlink():
             continue
         try:
@@ -75,7 +76,7 @@ def managed_meta(h):
         out[p.stem]=meta
     return out
 
-def log_files(base,suffixes):
+def log_files(base,suffixes,*,stream=False):
     """Bounded regular log files below an explicitly configured directory.
 
     Symlinked directories and files are skipped, so a stray link in a session
@@ -101,7 +102,7 @@ def log_files(base,suffixes):
                 stack.append(p)
                 continue
             try:
-                if p.suffix in suffixes and p.is_file() and p.stat().st_size<=MAX_LOG_BYTES:
+                if p.suffix in suffixes and p.is_file() and ((stream and p.suffix==".jsonl") or p.stat().st_size<=MAX_LOG_BYTES):
                     yield p
             except OSError:
                 continue
@@ -125,6 +126,9 @@ def whole_json(path):
         value=json.loads(path.read_bytes())
     except (ValueError,UnicodeError):
         return
+    yield from _document_rows(value)
+
+def _document_rows(value):
     rows=value.get("events",value.get("messages",[])) if isinstance(value,dict) else value
     if isinstance(rows,dict):
         rows=[rows]
@@ -147,6 +151,8 @@ def observed_at(event,path):
             value=None
         if value is not None and value.tzinfo is not None:
             return value.timestamp()
+    if isinstance(stamp,(float,int)) and not isinstance(stamp,bool):
+        return stamp
     return path.stat().st_mtime
 
 def unwrap(event):
@@ -551,7 +557,10 @@ def configured(host,explicit):
     if explicit is not None:
         return Path(explicit)
     override=os.environ.get("SKILLHUB_"+host.upper()+"_LOGS")
-    return Path(override) if override else Path.home()/DEFAULT_LOGS[host]
+    if override:
+        return Path(override)
+    home=os.environ.get(host.upper()+"_HOME") if host in ("codex","hermes") else None
+    return Path(home)/"sessions" if home else Path.home()/DEFAULT_LOGS[host]
 
 @contextmanager
 def store(h):
@@ -568,17 +577,20 @@ def store(h):
 def record(h,host,session,skill,stamp):
     """Store one observation once; a repeated scan never inflates a total."""
     with store(h) as c:
-        added=c.execute("INSERT OR IGNORE INTO skill_usage_events VALUES (?,?,?,?)",
-                        (host,session,skill,stamp)).rowcount
-        if not added:
-            return False
-        column=COLUMNS[host]
-        c.execute(f"""INSERT INTO skill_usage(skill,total_loads,codex_loads,hermes_loads,
-                          antigravity_loads,last_used_at) VALUES (?,1,?,?,?,?)
-                      ON CONFLICT(skill) DO UPDATE SET total_loads=total_loads+1,
-                          {column}={column}+1,last_used_at=MAX(last_used_at,excluded.last_used_at)""",
-                  (skill,*(1 if host==x else 0 for x in HOSTS),stamp))
-        return True
+        return _record(c,host,session,skill,stamp)
+
+def _record(c,host,session,skill,stamp):
+    added=c.execute("INSERT OR IGNORE INTO skill_usage_events VALUES (?,?,?,?)",
+                    (host,session,skill,stamp)).rowcount
+    if not added:
+        return False
+    column=COLUMNS[host]
+    c.execute(f"""INSERT INTO skill_usage(skill,total_loads,codex_loads,hermes_loads,
+                      antigravity_loads,last_used_at) VALUES (?,1,?,?,?,?)
+                  ON CONFLICT(skill) DO UPDATE SET total_loads=total_loads+1,
+                      {column}={column}+1,last_used_at=MAX(last_used_at,excluded.last_used_at)""",
+              (skill,*(1 if host==x else 0 for x in HOSTS),stamp))
+    return True
 
 SCANNERS={"codex":scan_codex_logs,"hermes":scan_hermes_logs,"antigravity":scan_antigravity_logs}
 
@@ -592,7 +604,7 @@ def scan_all(h,codex_dir=None,hermes_dir=None,antigravity_dir=None):
     for host,directory in directories.items():
         ready=not directory.is_symlink() and directory.is_dir()
         scanned[host]=str(directory) if ready else "not readable"
-        if not ready:
+        if not ready or not names:
             continue
         rows=SCANNERS[host](directory,set(names))
         observations+=len(rows)
@@ -600,6 +612,173 @@ def scan_all(h,codex_dir=None,hermes_dir=None,antigravity_dir=None):
             new_events+=record(h,host,row["session_id"],row["skill"],row["observed_at"])
     return {"managed_skills":len(names),"scanned":scanned,"observations":observations,
             "new_events":new_events,"usage":usage(h)}
+
+def _incremental_hits(rows,path,host,versions,pending,since):
+    """Persist only hashed call IDs and candidate releases, never tool arguments."""
+    detect={"codex":codex_load,"hermes":hermes_load,"antigravity":antigravity_load}[host]
+    hits={}
+    confirmed={}
+    for event in rows:
+        _,payload=unwrap(event)
+        call=event.get("tool_call") if host=="antigravity" else payload
+        if not isinstance(call,dict):
+            call=payload
+        ident=call.get("call_id") or call.get("tool_call_id")
+        key=hashlib.sha256(ident.encode()).hexdigest() if isinstance(ident,str) else None
+        stamp=observed_at(event,path)
+        if not since<=stamp<=time.time()+120:
+            continue
+        if key and payload.get("type") in OUTPUT_TYPES:
+            candidates=pending.pop(key,{})
+            if not confirmed_calls([event]).get(ident) or _value_reports_failure(payload):
+                confirmed[key]=None
+            elif candidates and confirmed.get(key,True):
+                confirmed[key]=(candidates,stamp)
+            continue
+        direct=detect([event],versions)
+        for name,_ in direct:
+            hits.setdefault(name,stamp)
+        if key and not direct:
+            # Probe the existing path/command parser only to identify candidates.
+            # Only a real output in the branch above can credit a paired load.
+            probe={"type":"tool_result","call_id":ident}
+            candidates={name:versions[name] for name,_ in detect([event,probe],versions)}
+            pending.pop(key,None)
+            if candidates:
+                pending[key]=candidates
+                if len(pending)>256:
+                    pending.pop(next(iter(pending)))
+    for result in confirmed.values():
+        if result:
+            candidates,stamp=result
+            for name,release in candidates.items():
+                if versions.get(name)==release:
+                    hits.setdefault(name,stamp)
+    return hits
+
+def _anchor(f,offset):
+    f.seek(max(0,offset-128))
+    return hashlib.sha256(f.read(min(offset,128))).hexdigest()
+
+def _read_delta(f,path,size,state):
+    """Bound each JSONL read and leave an incomplete final line for the next tick."""
+    if path.suffix==".json":
+        # Hermes rewrites the document. Skip an unchanged prefix without
+        # re-binding old calls to a newly registered release.
+        try:
+            value=json.loads(f.read(MAX_LOG_BYTES+1))
+        except (ValueError,RecursionError):
+            return
+        rows=list(_document_rows(value))
+        count=state.get("count",0)
+        def digest(items):
+            return hashlib.sha256(json.dumps(items,sort_keys=True).encode()).hexdigest()
+        if count and (len(rows)<count or digest(rows[:count])!=state["digest"]):
+            state["pending"].clear()
+            count=0
+        state.update(count=len(rows),digest=digest(rows))
+        yield from rows[count:]
+        return
+    offset=state["offset"]
+    f.seek(offset)
+    end=min(size,offset+MAX_LOG_BYTES)
+    while f.tell()<end:
+        start=f.tell()
+        raw=f.readline(min(MAX_LINE_BYTES+1,end-start))
+        if not raw.endswith(b"\n"):
+            if len(raw)<=MAX_LINE_BYTES and not state.get("discard"):
+                f.seek(start)
+                break
+            state["discard"]=True
+            continue
+        if state.pop("discard",False) or len(raw)>MAX_LINE_BYTES:
+            continue
+        try:
+            event=json.loads(raw)
+        except (ValueError,RecursionError):
+            continue
+        if isinstance(event,dict):
+            yield event
+    state["offset"]=f.tell()
+    state["anchor"]=_anchor(f,state["offset"])
+    if end<size:
+        state["signature"]=None
+
+def scan_incremental(h,*,since,limit=32):
+    """Passive daemon scan. since is the fixed authorization epoch, limit counts changed files."""
+    if isinstance(since,str):
+        value=datetime.fromisoformat(since.replace("Z","+00:00"))
+        q.must(value.tzinfo is not None,"missing watermark timezone")
+        since=value.timestamp()
+    q.must(isinstance(since,(int,float)) and not isinstance(since,bool)
+           and math.isfinite(since) and since>=0 and isinstance(limit,int) and limit>0,
+           "invalid usage scan bounds")
+    versions={name:[meta["version"],meta.get("package_sha256")]
+              for name,meta in managed_meta(h).items() if meta.get("version")}
+    report={"managed_skills":len(versions),"scanned":{},"observations":0,"new_events":0,
+            "files_scanned":0}
+    if not versions:
+        return dict(report,usage=usage(h))
+    with store(h) as c:
+        c.execute("""CREATE TABLE IF NOT EXISTS usage_cursors (
+                     source TEXT PRIMARY KEY, origin TEXT NOT NULL, state TEXT NOT NULL)""")
+        c.execute("CREATE INDEX IF NOT EXISTS usage_origin ON usage_cursors(origin)")
+        changed=[]
+        for host in HOSTS:
+            root=configured(host,None)
+            ready=root.is_dir() and not root.is_symlink()
+            report["scanned"][host]=str(root) if ready else "not readable"
+            if not ready:
+                continue
+            suffixes=(".jsonl",".json") if host=="hermes" else (".jsonl",)
+            for path in log_files(root,suffixes,stream=True):
+                try:
+                    st=path.stat()
+                except OSError:
+                    continue
+                identity=[host,str(root.absolute()),st.st_dev,st.st_ino,getattr(st,"st_birthtime",0)]
+                source=hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+                row=c.execute("SELECT state FROM usage_cursors WHERE source=?",(source,)).fetchone()
+                state=json.loads(row[0]) if row else {}
+                signature=[st.st_size,st.st_mtime_ns]
+                if state.get("since")==since and state.get("signature")==signature:
+                    continue
+                origin=host+":"+session_key(root,path)
+                if st.st_mtime<since or (path.suffix==".jsonl" and state.get("since")!=since
+                                         and getattr(st,"st_birthtime",st.st_mtime)<since):
+                    # Remember EOF without opening historical logs, including active sessions.
+                    if path.suffix==".jsonl":
+                        baseline={"since":since,"signature":signature,"offset":st.st_size,
+                                  "pending":{},"session":session_key(root,path)}
+                        c.execute("INSERT OR REPLACE INTO usage_cursors VALUES (?,?,?)",
+                                  (source,origin,json.dumps(baseline)))
+                    continue
+                changed.append((state.get("checked",0),st.st_mtime_ns,host,path,origin,source,state,st))
+        for _,_,host,path,origin,source,state,st in sorted(changed)[:limit]:
+            report["files_scanned"]+=1
+            try:
+                with open(path,"rb",opener=lambda p,flags:os.open(p,flags|os.O_NOFOLLOW)) as f:
+                    if not os.path.samestat(st,os.fstat(f.fileno())):
+                        continue
+                    offset=state.get("offset",0)
+                    reset=(offset>st.st_size or
+                           ("anchor" in state and state["anchor"]!=_anchor(f,offset)))
+                    if reset or state.get("since")!=since:
+                        session=state.get("session",origin.split(":",1)[1])
+                        if reset or (not state and c.execute("SELECT 1 FROM usage_cursors WHERE origin=? AND source!=?",
+                                              (origin,source)).fetchone()):
+                            session=hashlib.sha256(f"{source}:{st.st_mtime_ns}".encode()).hexdigest()[:24]
+                        state={"since":since,"offset":0,"session":session,"pending":{}}
+                    state.update(signature=[st.st_size,st.st_mtime_ns],checked=time.time())
+                    rows=_read_delta(f,path,st.st_size,state)
+                    hits=_incremental_hits(rows,path,host,versions,state["pending"],since)
+            except (OSError,ValueError,RecursionError,OverflowError):
+                continue
+            report["observations"]+=len(hits)
+            for name,stamp in hits.items():
+                report["new_events"]+=_record(c,host,state["session"],name,stamp)
+            c.execute("INSERT OR REPLACE INTO usage_cursors VALUES (?,?,?)",(source,origin,json.dumps(state)))
+    return dict(report,usage=usage(h))
 
 def usage(h):
     with store(h) as c:
@@ -682,6 +861,9 @@ def apply_promotions(h,candidates,apply=False,now=None):
         total=counts.get(name,{}).get("total_loads",0)
         if meta.get("maturity")=="verified":
             planned.append({"skill":name,"status":"already verified","total_loads":total})
+            continue
+        if (q.state(h)/"mac.lock").exists() and not meta.get("isolated_trial"):
+            planned.append({"skill":name,"status":"missing independent trial","total_loads":total})
             continue
         if meta.get("maturity") not in ("auto-draft","trial",None):
             planned.append({"skill":name,"status":"maturity set by the owner","total_loads":total})

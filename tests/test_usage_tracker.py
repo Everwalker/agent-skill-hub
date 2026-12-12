@@ -59,6 +59,98 @@ def codex_exec(command,exit_code=0):
     return json.dumps({"type":"response_item","payload":{"type":"command_execution",
                         "exit_code":exit_code,"command":command}})
 
+class IncrementalTests(unittest.TestCase):
+    def setUp(self):
+        from types import SimpleNamespace
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root=Path(tmp.name).resolve()
+        self.h=SimpleNamespace(ROOT=self.root,read_json=lambda p:json.loads(p.read_text()))
+        env=patch.dict(os.environ,{"HOME":str(self.root)},clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+        self.meta=self.root/"catalog"/(AUDIT+".json")
+        self.meta.parent.mkdir()
+        self.release("1.0.0")
+        self.log=self.root/".codex/sessions/rollout.jsonl"
+        self.log.parent.mkdir(parents=True)
+        self.read=codex_read("mcp.openviking.read",AUDIT)+"\n"
+
+    def release(self,version):
+        self.meta.write_text(json.dumps(dict(name=AUDIT,scope="private",version=version)))
+
+    def scan(self,limit=32):
+        return u.scan_incremental(self.h,since=1000,limit=limit)
+
+    def test_watermark_append_repeat_truncate_rotate(self):
+        self.log.write_text(self.read)
+        os.utime(self.log,(500,500))
+        self.assertEqual(self.scan()["files_scanned"],0)
+        with self.log.open("a") as f:
+            f.write(self.read[:-1])
+        self.assertEqual(self.scan()["new_events"],0)
+        with self.log.open("a") as f:
+            f.write("\n")
+        self.assertEqual(self.scan()["new_events"],1)
+        with patch.object(u,"_read_delta",side_effect=AssertionError):
+            self.assertEqual(self.scan()["files_scanned"],0)
+        self.log.write_text("")
+        self.assertEqual(self.scan()["new_events"],0)
+        self.log.write_text(self.read)
+        self.assertEqual(self.scan()["new_events"],1)
+        self.log.rename(self.log.with_name("old.jsonl"))
+        self.log.write_text(self.read)
+        result=self.scan()
+        self.assertEqual((result["files_scanned"],result["new_events"]),(1,1))
+        self.assertEqual(result["usage"][0]["total_loads"],3)
+
+    def test_split_call_failure_and_version_change(self):
+        path=self.root/".hermes/sessions/session.jsonl"
+        path.parent.mkdir(parents=True)
+        for ident in ("failed","changed","ok"):
+            call,result=hermes_pair(ident,"skill_view",{"name":AUDIT},ident=="failed").splitlines()
+            with path.open("a") as f:
+                f.write(call+"\n")
+            self.assertEqual(self.scan()["new_events"],0)
+            if ident=="changed":
+                self.release("1.0.1")
+            with path.open("a") as f:
+                f.write(result+"\n")
+            self.assertEqual(self.scan()["new_events"],int(ident=="ok"))
+
+    def test_mixed_timestamps_and_file_budget(self):
+        old=dict(json.loads(self.read),timestamp=500)
+        self.log.write_text(json.dumps(old)+"\n")
+        path=self.root/".gemini/antigravity/brain/a/turns.jsonl"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(dict(tool="read_file",status="completed",
+                        path="~/.gemini/config/skills/"+AUDIT+"/SKILL.md"))+"\n")
+        with patch.object(u,"apply_promotions",side_effect=AssertionError):
+            first=self.scan(1)
+            second=self.scan(1)
+        self.assertEqual(first["files_scanned"]+second["files_scanned"],2)
+        self.assertEqual(second["usage"][0]["antigravity_loads"],1)
+        self.assertEqual(second["usage"][0]["total_loads"],1)
+
+    def test_hermes_document_append_preserves_release(self):
+        path=self.root/".hermes/sessions/session.json"
+        path.parent.mkdir(parents=True)
+        rows=[json.loads(x) for x in hermes_pair("a","skill_view",{"name":AUDIT}).splitlines()]
+        path.write_text(json.dumps({"messages":rows[:1]}))
+        self.assertEqual(self.scan()["new_events"],0)
+        self.release("1.0.1")
+        path.write_text(json.dumps({"messages":rows}))
+        self.assertEqual(self.scan()["new_events"],0)
+        rows.extend(json.loads(x) for x in hermes_pair("b","skill_view",{"name":AUDIT}).splitlines())
+        path.write_text(json.dumps({"messages":rows}))
+        self.assertEqual(self.scan()["new_events"],1)
+
+    def test_no_registration_no_walk(self):
+        self.meta.unlink()
+        with patch.object(u,"log_files",side_effect=AssertionError):
+            self.assertEqual(self.scan()["files_scanned"],0)
+            self.assertEqual(u.scan_all(self.h)["new_events"],0)
+
 class ScanTests(unittest.TestCase):
     """Log shapes and read bounds, without any Git state."""
     def setUp(self):

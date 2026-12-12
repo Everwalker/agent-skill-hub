@@ -140,6 +140,53 @@ class TurnTest(unittest.TestCase):
                 turn.scrub_check(text)
         turn.scrub_check("Reported 41 saved files after one read-only pass.")
 
+    @patch.dict(os.environ,{"SKILLHUB_HANDSFREE":"1"})
+    def test_handsfree_requires_method_and_success(self):
+        event={"session_id":"session123","turn_id":"turn1234"}
+        rows=[("event_msg",{"type":"task_started","turn_id":"turn1234"}),
+              ("response_item",{"type":"function_call","name":"exec_command","call_id":"test"}),
+              ("response_item",{"type":"function_call_output","call_id":"test",
+                                "output":"Exit code: 0\nRan 3 tests in 0.1s\n\nOK"})]
+        method=["Compare the saved checkpoint with the new output."]
+        with patch.object(turn,"raw_events",return_value=rows):
+            self.assertIsNone(turn.collect(event,"codex",None))
+            self.assertIsNone(turn.collect(event,"codex",None,["Observed result: 200 tests passed."]))
+            result=turn.collect(event,"codex",None,method)
+            self.assertTrue(triage.has_observation(result[2].splitlines()[-1]))
+            rows[0][1]["_started"]="2026-12-01T00:00:00Z"
+            self.assertIsNone(turn.collect(dict(event,_method_created=100),"codex",None,method))
+            rows[-1][1]["output"]+="\nExit code: 1"
+            self.assertIsNone(turn.collect(event,"codex",None,method))
+            rows[-1][1]["output"]="Exit code: 0\nRan 3 tests in 0.1s\n\nOK"
+            rows.append(("event_msg",{"type":"turn_aborted"}))
+            self.assertIsNone(turn.collect(event,"codex",None,method))
+
+    def test_handsfree_replays_private_missing_and_busy(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            home=Path(tmp).resolve()
+            h=SimpleNamespace(ROOT=home)
+            state=home/".skillhub-state"/"queue.sqlite3"
+            method=["Compare the saved checkpoint with the new output."]
+            event={"conversationId":"conversation123","summary":"Observed result: 999 tests passed."}
+            with patch.dict(os.environ,{"SKILLHUB_STATE_DB":str(state),"SKILLHUB_HANDSFREE":"1"}):
+                self.assertFalse(turn.capture(event,"antigravity",home))
+                self.assertTrue(turn.capture(event,"antigravity",home,method))
+                self.assertFalse(turn.capture(event,"antigravity",home,method))
+                self.assertFalse(state.exists())
+                with closing(sqlite3.connect(state)) as lock:
+                    lock.execute("BEGIN EXCLUSIVE")
+                    self.assertTrue(turn.capture(dict(event,turn_id="second123"),"antigravity",home,method))
+                with closing(turn.pending_db(state)) as pending:
+                    self.assertEqual(pending.execute("SELECT count(*) FROM turn_signals").fetchone()[0],2)
+                    self.assertNotIn("999",str(pending.execute("SELECT summary FROM turn_signals").fetchall()))
+                for _ in range(2):
+                    turn.discover(ls,h,0)
+                with ls.store(h) as c:
+                    self.assertEqual(c.execute("SELECT count(*) FROM auto_jobs").fetchone()[0],2)
+                with closing(turn.pending_db(state)) as pending:
+                    self.assertEqual(pending.execute("SELECT count(*) FROM turn_signals").fetchone()[0],0)
+
     def test_state_database_override_is_honored(self):
         with tempfile.TemporaryDirectory() as tmp:
             home=Path(tmp).resolve(); state=home/"state.sqlite3"

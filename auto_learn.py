@@ -89,7 +89,7 @@ def private_name(h,label):
 
 def catalog(h):
     out={}
-    for p in sorted((h.ROOT/"catalog").glob("learned-*.json"))[:200]:
+    for p in sorted((h.ROOT/"catalog").glob("learned-*.json")):
         if p.is_symlink() or not MANAGED.fullmatch(p.stem):
             continue
         m=h.read_json(p)
@@ -171,13 +171,20 @@ def process(h,api,uri,ts,chooser,bench,review,a,event_id=None):
                             name=draft_name
                 old=(h.ROOT/"catalog"/(name+".json")).exists()
                 q.must(not old or name in info,"name is not an automatically managed private release")
+                handsfree=bool(getattr(a,"mac_since",None))
+                # Unknown outcomes never get a positive maturity, even inside a SQLite draft.
+                maturity="auto-draft"
+                if route=="candidate" and reason!="structured_experience":
+                    if handsfree:
+                        import mac_checks
+                        if reason=="verified_observations" and mac_checks.family(verdict):
+                            maturity="trial"
+                    else:
+                        maturity="trial" if getattr(a,"trial_home",None) else "verified"
                 rec=dict({k:verdict[k] for k in ov.FIELDS},id="auto-"+hashlib.sha256((key+name).encode()).hexdigest(),
                          agent="other",skill=name,scope="private",
                          result="verified" if route=="candidate" else "unverified",
-                         # A structured Experience stays a draft until an observed outcome backs it;
-                         # an observed measurement or an owner-confirmed correction is verified.
-                         _maturity=("auto-draft" if reason=="structured_experience" else
-                                    "trial" if route=="candidate" and getattr(a,"trial_home",None) else "verified"))
+                         _maturity=maturity)
                 for field in ("applies_when","does_not_apply"):
                     if isinstance(rec[field],str):rec[field]=[rec[field]]
                 rec=q.normalize(h,rec)
@@ -185,7 +192,7 @@ def process(h,api,uri,ts,chooser,bench,review,a,event_id=None):
                 route,reason,rec="blocked","proposal_safety_check",None
         with q.db(h) as c:
             triage.remember(c,key,source,uri,ts,route,reason,projection,rec)
-        if route=="needs_evidence" and rec and event_id is not None and not reply:
+        if route=="needs_evidence" and rec and event_id is not None and not reply and not getattr(a,"mac_since",None):
             with q.db(h) as c:
                 c.execute("BEGIN IMMEDIATE")
                 if feedback.ask(c,key,rec["skill"],reason):
@@ -313,10 +320,13 @@ def sync_verified_targets(h,release,result,targets):
             states[agent]="blocked; native target left unchanged"
     return states
 
-def publish_managed(h,publisher,hermes_home=None,clients=(),include_drafts=False):
+def publish_managed(h,publisher,hermes_home=None,clients=(),include_drafts=False,*,approved=None):
     results=[]
     for name in catalog(h):
         m=h.read_json(h.ROOT/"catalog"/(name+".json"))
+        if approved is not None and (m.get("maturity")!="verified" or
+                approved.get(name)!=(f"skill-{name}-{m['version']}",m.get("package_sha256"))):
+            continue
         # An unpromoted auto-draft stays local in Git until usage or an owner promotes it; an
         # explicit --publish-drafts run opts that maturity level in. Older releases without a
         # maturity marker keep publishing as before.
@@ -417,6 +427,7 @@ def main():
     p.add_argument("--ov-python")
     p.add_argument("--ov-account")
     p.add_argument("--interval",type=int)
+    p.add_argument("--mac-since",help="enable local three-host lifecycle from this activation time")
     p.add_argument("--publish-private",action="store_true")
     p.add_argument("--publish-drafts",action="store_true",
                    help="also publish auto-draft private releases; by default they stay local until promoted")
@@ -478,6 +489,9 @@ def main():
            "Native sync requires private publication and unique targets")
     reader=ov.api_from_env("READER")
     publisher=ov.api_from_env("PUBLISHER") if a.publish_private else None
+    if a.mac_since:
+        import mac_service
+        return mac_service.run(h,a,reader,publisher)
     since=epoch(a.since)
     q.must(a.only is None or ov.EXPERIENCE.fullmatch(a.only),"invalid exact test URI")
     last=None

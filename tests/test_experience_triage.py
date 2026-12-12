@@ -36,6 +36,23 @@ class Triage(unittest.TestCase):
             x=Projection(("Compare results",bad))
             self.assertEqual(choose(answer,x,{})[:2],("needs_evidence","no_observed_outcome"))
         self.assertEqual(choose(answer,Projection(("Compare results","Observed result: 9 tests passed.")),{})[0],"candidate")
+    def test_verified_requires_cited_success_without_conflicting_results(self):
+        def route(lines,refs):
+            def answer(_):
+                return dict(route="candidate",reason="verified_observations",
+                            evidence_lines=refs,procedure=skill())
+            return choose(answer,Projection(lines),{})[:2]
+        good="Observed result: 3 tests passed."
+        for line in (good,"实测结果：3 项测试通过。","实测: 9 通过。","3/3 checks verified."):
+            self.assertEqual(route(("Compare results",line),[1,2])[0],"candidate",line)
+        for bad in ("Observed result: 3 tests failed.","实测结果：3 项测试失败。",
+                    "Observed result: 3 tests passed, 1 failed.","实测结果：3 项通过，1 项失败。",
+                    "2/3 tests passed.","Observed result: unknown.","实测结果：计划 3 项测试通过。",
+                    "Observed result: report available.","3 tests passed, status unknown."):
+            for refs in ([2],[1,2]):
+                self.assertEqual(route((good,bad),refs),("needs_evidence","no_observed_outcome"),
+                                 (bad,refs))
+
     def test_planned_count_behind_an_observation_marker_is_not_evidence(self):
         """The marker proves the line was formatted as a result, never that the run happened."""
         def answer(_):

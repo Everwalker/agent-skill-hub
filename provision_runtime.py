@@ -10,7 +10,8 @@ PROGRAMS=("skillctl","auto_learn.py","daily.py","hub_v3.py","learner_state.py",
           "skill_governance.py","skill_retire.py","evaluation_contracts.py","runtime_dispatch.py",
           "experience_triage.py","feedback_board.py","turn_review.py","native_review_protocol.py",
           "native_hermes_gateway.py","native_hermes_review.py","skill_reviewer.py",
-          "hermes_bridge.py","trial_rollout.py","antigravity_trial_receipt.py","usage_tracker.py","backlog_seed.py","provision_runtime.py")
+          "hermes_bridge.py","trial_rollout.py","antigravity_trial_receipt.py","usage_tracker.py",
+          "backlog_seed.py","provision_runtime.py","mac_service.py","mac_native.py","mac_checks.py")
 
 def git(cwd,*args,check=True):
     return subprocess.run(["git","-C",str(cwd),*args],capture_output=True,check=check,timeout=45)
@@ -33,11 +34,10 @@ def provision(source,dest,ref,apply=False):
     # Clone only the approved source, then remove its remote before activation.
     with tempfile.TemporaryDirectory(prefix=".skillhub-runtime-",dir=dest.parent) as state:
         fresh=Path(state)/"registry"
-        subprocess.run(["git","clone","--quiet","--no-hardlinks","--single-branch",
-                        "--branch","main",str(source),str(fresh)],check=True,timeout=120)
+        subprocess.run(["git","clone","--quiet","--no-hardlinks","--no-checkout",
+                        str(source),str(fresh)],check=True,timeout=120)
+        git(fresh,"checkout","-q","-B","main",commit)
         git(fresh,"remote","remove","origin")
-        # Changing the new checkout cannot affect the source or an existing runtime.
-        git(fresh,"reset","--hard",commit)
         git(fresh,"config","user.name","Skill Hub Runtime")
         git(fresh,"config","user.email","skillhub@localhost")
         require(not git(fresh,"remote").stdout.strip(),"runtime unexpectedly has a remote")

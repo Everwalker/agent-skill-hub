@@ -1,5 +1,11 @@
 """Ingest native Hermes skills into Skill Hub without re-ingesting hub output."""
 import argparse
+from collections import Counter
+from contextlib import closing
+from datetime import datetime
+import hashlib
+import math
+import sqlite3
 import json
 import os
 from pathlib import Path
@@ -11,6 +17,7 @@ import auto_learn as auto
 import experience_triage as triage
 import hub_v3 as q
 import ov_hub as ov
+import usage_tracker
 
 REVIEWER = "hermes-bridge-v1"
 SOURCE = "hermes-native"
@@ -77,14 +84,18 @@ def remember(h, name, source_rel, source_sha256, version, tag):
                   (name, source_rel, source_sha256, version, tag, time.time()))
 
 
-def skills_root(hermes_home):
+def _home(hermes_home):
     home = Path(hermes_home).expanduser()
     # Every ancestor must be a real directory too: one symlinked parent silently redirects the
     # whole scan, and checking only the leaf would miss it.
     q.must(home.is_absolute() and home.is_dir()
            and not any(p.is_symlink() for p in (home, *home.parents)),
            "Hermes home must be an existing absolute directory with no symlinked ancestor")
-    root = home / "skills"
+    return home
+
+
+def skills_root(hermes_home):
+    root = _home(hermes_home) / "skills"
     q.must(not root.is_symlink() and root.is_dir(), "redirected or missing Hermes skills directory")
     return root
 
@@ -119,7 +130,9 @@ def _skill_dirs(root):
 
 
 def _read_bounded(path):
-    data = path.read_bytes()
+    q.must(path.is_file() and not path.is_symlink(), "unreadable_skill_package: not regular")
+    with path.open("rb") as stream:
+        data = stream.read(MAX_BYTES + 1)
     if len(data) > MAX_BYTES:
         raise ValueError("unreadable_skill_package: oversized " + path.name)
     if b"\x00" in data:
@@ -131,7 +144,7 @@ def _read_bounded(path):
     return data
 
 
-def _package_files(h, directory):
+def _package_paths(h, directory):
     files, ignored = {}, []
     for current, dirnames, filenames in os.walk(directory, followlinks=False):
         base = Path(current)
@@ -144,9 +157,15 @@ def _package_files(h, directory):
                 ignored.append(rel)
             elif rel == "SKILL.md" or (parts[0] == "references" and rel.endswith(".md")
                                        and all(h.ID.fullmatch(part) for part in parts)):
-                files[rel] = _read_bounded(path)
+                files[rel] = path
             else:
                 ignored.append(rel)
+    return files, ignored
+
+
+def _package_files(h, directory):
+    paths, ignored = _package_paths(h, directory)
+    files = {rel: _read_bounded(path) for rel, path in paths.items()}
     q.must("SKILL.md" in files, "unreadable_skill_package: missing SKILL.md")
     q.must(len(files) <= MAX_FILES, "unreadable_skill_package: too many files")
     return files, ignored
@@ -572,6 +591,120 @@ def _plan(h, root, directory, apply, include_env_bound, publisher, targets, incl
         else:
             action.update(publish_and_sync(h, publisher, targets, name, action["tag"]))
     return action
+
+
+def _epoch(since):
+    if isinstance(since, str):
+        value = datetime.fromisoformat(since.replace("Z", "+00:00"))
+        q.must(value.tzinfo is not None, "missing watermark timezone")
+        since = value.timestamp()
+    q.must(type(since) in (int, float) and math.isfinite(since) and since >= 0,
+           "invalid authorization watermark")
+    return since
+
+
+def ingest_recent(h, hermes_home, *, since, limit=3):
+    """Check metadata first. Only changed packages consume the per-tick budget."""
+    since = _epoch(since)
+    q.must(type(limit) is int and limit > 0, "invalid ingest limit")
+    root = skills_root(hermes_home)
+    directories, _ = _skill_dirs(root)
+    counts = Counter(d.name for d in directories)
+    with q.db(h) as c:
+        c.execute("""CREATE TABLE IF NOT EXISTS hermes_packages (
+                  path TEXT PRIMARY KEY, signature TEXT NOT NULL)""")
+        known = dict(c.execute("SELECT path, signature FROM hermes_packages"))
+    pending = []
+    for directory in directories:
+        try:
+            paths, _ = _package_paths(h, directory)
+            stats = [(rel, path.stat()) for rel, path in paths.items()]
+        except OSError:
+            continue
+        newest = max((st.st_mtime for _, st in stats), default=0)
+        if newest <= since:
+            continue
+        signature = json.dumps([since, counts[directory.name],
+                                [(rel, st.st_mtime_ns, st.st_size, st.st_ino) for rel, st in stats]])
+        if known.get(str(directory)) != signature:
+            pending.append((newest, directory, signature))
+    results = []
+    if pending:
+        q.must(h.git("symbolic-ref", "--short", "HEAD") == "main" and not h.git("status", "--porcelain"),
+               "the bridge requires a clean main checkout")
+    for _, directory, signature in sorted(pending)[:limit]:
+        if counts[directory.name] > 1:
+            result = {"skill": directory.name, "status": "conflict", "reason": "duplicate_skill_name"}
+        else:
+            try:
+                result = _plan(h, root, directory, True, False, None, ())
+            except (ValueError, OSError, KeyError, TypeError, RecursionError):
+                results.append({"skill": directory.name, "status": "blocked", "reason": "ingest_error"})
+                continue
+        results.append(result)
+        with q.db(h) as c:
+            c.execute("INSERT OR REPLACE INTO hermes_packages VALUES (?,?)", (str(directory), signature))
+    return results
+
+
+def managed_usage(h, hermes_home, *, since):
+    """Read only active top-level skill_view results. Never return message text."""
+    since = _epoch(since)
+    path = _home(hermes_home) / "state.db"
+    if path.is_symlink() or not path.is_file():
+        return 0
+    managed = usage_tracker.managed_meta(h)
+    if not managed:
+        return 0
+    st = path.stat()
+    key = hashlib.sha256(f"{path}:{st.st_dev}:{st.st_ino}:{since}".encode()).hexdigest()
+    with q.db(h) as c:
+        c.execute("""CREATE TABLE IF NOT EXISTS hermes_usage_cursor (
+                  origin TEXT PRIMARY KEY, last_id INTEGER NOT NULL)""")
+        row = c.execute("SELECT last_id FROM hermes_usage_cursor WHERE origin=?", (key,)).fetchone()
+    last = row[0] if row else 0
+    added = 0
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        end = db.execute("SELECT coalesce(max(id),0) FROM messages").fetchone()[0]
+        if end < last:
+            last = 0
+        rows = db.execute("""
+            SELECT s.id, m.timestamp, json_extract(m.content,'$.name')
+            FROM messages m JOIN sessions s ON s.id=m.session_id
+            WHERE m.id>? AND m.timestamp>? AND m.timestamp<=?
+              AND m.role='tool' AND m.active=1
+              AND (m.tool_name='skill_view' OR (
+                  coalesce(m.tool_name,'')='' AND m.tool_call_id<>'' AND EXISTS (
+                      SELECT 1 FROM messages a,
+                          json_each(CASE WHEN json_valid(a.tool_calls) THEN a.tool_calls END) call
+                      WHERE a.session_id=m.session_id AND a.id<m.id AND a.active=1
+                        AND a.role='assistant' AND call.type='object'
+                        AND json_extract(call.value,'$.id')=m.tool_call_id
+                        AND json_extract(call.value,'$.function.name')='skill_view'
+                  )))
+              AND s.parent_session_id IS NULL AND s.source NOT IN ('subagent','subthread')
+              AND CASE WHEN json_valid(m.content) THEN
+                  json_type(m.content,'$.success')='true'
+                  AND coalesce(json_extract(m.content,'$.ok'),1)=1
+                  AND coalesce(json_extract(m.content,'$.error'),'') IN ('',0)
+                  AND coalesce(json_extract(m.content,'$.is_error'),0)=0
+                  AND coalesce(json_extract(m.content,'$.isError'),0)=0
+                  AND lower(coalesce(json_extract(m.content,'$.status'),'')) NOT IN
+                      ('failed','failure','error','cancelled','canceled')
+                  AND coalesce(json_extract(m.content,'$.exit_code'),0)=0
+                  AND coalesce(json_extract(m.content,'$.file_path'),'')=''
+              ELSE 0 END
+            ORDER BY m.id""", (last, since, time.time()+120))
+        for session, stamp, name in rows:
+            if name in managed:
+                identity = hashlib.sha256(f"{session}.json".encode()).hexdigest()[:24]
+                added += usage_tracker.record(h, "hermes", identity, name, stamp)
+    if end != last:
+        with q.db(h) as c:
+            c.execute("INSERT OR REPLACE INTO hermes_usage_cursor VALUES (?,?)", (key, end))
+    return added
 
 
 def main():

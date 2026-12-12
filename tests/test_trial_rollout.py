@@ -46,11 +46,84 @@ class OwnedTrial(unittest.TestCase):
         digest=self.h.digest(self.h.collect_dir(package))
         catalog=self.h.ROOT/"catalog"; catalog.mkdir()
         (catalog/(self.skill+".json")).write_text(self.h.dump({"name":self.skill,"version":"1.0.0",
-            "scope":"private","maturity":"trial","isolated_trial":True,
+            "description":"Read a signed audit receipt independently.","scope":"private","maturity":"trial","isolated_trial":True,
             "evaluation":{"passed":True},"reviewer":"automatic-quality-gate-v1","package_sha256":digest,"evidence":["auto-sample"]}))
         self.h.git("add","catalog","skills"); self.h.git("commit","-m","Isolated trial fixture")
         self.h.git("tag",self.tag)
         self.digest=digest
+    def second_home(self,host):
+        home=self.root/host
+        home.mkdir(mode=0o700)
+        marker=home/".skillhub-trial-home.json"
+        marker.write_text(self.h.dump(dict(host=host,version=1)))
+        marker.chmod(0o600)
+        return home
+
+    def test_promotion_releases_slot_on_next_stage(self):
+        import usage_tracker as usage
+        h=self.h
+        (h.ROOT/".git/info/exclude").write_text(".skillhub-state/\n")
+        other="learned-next"
+        package=h.ROOT/"skills"/other
+        package.mkdir()
+        description="Read a signed audit receipt independently."
+        (package/"SKILL.md").write_text(h.header(other,description,"1.0.0")+"\n# Next audit\n")
+        meta=h.read_json(h.ROOT/"catalog"/(self.skill+".json"))
+        (h.ROOT/"catalog"/(other+".json")).write_text(h.dump(dict(meta,name=other,
+            package_sha256=h.digest(h.collect_dir(package)))))
+        h.git("add","catalog","skills")
+        h.git("commit","-m","Second fixture")
+        h.git("tag","skill-"+other+"-1.0.0")
+        root=t.target(h,self.home,"codex")
+        self.assertEqual([r["skill"] for r in t.stage(h,self.home,"codex",1)],[self.skill])
+        with t.ledger(h) as db:
+            db.execute("UPDATE native_trials SET outcome='verified'")
+        result=usage.apply_promotions(h,[dict(skill=self.skill,version="1.0.0")],apply=True)
+        self.assertEqual(result["promotions"][0]["status"],"promoted to verified")
+        rows=t.stage(h,self.home,"codex",1)
+        self.assertEqual([(r["skill"],r["status"]) for r in rows],[(self.skill,"promoted"),(other,"install")])
+        self.assertFalse((root/self.skill).exists())
+        backup,=(root.parent/".skillhub-withdrawn").iterdir()
+        t.verify_installed(h,backup,self.skill,self.tag,self.digest)
+        self.assertEqual(t.reconcile(h,self.home,"codex"),[])
+
+    def test_exact_targets_and_failure_veto(self):
+        h=self.h
+        targets=[(self.home,"codex"),(self.second_home("hermes"),"hermes"),
+                 (self.second_home("antigravity"),"antigravity")]
+        candidate=dict(skill=self.skill,version="1.0.0")
+        for home,host in targets:
+            t.stage(h,home,host)
+            self.assertFalse(t.confirmed(h,[candidate],targets))
+            with t.ledger(h) as db:
+                db.execute("UPDATE native_trials SET outcome='verified'")
+        self.assertEqual(t.confirmed(h,[candidate],targets),[candidate])
+        self.assertFalse(t.confirmed(h,[candidate],[]))
+        marker=self.home/".skillhub-trial-home.json"
+        marker.write_text(h.dump(dict(host="antigravity",version=1)))
+        self.assertFalse(t.confirmed(h,[candidate],[(self.home,"antigravity")]))
+        with t.ledger(h) as db:
+            db.execute("UPDATE native_trials SET outcome='failed' WHERE target=?",
+                       (t.key(t.target(h,home,host),host),))
+        self.assertFalse(t.confirmed(h,[candidate]))
+        self.assertFalse(t.confirmed(h,[candidate],targets[1:2]))
+        self.assertEqual(t.reconcile(h,home,host)[0]["status"],"withdrawn")
+        self.assertTrue((t.target(h,*targets[1])/self.skill).exists())
+
+    def test_expiry_preserves_edits_and_does_not_restart(self):
+        args=self.h,self.home,"codex"
+        t.stage(*args,now=100,ttl_seconds=10)
+        t.stage(*args,now=109,ttl_seconds=10)
+        slot=t.target(*args)/self.skill/"SKILL.md"
+        old=slot.read_bytes()
+        slot.write_text("edited")
+        self.assertIn("blocked",t.reconcile(*args,now=110,ttl_seconds=10)[0]["status"])
+        self.assertEqual(slot.read_text(),"edited")
+        slot.write_bytes(old)
+        self.assertEqual(t.stage(*args,now=111,ttl_seconds=10)[0]["status"],"expired")
+        self.assertEqual(t.stage(*args,now=112,ttl_seconds=10),[])
+        self.assertFalse(slot.exists())
+
     def test_stage_retry_and_refuse_hand_edited_copy(self):
         from unittest.mock import patch
         with patch.object(self.h,"sync",side_effect=OSError("transient")):
@@ -62,7 +135,19 @@ class OwnedTrial(unittest.TestCase):
         with self.assertRaises(ValueError):
             t.withdraw(self.h,slot.parent.parent,self.skill,self.tag,self.digest)
         self.assertEqual(slot.read_text(),"owner edit")
+    def test_blocked_failure_stays_failed(self):
+        from unittest.mock import patch
+        with patch.object(t,"withdraw",side_effect=OSError("busy")):
+            with self.assertRaisesRegex(OSError,"busy"):
+                self.run_outcomes()
+        self.assertEqual(t.confirmed(self.h,[dict(skill=self.skill,version="1.0.0")]),[])
+        self.assertEqual(t.reconcile(self.h,self.home,"codex")[0]["status"],"withdrawn")
+        self.assertEqual(t.stage(self.h,self.home,"codex"),[])
+
     def test_read_alone_cannot_promote_and_failed_outcome_withdraws(self):
+        self.run_outcomes()
+
+    def run_outcomes(self):
         import json
         self.assertEqual(t.stage(self.h,self.home,"codex")[0]["status"],"install")
         candidate=dict(skill=self.skill,version="1.0.0")

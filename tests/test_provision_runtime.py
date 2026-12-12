@@ -37,3 +37,10 @@ class ProvisionTests(unittest.TestCase):
             update(source,dest,second,True)
             self.assertEqual((dest/"auto_learn.py").read_text(),"v2=True\n")
             self.assertEqual((dest/"private-receipt").read_text(),"runtime only")
+            git(source,"branch","-m","candidate")
+            git(source,"tag","fixture-v2",second)
+            other=base/"other"
+            provision(source,other,"fixture-v2",True)
+            self.assertEqual(git(other,"branch","--show-current"),"main")
+            self.assertEqual(git(other,"rev-parse","HEAD"),second)
+            self.assertEqual(git(other,"remote"),"")

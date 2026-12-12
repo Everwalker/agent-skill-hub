@@ -5,6 +5,7 @@ command arguments, tool stdout, paths, or chat text. The private learner and
 its existing model/evaluation/publication policy remain responsible for writing.
 """
 from contextlib import closing
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -51,6 +52,22 @@ GENERIC_PREFERENCES = (
 INSTRUCTION_PREFIX = "Owner-confirmed standing instruction: "
 OWNED_NOTE = "Owner explicitly confirmed a reusable workflow preference; this is not an execution or test result."
 
+def handsfree():
+    return os.environ.get("SKILLHUB_HANDSFREE")=="1"
+
+def method_lines(procedure):
+    if not isinstance(procedure,(list,tuple)) or not 1<=len(procedure)<=9:
+        return None
+    import experience_triage as triage
+    steps=[]
+    for item in procedure:
+        line=host_line(item)
+        if (not line or len(line)>480 or triage.MARKER.search(line) or triage.MUTATING.search(line)
+            or re.search(r"(?i)\b(?:passed|failed|verified|succeeded|observed result)\b|通过了|已验证|实测结果",line)):
+            return None
+        steps.append(line)
+    return steps
+
 def root():
     configured=os.environ.get("SKILLHUB_STATE_DB")
     if configured:
@@ -89,7 +106,7 @@ def raw_events(path,sid,home):
     with p.open("rb") as f:
         f.seek(max(0,mode.st_size-MAX_TAIL))
         if f.tell():
-            f.readline()
+            f.readline(MAX_TAIL)
         data=f.read(MAX_TAIL).splitlines()[-420:]
     out=[]
     for line in data:
@@ -100,11 +117,20 @@ def raw_events(path,sid,home):
         except (ValueError,UnicodeError):
             continue
         if isinstance(x,dict) and isinstance(x.get("payload"),dict):
+            if handsfree() and x["payload"].get("type")=="task_started":
+                x["payload"]["_started"]=x.get("timestamp")
             out.append((x.get("type"),x["payload"]))
     return out
 
 def collect(event,agent,home,procedure=()):
     """Return only one local handoff, tied to the latest started turn."""
+    if handsfree():
+        from hub_v3 import terminal_stop
+        if not terminal_stop(event,agent) or event.get("aborted") or event.get("cancelled"):
+            return None
+        procedure=method_lines(procedure)
+        if not procedure:
+            return None
     if agent=="antigravity":
         return antigravity(event,procedure)
     if agent!="codex":
@@ -114,6 +140,14 @@ def collect(event,agent,home,procedure=()):
     if not turns:
         return None
     start=turns[-1]
+    if handsfree() and "_method_created" in event:
+        started=rows[start][1].get("_started")
+        if started is not None:
+            try:
+                if int(datetime.fromisoformat(started.replace("Z","+00:00")).timestamp())>event["_method_created"]:
+                    return None
+            except (ValueError,TypeError,AttributeError,OverflowError):
+                return None
     turn=rows[start][1].get("turn_id")
     if not isinstance(turn,str) or not SAFE_ID.fullmatch(turn) or rows[start][1].get("root_turn_id",turn)!=turn:
         return None
@@ -138,17 +172,27 @@ def collect(event,agent,home,procedure=()):
                     human=msg
         elif kind=="response_item" and p.get("type") in ("function_call","custom_tool_call") and p.get("name") in CODEX_TOOLS:
             ident=p.get("call_id")
-            if isinstance(ident,str):
+            if isinstance(ident,str) and (ident or not handsfree()):
                 calls.add(ident)
         elif kind=="response_item" and p.get("type") in ("function_call_output","custom_tool_call_output"):
             ident,out=p.get("call_id"),p.get("output")
             if isinstance(ident,str) and ident in calls and isinstance(out,str) and len(out)<=14000 and EXIT0.search(out):
+                if handsfree():
+                    calls.remove(ident)
+                    if re.search(r"(?im)^(?:Process exited with code |Exit code: )(?!0\s*$)|\b(?:FAILED|ERRORS?|aborted|cancelled|unverified|not run|hypothetical|expected|planned|example only|fixture only)\b",out):
+                        continue
                 for pattern in TEST_RESULT:
                     m=pattern.search(out)
                     if m:
-                        outcome.append(int(m.group(1)))
+                        count=int(m.group(1))
+                        if handsfree() and pattern is TEST_RESULT[1]:
+                            skipped=re.search(r"skipped=(\d+)",m.group())
+                            if skipped:
+                                count-=int(skipped.group(1))
+                        if count>0:
+                            outcome.append(count)
                         break
-    correction=canonical(human)
+    correction=None if handsfree() else canonical(human)
     # Counts alone are not a method. Only attach them to an existing scoped, scrubbed handoff.
     if not correction and not (outcome and procedure):
         return None
@@ -158,7 +202,10 @@ def collect(event,agent,home,procedure=()):
     else:
         topic="verified-procedure"
         lines=["## Approach",*procedure]
-        lines.append(f"Trace evidence: the matching terminal invocation exited successfully with a positive test count of {max(outcome)}. Do not infer those tests covered the entire proposal.")
+        if handsfree():
+            lines.append(f"Observed result: {max(outcome)} tests passed.")
+        else:
+            lines.append(f"Trace evidence: the matching terminal invocation exited successfully with a positive test count of {max(outcome)}. Do not infer those tests covered the entire proposal.")
     # A correction is not converted into fabricated observed execution. The learner can draft,
     # update an existing matching managed skill via its usual evidence path, or ask about scope.
     summary="\n".join(lines)
@@ -205,7 +252,7 @@ def antigravity(event,procedure):
         steps=[host_line(item) for item in procedure]
         if any(step is None for step in steps):
             return None
-        topic="verified-procedure"
+        topic="host-method" if handsfree() else "verified-procedure"
         lines=["## Approach",*steps,"Procedure handoff from a staged note; no test count is claimed."]
     else:
         text=next((event[k] for k in ("summary","lastAssistantMessage","userMessage")
@@ -219,20 +266,56 @@ def antigravity(event,procedure):
     summary="\n".join(lines)
     return fingerprint("antigravity",turn,summary),topic,summary
 
+INSERT="INSERT OR IGNORE INTO turn_signals VALUES (?,?,?,?,?)"
+
+def pending_db(p,create=False):
+    directory=p.parent/("."+p.name+".pending")
+    if create:
+        directory.mkdir(mode=0o700,parents=True,exist_ok=True)
+    db=directory/"signals.sqlite3"
+    if (not directory.is_dir() or directory.is_symlink() or directory.stat().st_uid!=os.getuid()
+        or directory.stat().st_mode & 0o077 or db.is_symlink()):
+        raise ValueError("unsafe pending directory")
+    if create:
+        try:
+            os.close(os.open(db,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600))
+        except FileExistsError:
+            pass
+    if not db.is_file() or db.stat().st_uid!=os.getuid() or db.stat().st_nlink!=1 or db.stat().st_mode & 0o077:
+        raise ValueError("unsafe pending database")
+    return sqlite3.connect(db.as_uri()+"?mode=rw",uri=True,timeout=0.25)
+
+def defer(p,row):
+    with closing(pending_db(p,True)) as c,c:
+        c.execute(SCHEMA)
+        c.execute("BEGIN IMMEDIATE")
+        if c.execute("SELECT count(*) FROM turn_signals").fetchone()[0]>=128:
+            return False
+        return c.execute(INSERT,row).rowcount==1
+
 def capture(event,agent,home,procedure=(),at=None):
     # If rejected/unsupported, never break the host's successful Stop.
     try:
         data=collect(event,agent,home,procedure)
         p=root()
-        if not data or not p.is_file() or any(x.is_symlink() for x in (p,*p.parents)):
+        if not data or any(x.is_symlink() for x in (p,*p.parents)):
             return False
         key,topic,summary=data
         if len(summary.encode())>6500:
             return False
-        with closing(sqlite3.connect(p.as_uri()+"?mode=rw",uri=True,timeout=0.25)) as c,c:
-            c.execute(SCHEMA)
-            return c.execute("INSERT OR IGNORE INTO turn_signals VALUES (?,?,?,?,?)",
-                (key,time.time() if at is None else at,agent,topic,summary)).rowcount == 1
+        row=(key,time.time() if at is None else at,agent,topic,summary)
+        if not p.exists():
+            return handsfree() and defer(p,row)
+        if not p.is_file():
+            return False
+        try:
+            with closing(sqlite3.connect(p.as_uri()+"?mode=rw",uri=True,timeout=0.25)) as c,c:
+                c.execute(SCHEMA)
+                return c.execute(INSERT,row).rowcount==1
+        except sqlite3.OperationalError as exc:
+            if handsfree() and ("locked" in str(exc) or "busy" in str(exc)):
+                return defer(p,row)
+            raise
     except Exception:
         # A host Stop hook must stay quiet for any adapter fault, not only the expected ones.
         return False
@@ -270,14 +353,32 @@ def existing_correction(raw,catalog):
 
 def discover(learner_state,h,since):
     source="native-turn"
+    pending=[]
     with learner_state.store(h) as c:
         c.execute(SCHEMA)
+        if handsfree():
+            path=Path(c.execute("PRAGMA database_list").fetchone()[2])
+            if path.is_absolute() and not any(x.is_symlink() for x in (path,*path.parents)):
+                try:
+                    with closing(pending_db(path)) as backlog:
+                        pending=backlog.execute("SELECT * FROM turn_signals ORDER BY stamp LIMIT 20").fetchall()
+                except (OSError,ValueError,sqlite3.Error):
+                    pass
+                c.executemany(INSERT,pending)
         rows=c.execute("""SELECT s.id,s.stamp FROM turn_signals s
             WHERE s.stamp >= ? AND NOT EXISTS (SELECT 1 FROM auto_jobs a WHERE a.source=? AND a.uri=s.id)
             ORDER BY s.stamp LIMIT 20""",(since,source)).fetchall()
         for uri,ts in rows:
             c.execute("INSERT OR IGNORE INTO auto_jobs(id,uri,stamp,source) VALUES (?,?,?,?)",
                       (learner_state.key(uri,ts,source),uri,ts,source))
+
+    # A crash between commit and cleanup replays the same primary keys.
+    if pending:
+        try:
+            with closing(pending_db(path)) as backlog,backlog:
+                backlog.executemany("DELETE FROM turn_signals WHERE id=?",[(r[0],) for r in pending])
+        except (OSError,ValueError,sqlite3.Error):
+            pass
 
 class Reader:
     identity="native-turn"

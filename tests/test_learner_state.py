@@ -105,3 +105,54 @@ class DurableDiscoveryTests(unittest.TestCase):
         self.assertEqual(len(result),24)
         self.assertTrue({"p","b","safety","b20","fresh"}.issubset(ids))
         self.assertNotIn("b0",ids)
+
+    def test_only_current_metadata_supersedes_unconsumed_revisions(self):
+        with ls.store(self.h) as c:
+            for stamp in range(1,11):
+                c.execute("INSERT INTO auto_jobs(id,source,uri,stamp) VALUES (?,'s','u',?)",
+                          (ls.key("u",stamp,"s"),stamp))
+            for stamp,change in enumerate(("seeded=1","attempts=1","content_sha='sha'",
+                                           "status='retry'","status='done'","source='other'",
+                                           "uri='other'"),2):
+                c.execute("UPDATE auto_jobs SET "+change+" WHERE stamp=?",(stamp,))
+        def poll(stamps):
+            return ls.discover(self.h,"s",lambda _: ([("u",i) for i in stamps],False),0,source="s")
+        self.assertEqual(poll([1]),0)
+        self.assertNotIn("superseded",ls.summary(self.h)["counts"])
+        self.assertEqual(poll([9]),0)
+        self.assertEqual(ls.summary(self.h)["counts"]["superseded"],1)
+        self.assertEqual(poll([12,11]),2)
+        with ls.store(self.h) as c:
+            rows=dict(c.execute("SELECT stamp,status FROM auto_jobs"))
+        self.assertEqual(len(rows),12)
+        self.assertEqual([i for i in sorted(rows) if rows[i]=="superseded"],[1,9,10,11])
+        self.assertEqual((rows[5],rows[6],rows[12]),("retry","done","discovered"))
+
+    def test_due_retry_precedes_fresh_backlog_only_after_backoff(self):
+        ls.discover(self.h,"s",lambda _: ([("new",1),("failed",2)],False),0)
+        ls.retry(self.h,ls.key("failed",2),"temporary_io",now=10)
+        self.assertEqual(ls.due(self.h,0,now=69,limit=1)[0][1],"new")
+        self.assertEqual(ls.due(self.h,0,now=70,limit=1)[0][1],"failed")
+
+    def test_content_decisions_and_supplementary_evidence(self):
+        ls.discover(self.h,"s",lambda _: ([("a",1),("b",2)],False),0)
+        a,b=ls.key("a",1),ls.key("b",2)
+        ls.previous_content(self.h,a,"sha")
+        for status in ("retry","waiting","dead-letter","needs_evidence","awaiting_feedback","superseded"):
+            ls.mark(self.h,a,status)
+            self.assertFalse(ls.previous_content(self.h,b,"sha"),status)
+        for status in ("duplicate input","not_reusable","project_only","blocked","held",
+                       "held by the benchmark review"):
+            ls.mark(self.h,a,status)
+            self.assertTrue(ls.previous_content(self.h,b,"sha"),status)
+        with ls.store(self.h) as c:
+            c.execute("CREATE TABLE owner_feedback(id TEXT PRIMARY KEY,status TEXT)")
+            c.execute("INSERT INTO owner_feedback VALUES (?,'answered')",(b,))
+        ls.retry(self.h,b,"temporary_io")
+        self.assertFalse(ls.previous_content(self.h,b,"sha"))
+
+    def test_older_page_cannot_reopen_a_revision_from_the_same_poll(self):
+        def page(offset):
+            return ([("u",1)],False) if offset else ([("u",2)],True)
+        self.assertEqual(ls.discover(self.h,"s",page,0),2)
+        self.assertEqual([r[2] for r in ls.due(self.h,0)],[2])

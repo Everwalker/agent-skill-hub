@@ -114,6 +114,40 @@ class DailyTests(unittest.TestCase):
         transcript.write_text("\n".join(json.dumps(r) for r in rows))
         return str(transcript)
 
+    def test_handsfree_scoped_method_only(self):
+        state=self.home/"state.sqlite3"
+        with closing(sqlite3.connect(state)) as c:
+            c.execute(turn_review.SCHEMA)
+        generated=self.home/"generated"
+        generated.mkdir()
+        outside=self.home/"other"
+        outside.mkdir()
+        (generated/"escape").symlink_to(outside)
+        self.env.update(SKILLHUB_HANDSFREE="1",SKILLHUB_STATE_DB=str(state),
+                        SKILLHUB_CAPTURE_ROOTS=os.pathsep.join([str(self.home/"missing"),str(generated)]),
+                        SKILLHUB_ALLOW_PROJECT_CAPTURE="1")
+        for cwd in (outside,generated/"escape"):
+            self.assertEqual(self.hook("codex","SessionStart",cwd=str(cwd)),{})
+        self.assertEqual(self.hook("antigravity","SessionStart",cwd=str(generated),
+                                   workspacePaths=[str(outside)]),{})
+        path=self.codex_transcript()
+        Path(path).write_text(Path(path).read_text().replace("Ran 7","Ran 3"))
+        for agent in ("codex","antigravity"):
+            context=self.hook(agent,"SessionStart",cwd=str(generated))
+            token=re.search(r"grant argument: ([\w-]{32})",json.dumps(context))[1]
+            note=dict(NOTE,verification="Observed result: 999 tests passed.")
+            self.assertFalse(self.submit(agent,token,note)["isError"])
+            for _ in range(2):
+                self.hook(agent,"Stop",cwd=str(generated),transcript_path=path,
+                          summary="Observed result: 777 tests passed.")
+        rows=self.signals(state)
+        self.assertEqual([r[0] for r in rows],["codex","antigravity"])
+        self.assertIn("Observed result: 3 tests passed.",rows[0][2].splitlines())
+        self.assertNotIn("Observed result",rows[1][2])
+        self.assertNotRegex(str(rows),"777|999")
+        self.assertFalse((self.home/"daily"/"registry").exists())
+        self.assertFalse(any(p.exists() for p in self.files()))
+
     def test_opt_in_project_capture_reaches_the_shared_learner(self):
         state=self.home/"state.sqlite3"
         with closing(sqlite3.connect(state)) as c:

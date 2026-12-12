@@ -40,7 +40,9 @@ class Store:
     def info(self,root,name):
         key=f"{root}/{name}/SKILL.md"
         if key in self.files:
-            return {"root_uri":root+"/"+name,"files":[{"name":"SKILL.md"}]}
+            prefix=root+"/"+name+"/"
+            return {"root_uri":root+"/"+name,"files":[{"name":k[len(prefix):]}
+                    for k in self.files if k.startswith(prefix)]}
 
     def install(self,root,name,raw,replace):
         self.calls.append(("put" if replace else "post",root,name))
@@ -167,6 +169,31 @@ class Integration(unittest.TestCase):
     def private_args(self, version, **kw):
         patch.object(h,"snapshot",lambda tag,n:({"scope":"private"},snapshot(tag,n)[1],None)).start()
         return self.args(scope="private",tag=f"skill-{name}-{version}",**kw)
+
+    def test_lost_automatic_response_reconciles_before_successor(self):
+        a,b,c=[self.private_args("1.0."+str(v),managed=True) for v in range(3)]
+        ov.publish(h,a,self.store)
+        install=self.store.install
+        def lost(*args):
+            install(*args)
+            raise TimeoutError
+        with patch.object(self.store,"install",lost),self.assertRaises(TimeoutError):
+            ov.publish(h,b,self.store)
+        key=f"{h.PRIVATE}/{name}/SKILL.md"
+        saved=self.store.files[key]
+        self.store.files[key]+="external"
+        with self.assertRaises(ValueError):
+            ov.publish(h,c,self.store)
+        self.store.files[key]=saved
+        extra=f"{h.PRIVATE}/{name}/references/external.md"
+        self.store.files[extra]="external"
+        with self.assertRaises(ValueError):
+            ov.publish(h,c,self.store)
+        del self.store.files[extra]
+        self.assertEqual(len(self.store.calls),2)
+        result=ov.publish(h,c,self.store)
+        self.assertEqual((result["tag"],result["pinned"],len(self.store.calls)),(c.tag,False,3))
+        self.assertEqual(self.store.files[key],snapshot(c.tag,name)[1]["SKILL.md"].decode())
 
     def test_private_rollback_sticks_through_background_and_sync(self):
         first=self.private_args("1.0.0",managed=True)

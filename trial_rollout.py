@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 import stat
 import tempfile
+import time
 
 import evaluation_contracts as checks
 import hub_v3 as q
@@ -26,7 +27,9 @@ def target(h,home,host):
     q.must(not marker.is_symlink() and stat.S_ISREG(mode.st_mode) and mode.st_uid==os.getuid()
            and not mode.st_mode & 0o077 and mode.st_size<=128,"missing protected pilot marker")
     q.must(h.read_json(marker)=={"host":host,"version":1},"pilot marker does not bind this native host")
-    return home/(".agents/skills" if host=="antigravity" else h.TARGETS[host])
+    root=home/(".agents/skills" if host=="antigravity" else h.TARGETS[host])
+    q.must(not any(p.is_symlink() for p in (root,*root.parents)),"redirected native target")
+    return root
 
 @contextmanager
 def ledger(h):
@@ -34,10 +37,14 @@ def ledger(h):
         c.execute("""CREATE TABLE IF NOT EXISTS native_trials (
           target TEXT NOT NULL, skill TEXT NOT NULL, tag TEXT NOT NULL, digest TEXT NOT NULL,
           status TEXT NOT NULL, outcome TEXT, PRIMARY KEY(target,skill,tag))""")
+        if "started" not in {r[1] for r in c.execute("PRAGMA table_info(native_trials)")}:
+            c.execute("ALTER TABLE native_trials ADD COLUMN started INTEGER")
         yield c
 
-def key(root):
-    return hashlib.sha256(os.fsencode(root)).hexdigest()
+def key(root,host=None):
+    # The legacy path hash alone cannot distinguish Codex from Antigravity.
+    prefix=b"" if host is None else host.encode()+b"\0"
+    return hashlib.sha256(prefix+os.fsencode(root)).hexdigest()
 
 def eligible(h,name,meta):
     if not (meta.get("isolated_trial") is True and meta.get("scope")=="private"
@@ -49,38 +56,106 @@ def eligible(h,name,meta):
     q.must(meta.get("evidence") and meta["evidence"][-1].startswith("auto-"),"pilot has no tagged automatic evidence")
     return tag
 
-def stage(h,home,host,limit=3):
+DEFAULT_TTL=7*86400
+
+def reconcile(h,home,host,*,ttl_seconds=DEFAULT_TTL,now=None):
+    """Retire promoted, explicitly failed or unverified overdue trials on this target."""
+    root=target(h,home,host)
+    ident=key(root,host)
+    now=int(time.time()) if now is None else now
+    q.must(type(now) is int and type(ttl_seconds) is int and ttl_seconds>0,"invalid trial clock")
+    with ledger(h) as db:
+        db.execute("BEGIN IMMEDIATE")
+        # Legacy rows have no host proof. Keep failures but require fresh receipts
+        # for shared-path hosts. Start the grace period once, on first upgrade.
+        db.execute("""UPDATE native_trials SET target=?,started=coalesce(started,?),
+                   outcome=CASE WHEN outcome='verified' AND ? THEN NULL ELSE outcome END
+                   WHERE target=?""",(ident,now,host!="hermes",key(root)))
+        db.execute("UPDATE native_trials SET started=? WHERE target=? AND started IS NULL",(now,ident))
+        active=db.execute("""SELECT skill,tag FROM native_trials WHERE target=?
+                           AND status='installed' ORDER BY skill""",(ident,)).fetchall()
+    rows=[]
+    for name,tag in active:
+        try:
+            h.skill_name(name)
+            with ledger(h) as db:
+                db.execute("BEGIN IMMEDIATE")
+                row=db.execute("""SELECT digest,outcome,started FROM native_trials
+                               WHERE target=? AND skill=? AND tag=? AND status='installed'""",
+                               (ident,name,tag)).fetchone()
+                if not row:
+                    continue
+                digest,result,started=row
+                failed=db.execute("SELECT 1 FROM native_trials WHERE skill=? AND tag=? AND outcome='failed'",
+                                  (name,tag)).fetchone()
+                if failed:
+                    status="withdrawn"
+                elif result is None and now-started>=ttl_seconds:
+                    status="expired"
+                else:
+                    catalog=h.ROOT/"catalog"/(name+".json")
+                    q.must(not catalog.is_symlink() and not catalog.parent.is_symlink(),"redirected catalog")
+                    meta=h.read_json(catalog)
+                    if meta.get("maturity")!="verified" or meta.get("name")!=name:
+                        continue
+                    current=f"skill-{name}-{meta['version']}"
+                    q.must(current!=tag and h.snapshot(current,name)[0]==meta,"unconfirmed promotion")
+                    status="promoted"
+                live=root/name
+                sidecar=root/(".hub-"+name+".json")
+                # A prior archive may have finished before SQLite committed.
+                if os.path.lexists(live) or os.path.lexists(sidecar):
+                    withdraw(h,root,name,tag,digest)
+                db.execute("UPDATE native_trials SET status=? WHERE target=? AND skill=? AND tag=?",
+                           (status,ident,name,tag))
+        except (ValueError,OSError,KeyError,TypeError,subprocess.SubprocessError):
+            status="archive blocked; will retry"
+        rows.append({"skill":name,"tag":tag,"host":host,"status":status,"job":"isolated-trial"})
+    return rows
+
+def stage(h,home,host,limit=3,*,ttl_seconds=DEFAULT_TTL,now=None,approved=None):
     root=target(h,home,host)
     q.must(type(limit) is int and 1<=limit<=5,"invalid pilot limit")
-    q.must(not any(p.is_symlink() for p in (root,*root.parents)),"redirected native target")
-    rows=[]
+    now=int(time.time()) if now is None else now
+    rows=reconcile(h,home,host,ttl_seconds=ttl_seconds,now=now)
+    blocked={r["skill"] for r in rows if r["status"].startswith("archive blocked")}
     for path in sorted((h.ROOT/"catalog").glob("*.json")):
         name=h.skill_name(path.stem)
+        if name in blocked:
+            continue
         try:
             q.must(not path.is_symlink(),"redirected catalog metadata")
             meta=h.read_json(path)
             tag=eligible(h,name,meta)
             if not tag:
                 continue
+            if approved is not None and (tag not in approved or approved[tag][0]!=meta["package_sha256"]):
+                continue
             with ledger(h) as db:
                 db.execute("BEGIN IMMEDIATE")
                 known=db.execute("SELECT status FROM native_trials WHERE target=? AND skill=? AND tag=?",
-                                (key(root),name,tag)).fetchone()
-                if known and known[0]=="withdrawn":
+                                (key(root,host),name,tag)).fetchone()
+                if (known and known[0]!="installed") or db.execute(
+                    "SELECT 1 FROM native_trials WHERE skill=? AND tag=? AND outcome='failed'",(name,tag)).fetchone():
                     continue
                 active=db.execute("SELECT count(DISTINCT skill) FROM native_trials WHERE target=? AND status='installed' AND skill!=?",
-                                  (key(root),name)).fetchone()[0]
+                                  (key(root,host),name)).fetchone()[0]
                 if active>=limit:
                     continue
+                previous=db.execute("""SELECT tag,digest FROM native_trials
+                                     WHERE target=? AND skill=? AND status='installed'""",
+                                    (key(root,host),name)).fetchone()
+                if previous:
+                    verify_installed(h,root,name,*previous)
                 a=argparse.Namespace(name=name,tag=tag,agent=host,hermes_home=None,project=None,
-                                     apply=True,replace=True,trial_home=home)
+                                     apply=True,replace=bool(previous),trial_home=home)
                 result=h.sync(a).split(":",1)[0]
                 q.must(result in ("install","replace","unchanged"),"unexpected native sync result")
                 verify_installed(h,root,name,tag,meta["package_sha256"])
                 db.execute("UPDATE native_trials SET status='superseded' WHERE target=? AND skill=? AND tag!=? AND status='installed'",
-                           (key(root),name,tag))
-                db.execute("INSERT OR IGNORE INTO native_trials VALUES (?,?,?,?,?,NULL)",
-                           (key(root),name,tag,meta["package_sha256"],"installed"))
+                           (key(root,host),name,tag))
+                db.execute("INSERT OR IGNORE INTO native_trials VALUES (?,?,?,?,?,NULL,?)",
+                           (key(root,host),name,tag,meta["package_sha256"],"installed",now))
             rows.append({"skill":name,"tag":tag,"host":host,"status":result,"job":"isolated-trial"})
         except (ValueError,OSError,KeyError,TypeError,subprocess.SubprocessError):
             rows.append({"skill":name,"status":"trial blocked; will retry","job":"isolated-trial"})
@@ -123,8 +198,9 @@ def outcome(h,home,host,name,tag,fixture,contract):
     with ledger(h) as db:
         db.execute("BEGIN IMMEDIATE")
         row=db.execute("SELECT digest,status,outcome FROM native_trials WHERE target=? AND skill=? AND tag=?",
-                       (key(root),name,tag)).fetchone()
+                       (key(root,host),name,tag)).fetchone()
         q.must(row and row[1]=="installed" and c["package_sha256"]==row[0],"outcome not bound to an active trial")
+        q.must(row[2]!="failed","failed trial awaiting withdrawal")
         verify_installed(h,root,name,tag,row[0])
         installed=root/name/"SKILL.md"
         if host=="antigravity":
@@ -132,7 +208,10 @@ def outcome(h,home,host,name,tag,fixture,contract):
             result=antigravity_trial_receipt.verify(fixture,c["trace"],installed,c["expected"],
                                                     c["conversation"],tag,c["input"],c["result"])
         elif host=="codex":
-            result=checks.verify_codex_trace(fixture,c["trace"],name,c["expected"],installed=installed)
+            tasks=[x for x in c["checks"] if x.get("kind")=="sha256" and x.get("file")=="work/task.json"]
+            result=checks.verify_codex_trace(fixture,c["trace"],name,c["expected"],installed=installed,
+                                             task_file=tasks[0]["file"] if tasks else None,
+                                             task_digest=tasks[0]["expected"] if tasks else None)
         else:
             result=checks.verify_hermes_trace(fixture,c["trace"],name,c["expected"],installed=installed,
                                               artifact_checks=tuple(c["checks"]))
@@ -146,24 +225,50 @@ def outcome(h,home,host,name,tag,fixture,contract):
         q.must(result["skill_read_observed"] and result["local_tool_observed"] and result["turn_completed"],
                "native trace did not prove a complete skill-backed run")
         if validation_error or not result["structured_answer_matched"]:
-            withdraw(h,root,name,tag,row[0])
-            db.execute("UPDATE native_trials SET status='withdrawn',outcome='failed' WHERE target=? AND skill=? AND tag=?",
-                       (key(root),name,tag))
+            # Commit the veto before touching the filesystem. A blocked archive
+            # must never roll back a proven failure to a previous success.
+            db.execute("UPDATE native_trials SET outcome='failed' WHERE target=? AND skill=? AND tag=?",
+                       (key(root,host),name,tag))
+            db.commit()
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("""SELECT 1 FROM native_trials WHERE target=? AND skill=? AND tag=?
+                          AND status='installed'""",(key(root,host),name,tag)).fetchone():
+                withdraw(h,root,name,tag,row[0])
+            db.execute("UPDATE native_trials SET status='withdrawn' WHERE target=? AND skill=? AND tag=?",
+                       (key(root,host),name,tag))
             return {"status":"withdrawn","tag":tag,"host":host,"task_verified":False}
         db.execute("UPDATE native_trials SET outcome='verified' WHERE target=? AND skill=? AND tag=?",
-                   (key(root),name,tag))
+                   (key(root,host),name,tag))
         return {"status":"verified","tag":tag,"host":host,"task_verified":True,"artifacts":evidence}
 
-def verified_current(h,meta):
+def verified_current(h,meta,targets=None):
     name=h.skill_name(meta["name"])
     if meta.get("isolated_trial") is not True or meta.get("maturity")!="trial":
         return False
+    tag=f"skill-{name}-{meta['version']}"
+    digest=meta["package_sha256"]
     with ledger(h) as db:
-        return bool(db.execute(
-          "SELECT 1 FROM native_trials WHERE skill=? AND tag=? AND digest=? AND status='installed' AND outcome='verified'",
-          (name,f"skill-{name}-{meta['version']}",meta["package_sha256"])).fetchone())
+        rows=db.execute("SELECT target,digest,status,outcome FROM native_trials WHERE skill=? AND tag=?",
+                        (name,tag)).fetchall()
+        if any(result=="failed" for _,_,_,result in rows):
+            return False
+        good={ident for ident,d,status,result in rows
+              if d==digest and status=="installed" and result=="verified"}
+        if targets is None:
+            return bool(good)
+        if not isinstance(targets,(list,tuple)) or not targets:
+            return False
+        try:
+            for home,host in targets:
+                root=target(h,home,host)
+                if key(root,host) not in good:
+                    return False
+                verify_installed(h,root,name,tag,digest)
+        except (ValueError,OSError,TypeError,KeyError):
+            return False
+        return True
 
-def confirmed(h,candidates):
+def confirmed(h,candidates,targets=None):
     accepted=[]
     for x in candidates:
         name=h.skill_name(x["skill"])
@@ -171,7 +276,7 @@ def confirmed(h,candidates):
         if not catalog.is_file() or catalog.is_symlink():
             continue
         meta=h.read_json(catalog)
-        if x["version"]==meta.get("version") and verified_current(h,meta):
+        if x["version"]==meta.get("version") and meta.get("name")==name and verified_current(h,meta,targets):
             accepted.append(x)
     return accepted
 

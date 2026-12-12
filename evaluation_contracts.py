@@ -64,7 +64,7 @@ def verify_artifact(root,check):
         raise ValueError("unsupported deterministic verifier")
     return {"passed":True,"verifier":check["kind"],"sha256":hashlib.sha256(p.read_bytes()).hexdigest()}
 
-def verify_codex_trace(root,trace_path,skill,answer,*,installed=None):
+def verify_codex_trace(root,trace_path,skill,answer,*,installed=None,task_file=None,task_digest=None):
     """Validate an isolated Codex exec JSON trace, not exported regular chat history."""
     require(re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*",skill),"invalid skill")
     p=within(root,trace_path)
@@ -114,7 +114,19 @@ def verify_codex_trace(root,trace_path,skill,answer,*,installed=None):
                 if body and body in output and usage.shell_read_hits(cmd,{skill},exact_scope):
                     read=True
                 elif read and str(installed) not in cmd:
-                    tool=True
+                    if task_file is None:
+                        tool=True
+                    else:
+                        planned=within(root,task_file)
+                        try:
+                            words=shlex.split(cmd)
+                        except ValueError:
+                            continue
+                        if (len(words)>=2 and Path(words[0]).name=="cat"
+                            and words[1:] in ([str(planned)],[planned.name],["./"+planned.name])
+                            and any(hashlib.sha256(body).hexdigest()==task_digest for body in
+                                    (output.encode(),output.rstrip("\r\n").encode()))):
+                            tool=True
         elif kind=="agent_message":
             if installed is not None and not (read and tool):
                 continue

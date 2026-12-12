@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 from pathlib import Path
@@ -7,10 +8,10 @@ import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from hub_v3 import Offline
-from model_gateway import GatewayFollow, Handler, operation, policy_at, reviewed
+from model_gateway import GatewayFollow, Handler, operation, policy_at, reviewed, serve
 
 
 APPROVED = ("openai-codex", "https://chatgpt.com/backend-api/codex")
@@ -157,6 +158,81 @@ class ConfiguredProviderPolicy(unittest.TestCase):
                 self.allowed_for(allow)
         with self.assertRaises(ValueError):
             self.allowed_for([])
+
+
+class GatewayRestart(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(dir="/tmp")
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name).resolve()
+        self.path = root / "local.sock"
+        self.policy = root / "policy.json"
+        self.policy.write_text(json.dumps(dict(
+            version=1, socket=str(self.path), account="owner",
+            allow=[dict(provider=APPROVED[0], api_base=APPROVED[1])])))
+        self.policy.chmod(0o600)
+        import logging
+        self.addCleanup(logging.disable, logging.root.manager.disable)
+
+    def test_restart_and_cleanup(self):
+        with socket.socket(socket.AF_UNIX) as stale:
+            stale.bind(str(self.path))
+        with patch.object(UnixStreamServer, "serve_forever") as run:
+            serve(self.policy)
+            run.assert_called_once()
+        self.assertFalse(self.path.exists())
+
+    def test_live_listener_preserved(self):
+        with UnixStreamServer(str(self.path), Handler):
+            original = self.path.lstat()
+            with self.assertRaises(OSError) as caught:
+                serve(self.policy)
+            self.assertEqual(caught.exception.errno, errno.EADDRINUSE)
+            self.assertTrue(os.path.samestat(self.path.lstat(), original))
+
+    def test_file_and_symlink_preserved(self):
+        self.path.write_text("keep")
+        with self.assertRaises(ValueError):
+            serve(self.policy)
+        self.assertEqual(self.path.read_text(), "keep")
+        self.path.unlink()
+        self.path.symlink_to(self.policy)
+        with self.assertRaises(ValueError):
+            serve(self.policy)
+        self.assertTrue(self.path.is_symlink())
+
+    def test_probe_error_and_replacement_preserved(self):
+        with socket.socket(socket.AF_UNIX) as stale:
+            stale.bind(str(self.path))
+        with patch.object(socket.socket, "connect", side_effect=OSError(errno.EACCES, "denied")):
+            with self.assertRaises(PermissionError):
+                serve(self.policy)
+        self.assertTrue(self.path.is_socket())
+
+        def replace(_address):
+            self.path.rename(self.path.with_suffix(".old"))
+            with socket.socket(socket.AF_UNIX) as other:
+                other.bind(str(self.path))
+            raise ConnectionRefusedError(errno.ECONNREFUSED, "stale")
+
+        with patch.object(socket.socket, "connect", side_effect=replace):
+            with self.assertRaises(OSError) as caught:
+                serve(self.policy)
+        self.assertEqual(caught.exception.errno, errno.EAGAIN)
+        self.assertTrue(self.path.is_socket())
+
+    def test_lock_and_exit_preserve_replacement(self):
+        def replace():
+            with self.assertRaises(BlockingIOError) as caught:
+                serve(self.policy)
+            self.assertEqual(caught.exception.gateway_stage, "lock")
+            self.path.rename(self.path.with_suffix(".old"))
+            with socket.socket(socket.AF_UNIX) as other:
+                other.bind(str(self.path))
+
+        with patch.object(UnixStreamServer, "serve_forever", side_effect=replace):
+            serve(self.policy)
+        self.assertTrue(self.path.is_socket())
 
 
 if __name__ == "__main__":

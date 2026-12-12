@@ -57,9 +57,16 @@ MARKER=re.compile(r"(?i)("+RESULT_MARKER+r")|"
                   r"\b(?:[1-9]\d*\s+(?:tests?\s+)?passed|[1-9]\d*/[1-9]\d* (?:tests?|files?|checks?) (?:passed|verified))\b|"
                   r"(?:实测|测得|实际)\s*[:：].{0,45}\d")
 MARKER_PREFIX=re.compile(RESULT_MARKER,re.I)
-# A colon only records an outcome when quotable text follows it: nothing at all, "-", "—" or
-# "..." leaves no observed result behind.
-MARKER_CONTENT=re.compile(r"[0-9A-Za-z\u4e00-\u9fff]")
+# Match the entire outcome so a successful clause cannot hide a second, unresolved one.
+SUCCESS=re.compile(
+    r"(?:0\s+(?:errors?|failures?|failed)\s*[,;]\s*)?"
+    r"(?:[1-9]\d*\s+(?:(?:tests?|checks?|files?)\s+)?(?:passed|verified)|"
+    r"(?P<count>[1-9]\d*)/(?P=count) (?:tests?|files?|checks?) (?:passed|verified)|"
+    r"[1-9]\d* receipts matched the copied lists|"
+    r"both totals matched(?: exactly)?|(?:all )?(?:tests|checks) passed)|"
+    r"(?:实测|测得|实际)\s*[:：]\s*[1-9]\d*\s*(?:项\s*)?(?:测试|检查)?\s*通过|"
+    r"[1-9]\d*\s*(?:项\s*)?(?:测试|检查)?\s*(?:全部)?通过",re.I)
+CONFLICT=re.compile(r"\b(?:fail(?:ed|s|ures?)?|errors?|unknown|planned|inconclusive)\b|失败|错误|未知|计划|不确定",re.I)
 # Unrun, absent, deferred and future wording names a schedule rather than a recorded outcome, in
 # either language, so a result field written that way is never evidence.
 UNRUN=(r"\b(?:none|nothing|no\s+(?:tests?|runs?|checks?|results?|output|verification|evidence)\b|"
@@ -125,15 +132,10 @@ def project(raw,scrub_check):
     return Projection(tuple(selected),sanitized=(path_only or out!=raw))
 
 def has_observation(line):
-    # A planned or unverified run still prints an observation marker, so the wording around the
-    # count decides whether a result was actually recorded.
-    if NEGATIVE.search(line) or HYPOTHETICAL.search(line):
+    if NEGATIVE.search(line) or HYPOTHETICAL.search(line) or not MARKER.search(line):
         return False
-    marker=MARKER_PREFIX.match(line)
-    if marker:
-        # The marker names the field an outcome is written into, never the outcome itself.
-        return bool(MARKER_CONTENT.search(line[marker.end():]))
-    return bool(MARKER.search(line))
+    outcome=MARKER_PREFIX.sub("",line).strip().rstrip(".。")
+    return bool(SUCCESS.fullmatch(outcome))
 
 def hypothetical(line):
     """True when a line states an intention or estimate instead of a recorded outcome."""
@@ -181,7 +183,10 @@ def choose(curator,projection,catalog,owner_guidance=None):
             raise ValueError("missing candidate procedure")
         quoted=[projection.lines[n-1] for n in selected]
         if reason=="verified_observations":
-            observed=any(has_observation(line) for line in quoted)
+            positives=[has_observation(line) for line in quoted]
+            observed=any(positives) and not any(
+                not ok and (MARKER.search(line) or CONFLICT.search(line) or hypothetical(line))
+                for line,ok in zip(quoted,positives))
         else:
             # A section heading names a part of the document, it does not record work. A cited
             # structured line must state something an agent actually did, at real length.

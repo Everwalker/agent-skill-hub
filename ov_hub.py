@@ -277,6 +277,7 @@ def private_release_state(h, base, identity, name, uri):
 
 def private_publish(h,a,api,base,uri,distribute):
     path,state=private_release_state(h,base,api.identity,a.name,uri)
+    requested=a
     managed=getattr(a,"managed",False)
     intent=state["intent"]
     if not managed:
@@ -293,15 +294,19 @@ def private_publish(h,a,api,base,uri,distribute):
             hub.atomic(path,h.dump(changed).encode(),0o600)
             state.update(changed)
 
-    # Journal a manual direction only after a successful preflight, but before the remote write.
-    # If the write succeeds without a response, the next pass read-verifies the same direction.
-    before_write=(lambda:save(intent=intent)) if not managed else None
+    # Automatic writes use the existing resumable intent, never a sticky pin.
+    pending=intent or {"tag":a.tag,"previous":previous,"resume":True}
+    def before_write():
+        save(intent=pending)
     result=publish_checked(h,a,api,h.PRIVATE,uri,expect,before_write)
     if not a.apply:
         return result
     # A verified pin no longer needs to remember the older version it replaced.
     settled=None if intent is None or intent["resume"] else dict(intent,previous=a.tag)
     save(verified=a.tag,intent=settled)
+    if managed and settled is None and a.tag!=requested.tag:
+        # The intermediate receipt is durable. Distribute only the requested successor.
+        return private_publish(h,requested,api,base,uri,distribute)
     result["pinned"]=settled is not None
     if distribute is not None:
         try:
@@ -374,9 +379,27 @@ def remote_matches(h,api,root,name,files):
         if rel=="SKILL.md":
             if not same(h,actual,expected):
                 return False
-        elif not isinstance(actual,str) or actual.replace("\r\n","\n").strip()!=expected.strip():
+        elif not isinstance(actual,str) or actual!=expected:
             return False
     return True
+
+def check_inventory(h,api,root,name,files):
+    info=api.info(root,name)
+    listed=info.get("files") if isinstance(info,dict) else None
+    reported=info.get("root_uri") if isinstance(info,dict) else None
+    canonical=(root==h.PRIVATE and isinstance(reported,str) and re.fullmatch(
+        r"viking://user/[A-Za-z0-9_.-]+/skills(?:/"+re.escape(name)+r")?",reported))
+    hub.must((reported in (root,root+"/"+name) or canonical) and isinstance(listed,list),
+             "remote package or root is not managed")
+    seen=set()
+    for item in listed:
+        rel=item.get("path",item.get("name")) if isinstance(item,dict) else None
+        hub.must(isinstance(rel,str) and rel not in seen and
+                 item.get("name",rel) in (rel,rel.rsplit("/",1)[-1]),
+                 "ambiguous remote file")
+        seen.add(rel)
+    hub.must(seen-{".abstract.md",".overview.md",".source.json"}==set(files),
+             "unmanaged or missing remote files")
 
 def publish_checked(h,a,api,root,uri,expect,before_write=None):
     """`expect` is the release SKILL.md text, or the whole text package when it has references."""
@@ -386,24 +409,15 @@ def publish_checked(h,a,api,root,uri,expect,before_write=None):
                  "same-name private skill shadows shared root")
     actual=api.read(uri)
     if remote_matches(h,api,root,a.name,wanted):
+        if root==h.PRIVATE:
+            check_inventory(h,api,root,a.name,wanted)
         return {"status":"verified","uri":uri,"tag":a.tag}
     previous=getattr(a,"expect_previous",None)
     if actual is not None:
-        hub.must(previous and remote_matches(h,api,root,a.name,package(h,previous,a.name,root)),
+        prior=package(h,previous,a.name,root) if previous else None
+        hub.must(prior and remote_matches(h,api,root,a.name,prior),
                  "OpenViking release differs; provide the exact verified previous Git tag")
-        # Reject assets we do not manage. For private aliases verify canonical root structure.
-        info=api.info(root,a.name)
-        listed=info.get("files") if isinstance(info,dict) else None
-        reported=info.get("root_uri","") if isinstance(info,dict) else ""
-        exact_root=reported in (root,root+"/"+a.name)
-        canonical_private=(root==h.PRIVATE and re.fullmatch(
-            r"viking://user/[A-Za-z0-9_.-]+/skills(?:/"+re.escape(a.name)+r")?",reported))
-        # Sidecars OpenViking generates stay allowed, as do the references this release manages;
-        # any other remote file means the root is not ours to change.
-        managed={"SKILL.md",".abstract.md",".overview.md",".source.json"} | (set(wanted)-{"SKILL.md"})
-        hub.must((exact_root or canonical_private) and isinstance(listed,list) and
-            all(isinstance(x,dict) and x.get("name",x.get("path")) in managed for x in listed) and
-            any(x.get("name",x.get("path"))=="SKILL.md" for x in listed),"remote package or root is not managed")
+        check_inventory(h,api,root,a.name,prior)
     elif previous:
         raise ValueError("expected previous version is missing")
     elif api.info(root,a.name) is not None:
@@ -412,12 +426,16 @@ def publish_checked(h,a,api,root,uri,expect,before_write=None):
         return {"status":"replace preview" if actual else "create preview","uri":uri,"tag":a.tag}
     # Recheck immediately before mutation; atomicity still requires a single administrative writer.
     hub.must(api.read(uri)==actual,"remote release changed during preflight")
+    if actual is not None and len(prior)>1:
+        hub.must(remote_matches(h,api,root,a.name,prior),"remote references changed during preflight")
     if before_write is not None:
         before_write()
     api.install(root,a.name,wanted["SKILL.md"] if set(wanted)=={"SKILL.md"} else wanted,
                 actual is not None)
     hub.must(remote_matches(h,api,root,a.name,wanted),
              "write not verified; inspect exact URI before retry")
+    if root==h.PRIVATE:
+        check_inventory(h,api,root,a.name,wanted)
     return {"status":"published and verified","uri":uri,"tag":a.tag}
 
 def cycle(h,a):
@@ -528,6 +546,8 @@ def register(sub,h):
     p.add_argument("name")
     p.add_argument("--tag",required=True)
     p.add_argument("--hermes-home",type=Path)
+    p.add_argument("--retire-native","--sync-native",action="append",default=[],
+                   choices=("codex","antigravity","hermes"),help="archive one managed native copy (repeatable)")
     p.add_argument("--apply",action="store_true")
     p.set_defaults(fn=lambda a:h.dump(retire(h,a,api_from_env("PUBLISHER"))).strip())
     p=sub.add_parser("ov-release")

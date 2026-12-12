@@ -564,6 +564,19 @@ def main():
     p = sub.add_parser("doctor")
     p.add_argument("--online", action="store_true")
     p.set_defaults(fn=doctor)
+    def mac_status(_args):
+        import time
+        local=ROOT/".skillhub-state/mac-health.json"
+        configured=Path.home()/"Library/Application Support/AgentSkillHub/OpenViking/registry/.skillhub-state/mac-health.json"
+        path=local if local.exists() else configured
+        check(path.is_file() and not path.is_symlink(),"no Mac worker heartbeat")
+        value=read_json(path)
+        value["age_seconds"]=max(0,int(time.time()-value["heartbeat"]))
+        value["warnings"]=[k for k,v in value.items() if isinstance(v,dict) and v.get("error")]
+        if value["age_seconds"]>900:
+            value["warnings"].append("stale_heartbeat")
+        return dump(value).strip()
+    sub.add_parser("mac-status",help="read the three-host worker health and queue").set_defaults(fn=mac_status)
     def run_hermes_ingest(a):
         import hermes_bridge, ov_hub
         publisher = ov_hub.api_from_env("PUBLISHER") if a.publish_private else None

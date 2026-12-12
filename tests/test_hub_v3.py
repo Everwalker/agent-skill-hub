@@ -88,6 +88,43 @@ class QualityGateTests(unittest.TestCase):
                          ("waiting","no committed held-out suite"))
         self.assertEqual(self.git("tag","--list"),"")
 
+    def test_project_retry_uses_original_tag_and_preserves_manual_edits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project=Path(tmp).resolve()
+            other=project/"other"; other.mkdir()
+            def drain(root):
+                return json.loads(q.drain(self.h,argparse.Namespace(
+                    endpoint="http://127.0.0.1:9/v1/chat/completions",model="fixture",
+                    timeout=30,repeats=1,limit=1,apply=True,project=root,gate_mode="quality")))
+            note=dict(self.record,scope="project",_maturity="verified")
+            q.enqueue(self.h,note,project=project)
+            self.assertEqual(drain(None),[])
+            self.assertEqual(drain(other),[])
+            target=project/".agents"/"skills"/self.name
+            target.mkdir(parents=True)
+            local=target/"SKILL.md"; local.write_text("manual")
+            first=drain(project)[0]
+            self.assertEqual(first["status"],"sync_pending")
+            self.assertIn("unmanaged",first["sync_error"])
+            self.assertEqual(local.read_text(),"manual")
+            q.enqueue(self.h,dict(note,id="gate-02",
+                steps=["Compare only receipts written after the freeze with the copied list."]),
+                project=other)
+            self.assertEqual(drain(other)[0]["detail"],f"skill-{self.name}-1.0.1")
+            local.unlink(); target.rmdir()
+            retry=drain(project)[0]
+            self.assertEqual((retry["status"],retry["detail"]),("released",first["detail"]))
+            self.assertEqual(local.read_bytes(),self.h.snapshot(first["detail"],self.name)[1]["SKILL.md"])
+            self.assertEqual(drain(project),[])
+            # Simulate interruption after tagging but before recording the release.
+            with q.db(self.h) as c:
+                c.execute("UPDATE q SET status='pending',result='' WHERE id='gate-02'")
+            self.assertTrue(drain(other)[0]["sync"].startswith("unchanged"))
+            self.queued(dict(self.record,id="gate-03",skill="other-sample",_maturity="verified"))
+            unbound=drain(project)[0]
+            self.assertEqual(unbound["status"],"released")
+            self.assertNotIn("sync",unbound)
+
     def test_legacy_drain_still_defaults_to_closed_book_replay(self):
         self.queued(dict(self.record,_maturity="verified"))
         out=json.loads(q.drain(self.h,argparse.Namespace(
@@ -365,9 +402,9 @@ class WorkflowTests(unittest.TestCase):
 
     def test_endpoint_failure_retries_and_no_result_is_published(self):
         self.stop("codex",self.example)
-        self.assertEqual(self.drain("--apply",endpoint="http://127.0.0.1:1/v1/chat/completions")[0]["status"],"waiting")
+        self.assertEqual(self.drain("--apply","--project",self.project,endpoint="http://127.0.0.1:1/v1/chat/completions")[0]["status"],"waiting")
         self.assertEqual(self.git("tag","--list"),"")
-        self.assertEqual(self.drain("--apply")[0]["status"],"released")
+        self.assertEqual(self.drain("--apply","--project",self.project)[0]["status"],"released")
 
     def test_sensitive_note_and_nonlocal_provider_rejected(self):
         p=self.base/"unsafe.json"

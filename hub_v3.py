@@ -368,7 +368,7 @@ def evaluate_quality(h,files,name,record,old_text=None,quality_reviewer=None):
             "reason":"structural and trigger checks passed" if passed else "; ".join(reasons)}
 
 def process(h,row,a,run):
-    eid,fp,raw,_=row
+    eid,fp,raw,bound=row
     record=json.loads(raw)
     correction=record.pop("_correction_base",None)
     # The queued update mode is a worker instruction, not evidence, so it is dropped before the
@@ -400,6 +400,12 @@ def process(h,row,a,run):
                 commit=h.git("log","-1","--format=%H","--",cp)
                 h.git("tag",tag,commit)
                 h.snapshot(tag,name)
+                return "released",tag
+            # A crash after tagging can leave the project job pending in SQLite.
+            if (not missing and a.apply and bound is not None and r["scope"]!="private"
+                and old["evidence"][-1:]==[eid] and old.get("evidence_hashes",[])[-1:]==[fp]
+                and old.get("reviewer") in GATES.values()):
+                must(h.snapshot(tag,name)[0]==old,"release differs from tagged manifest")
                 return "released",tag
             return "duplicate","already learned"
         # A quality-gated draft is patchable by the same automatic path, so its reviewer label
@@ -501,31 +507,60 @@ def drain(h,a):
             raise ValueError("worker already active") from ex
         must(h.git("symbolic-ref","--short","HEAD")=="main" and not h.git("status","--porcelain"),
              "worker requires a clean main checkout")
+        project=a.project.resolve() if a.project is not None else None
+        project_id=sha(os.fsencode(project)) if project is not None else None
         with db(h) as c:
-            batch=c.execute("SELECT id,hash,note,project FROM q WHERE status IN ('pending','waiting') AND (? IS NULL OR json_extract(note,'$.skill') = ?) AND (? IS NULL OR json_extract(note,'$.scope') = ?) AND (? IS NULL OR id = ?) ORDER BY tries,rowid LIMIT ?",
-                            (getattr(a,"skill_filter",None),getattr(a,"skill_filter",None),getattr(a,"scope_filter",None),getattr(a,"scope_filter",None),getattr(a,"evidence_filter",None),getattr(a,"evidence_filter",None),a.limit)).fetchall()
-        for row in batch:
+            batch=c.execute("""
+                SELECT id,hash,note,project,status,result FROM q
+                WHERE (status IN ('pending','waiting') OR
+                       (:apply AND status='sync_pending' AND project=:project))
+                  AND (project IS NULL OR project=:project)
+                  AND (:skill IS NULL OR json_extract(note,'$.skill')=:skill)
+                  AND (:scope IS NULL OR json_extract(note,'$.scope')=:scope)
+                  AND (:eid IS NULL OR id=:eid)
+                ORDER BY tries,rowid LIMIT :limit""",
+                dict(apply=a.apply,project=project_id,skill=getattr(a,"skill_filter",None),
+                     scope=getattr(a,"scope_filter",None),eid=getattr(a,"evidence_filter",None),
+                     limit=a.limit)).fetchall()
+        for eid,fp,raw,bound,status,tag in batch:
             try:
-                result,reason=process(h,row,a,run)
+                if status=="sync_pending":
+                    with db(h) as c:
+                        if not c.execute("SELECT 1 FROM q WHERE id=? AND status='sync_pending'",(eid,)).fetchone():
+                            continue
+                    result,reason="released",tag
+                else:
+                    result,reason=process(h,(eid,fp,raw,bound),a,run)
             except Offline as ex:
                 result,reason="waiting",str(ex)
             except (OSError,ValueError,TypeError,KeyError) as ex:
                 result,reason="held",str(ex)
-            item={"id":row[0],"status":result,"detail":reason}
-            if result=="released" and a.project:
+            item={"id":eid,"status":result,"detail":reason}
+            record=json.loads(raw) if result=="released" and bound is not None else None
+            if record and record["scope"]!="private":
+                name=record["skill"]
+                if status!="sync_pending":
+                    # Persist the exact tag before touching the project. A newer release for
+                    # this same destination supersedes any outstanding older installation.
+                    with db(h) as c:
+                        c.execute("""UPDATE q SET status='released' WHERE project=? AND
+                                     status='sync_pending' AND json_extract(note,'$.skill')=?""",
+                                  (bound,name))
+                        c.execute("UPDATE q SET status='sync_pending',result=? WHERE id=?",(reason,eid))
                 try:
-                    record=json.loads(row[2])
-                    must(record["scope"]!="private","private release not copied to project")
-                    must(row[3] is not None and row[3]==sha(os.fsencode(a.project.resolve())),
-                         "release not bound to this project; explicit sync required")
-                    item["sync"]=h.sync(argparse.Namespace(tag=reason,name=record["skill"],agent="project",
-                        hermes_home=None,project=a.project,apply=True,replace=True))
-                except (ValueError,KeyError,OSError) as ex:
+                    if status=="sync_pending":
+                        meta,_,_=h.snapshot(reason,name)
+                        must(meta["scope"]==record["scope"] and meta["evidence"][-1:]==[eid]
+                             and meta["evidence_hashes"][-1:]==[fp],"release does not match queued evidence")
+                    item["sync"]=h.sync(argparse.Namespace(tag=reason,name=name,agent="project",
+                        hermes_home=None,project=project,apply=True,replace=True))
+                except (ValueError,KeyError,OSError,TypeError) as ex:
+                    result=item["status"]="sync_pending"
                     item["sync_error"]=str(ex)
             out.append(item)
             if a.apply:
                 with db(h) as c:
-                    c.execute("UPDATE q SET status=?,tries=tries+1,result=? WHERE id=?",(result,reason,row[0]))
+                    c.execute("UPDATE q SET status=?,tries=tries+1,result=? WHERE id=?",(result,reason,eid))
             if reason=="local replay endpoint unavailable":
                 break
     return h.dump(out).strip()

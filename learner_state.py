@@ -33,6 +33,7 @@ def store(h):
             c.execute("ALTER TABLE auto_jobs ADD COLUMN seeded INTEGER NOT NULL DEFAULT 0")
         c.execute("CREATE INDEX IF NOT EXISTS auto_jobs_due ON auto_jobs(status,retry_at,stamp)")
         c.execute("CREATE INDEX IF NOT EXISTS auto_jobs_sha ON auto_jobs(content_sha,status)")
+        c.execute("CREATE INDEX IF NOT EXISTS auto_jobs_revision ON auto_jobs(source,uri,stamp)")
         yield c
 
 def discover(h,stream,page,since,only=None,budget=8,source=""):
@@ -42,15 +43,26 @@ def discover(h,stream,page,since,only=None,budget=8,source=""):
         rec=c.execute("SELECT next_offset FROM auto_cursor WHERE stream=?",(stream,)).fetchone()
     offset=rec[0] if rec else 0
     staged=0
+    latest={}
     def record(entries,next_offset=None):
         nonlocal staged
         with store(h) as c:
+            touched=set()
             for uri,stamp in entries:
                 if stamp>=since and (only is None or uri==only):
                     event_id=key(uri,stamp,source)
                     cur=c.execute("""INSERT OR IGNORE INTO auto_jobs(id,uri,stamp,source)
                                      VALUES (?,?,?,?)""",(event_id,uri,stamp,source))
                     staged+=cur.rowcount
+                    touched.add(uri)
+                    latest[uri]=max(stamp,latest.get(uri,stamp))
+            # Only this listing confirms a revision, even if it was already queued.
+            # Never infer freshness from a historical MAX(stamp) in the database.
+            for uri in touched:
+                c.execute("""UPDATE auto_jobs SET status='superseded'
+                    WHERE source=? AND uri=? AND stamp<? AND status='discovered'
+                      AND seeded=0 AND attempts=0 AND (content_sha IS NULL OR content_sha='')""",
+                    (source,uri,latest[uri]))
             if next_offset is not None:
                 c.execute("INSERT OR REPLACE INTO auto_cursor VALUES (?,?)",(stream,next_offset))
     if offset:
@@ -71,14 +83,22 @@ def due(h,since,only=None,now=None,limit=3,source=""):
         return c.execute("""SELECT id,uri,stamp FROM auto_jobs
             WHERE status IN ('discovered','retry') AND retry_at<=? AND (stamp>=? OR seeded=1)
               AND source=? AND (? IS NULL OR uri=?)
-            ORDER BY retry_at,stamp,id LIMIT ?""",(now,since,source,only,only,limit)).fetchall()
+            ORDER BY (status='retry') DESC,retry_at,stamp,id LIMIT ?""",(now,since,source,only,only,limit)).fetchall()
 
 def previous_content(h,event_id,digest):
     with store(h) as c:
         c.execute("UPDATE auto_jobs SET content_sha=? WHERE id=?",(digest,event_id))
+        # An owner's answer adds evidence outside the body, including after an I/O retry.
+        if (c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='owner_feedback'").fetchone()
+                and c.execute("SELECT 1 FROM owner_feedback WHERE id=? AND status='answered'",
+                              (event_id,)).fetchone()):
+            return False
+        # Only completed decisions count. Pending evidence and transient failures stay open.
         return c.execute("""SELECT 1 FROM auto_jobs WHERE content_sha=? AND id<>?
                           AND source=(SELECT source FROM auto_jobs WHERE id=?)
-                          AND status IN ('released','duplicate','skipped','not reusable','done','held')
+                          AND status IN ('released','duplicate','duplicate input','skipped','done',
+                              'not reusable','not_reusable','project_only','blocked','held',
+                              'held by the benchmark review')
                           LIMIT 1""",(digest,event_id,event_id)).fetchone() is not None
 
 def mark(h,event_id,status):

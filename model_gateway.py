@@ -1,6 +1,8 @@
 """Narrow, owner-managed OpenViking VLM gateway over a local Unix socket."""
 import argparse
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
+import errno
+import fcntl
 import json
 import os
 import ipaddress
@@ -204,11 +206,16 @@ class GatewayFollow:
         return complete
 
 
-def serve(policy):
-    import logging
-    from signal import SIGTERM, signal
-    logging.disable(logging.CRITICAL)
-    path, account, allowed = policy_at(policy)
+@contextmanager
+def _stage(name):
+    try:
+        yield
+    except (OSError, TypeError, ValueError) as exc:
+        exc.gateway_stage = name
+        raise
+
+
+def _directory(path):
     dirinfo = path.parent.stat()
     mode=stat.S_IMODE(dirinfo.st_mode)
     grouped=mode==0o2750
@@ -223,25 +230,100 @@ def serve(policy):
             raise ValueError("socket ancestor is writable by another principal")
         if info.st_mode & stat.S_ISVTX and info.st_uid not in {0, os.geteuid()}:
             raise ValueError("untrusted socket ancestor")
-    old = os.umask(0o077)
+    return grouped, dirinfo.st_gid
+
+
+@contextmanager
+def _singleton(path):
+    # Keep the lock inode across restarts so competing opens always serialize.
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    with _stage("lock"):
+        fd = os.open(str(path) + ".lock", flags, 0o600)
     try:
-        server = UnixStreamServer(os.fspath(path), Handler)
+        with _stage("lock"):
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_nlink != 1 or info.st_mode & 0o077):
+                raise ValueError("unsafe gateway lock")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
     finally:
-        os.umask(old)
+        os.close(fd)
+
+
+def _identity(path):
+    info = path.lstat()
+    if (not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid()
+            or info.st_nlink != 1):
+        raise ValueError("unsafe gateway endpoint")
+    return info.st_dev, info.st_ino
+
+
+def _remove_stale(path):
     try:
-        if grouped and path.stat().st_gid != dirinfo.st_gid:
-            os.chown(path, -1, dirinfo.st_gid)
-        os.chmod(path, 0o660 if grouped else 0o600)
-        server.perform = lambda request: operation(account, allowed, request)
-        def stop(_signum, _frame):
-            raise KeyboardInterrupt
-        signal(SIGTERM, stop)
+        original = _identity(path)
+    except FileNotFoundError:
+        return
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        probe.settimeout(1)
+        try:
+            probe.connect(os.fspath(path))
+        except OSError as exc:
+            if exc.errno != errno.ECONNREFUSED:
+                raise
+        else:
+            raise OSError(errno.EADDRINUSE, "gateway already listening")
+    if _identity(path) != original:
+        raise OSError(errno.EAGAIN, "gateway endpoint changed")
+    path.unlink()
+
+
+def serve(policy):
+    import logging
+    from signal import SIGTERM, signal
+    logging.disable(logging.CRITICAL)
+    with _stage("policy"):
+        path, account, allowed = policy_at(policy)
+    with _stage("directory"):
+        grouped, gid = _directory(path)
+    with _singleton(path):
+        with _stage("probe"):
+            _remove_stale(path)
+        with _stage("bind"):
+            old = os.umask(0o077)
+            try:
+                server = UnixStreamServer(os.fspath(path), Handler)
+            finally:
+                os.umask(old)
         with server:
-            server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        path.unlink()
+            with _stage("identity"):
+                bound = _identity(path)
+            try:
+                with _stage("permissions"):
+                    if grouped and path.lstat().st_gid != gid:
+                        os.chown(path, -1, gid)
+                    os.chmod(path, 0o660 if grouped else 0o600)
+                server.perform = lambda request: operation(account, allowed, request)
+
+                def stop(_signum, _frame):
+                    raise KeyboardInterrupt
+
+                with _stage("serve"):
+                    previous = signal(SIGTERM, stop)
+                    try:
+                        server.serve_forever()
+                    finally:
+                        signal(SIGTERM, previous)
+            except KeyboardInterrupt:
+                pass
+            finally:
+                with _stage("cleanup"):
+                    try:
+                        current = _identity(path)
+                    except (FileNotFoundError, ValueError):
+                        current = None
+                    if current == bound:
+                        path.unlink()
 
 
 if __name__ == "__main__":
@@ -252,4 +334,6 @@ if __name__ == "__main__":
     try:
         serve(args.policy)
     except (OSError, TypeError, ValueError) as exc:
-        parser.exit(2, f"gateway configuration or startup failed ({type(exc).__name__})\n")
+        stage = getattr(exc, "gateway_stage", "startup")
+        number = getattr(exc, "errno", None)
+        parser.exit(2, f"gateway failed stage={stage} errno={number} ({type(exc).__name__})\n")

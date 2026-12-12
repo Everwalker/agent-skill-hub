@@ -20,7 +20,7 @@ def command(root,cfg):
     if mode=="automatic":
         need(set(cfg)<={"version","workflow","since","interval","model","targets","native_hermes_root",
                        "gate_mode","reviewer","update_mode","ingest_hermes_home","scan_usage",
-                       "promote_by_usage","publish_drafts","trial"}
+                       "promote_by_usage","publish_drafts","trial","mac_since"}
              and isinstance(cfg.get("since"),str),"invalid automatic workflow")
         model=cfg.get("model",{})
         targets=cfg.get("targets",[])
@@ -41,6 +41,11 @@ def command(root,cfg):
         if "native_hermes_root" in cfg:
             need(selection=="gateway","native Hermes review requires the model gateway")
             args+=["--native-hermes-root",absolute(cfg["native_hermes_root"])]
+        if "mac_since" in cfg:
+            need(isinstance(cfg["mac_since"],str) and cfg["mac_since"] and selection=="gateway"
+                and not cfg.get("publish_drafts") and "trial" not in cfg,
+                "mac_since requires the gateway and dedicated three-host trials")
+            args+=["--mac-since",cfg["mac_since"]]
         if "gate_mode" in cfg:
             need(cfg["gate_mode"] in ("quality","replay"),"unsupported gate_mode")
             args+=["--gate-mode",cfg["gate_mode"]]
