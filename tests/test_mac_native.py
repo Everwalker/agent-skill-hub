@@ -13,8 +13,8 @@ import trial_rollout as trial
 FAKE = r'''
 import json, os, pathlib, shlex, subprocess, sys
 P = pathlib.Path
-home = P.home()
 host = P(sys.argv[0]).name
+home = P.cwd() if host=="agy" else P.home()
 args = sys.argv[1:]
 assert "TEST_PRIVATE" not in os.environ and sys.stdin.read() == ""
 assert "demo" not in args[-1] and "answer" not in args[-1]
@@ -26,7 +26,8 @@ answer = '{"answer":4}'
 def emit(kind, **fields):
     print(json.dumps(dict(type=kind, session_id="one", **fields)))
 if host == "codex":
-    assert args[:-1] == ["exec","--json","--sandbox","read-only","--skip-git-repo-check","--ephemeral"]
+    assert args[:-1] == ["exec","--json","--sandbox","read-only","--skip-git-repo-check","--ephemeral",
+                        "--ignore-user-config","--model","gpt-6.3-astra","-c",'model_reasoning_effort="low"']
     emit("thread.started")
     for path in (skill,task):
         emit("item.completed",item=dict(type="command_execution",command="cat "+shlex.quote(str(path)),
@@ -44,19 +45,19 @@ elif host == "hermes":
         emit("tool_result",name=name,tool_call_id=name,is_error=False,output=value)
     emit("result",exit_code=0,text=answer)
 else:
-    assert args[:-1] == ["--sandbox","--print"] and P.cwd()==home
-    hooks=json.loads((home/".agents/hooks.json").read_text())
-    def hook(kind,**kw):
-        event=dict(hookEventName=kind,cwd=str(home),workspacePaths=[str(home)],
-                   conversationId="12345678-1234-1234-1234-123456789abc",**kw)
-        subprocess.run(shlex.split(hooks[kind][0]["command"]),input=json.dumps(event),
-                       text=True,check=True,stdout=subprocess.PIPE)
-    hook("PreInvocation",lastUserInput=args[-1] if args[-1].startswith("Compute") else "")
-    for idx,path in enumerate((skill,task)):
-        hook("PostToolUse",stepIdx=idx,toolCall=dict(name="read_file",id=str(idx),args=dict(Path=str(path))))
+    assert args[:-1] == ["--output-format","stream-json","--sandbox","--print"] and P.cwd()==home
+    sid="12345678-1234-1234-1234-123456789abc"
+    def send(event,**kw):
+        print(json.dumps(dict(event=event,**kw)))
+    send("init",conversation_id=sid,init=dict(cwd=str(home)))
+    for idx,path in enumerate((skill,task,home/"result.json")):
+        name="read_file" if idx<2 else "write_file"
+        for state in ("ACTIVE","DONE"):
+            send("step_update",step_update=dict(conversation_id=sid,step_index=idx,state=state,
+                tool_name=name,tool_info=dict(name=name,parameters={"Path":str(path)},output="Read complete")))
     P("result.json").write_text(answer)
-    hook("Stop",terminationReason="NO_TOOL_CALL",fullyIdle=True)
-    print(answer)
+    send("result",result=dict(conversation_id=sid if args[-1].startswith("Compute") else "other",
+        status="SUCCESS",num_turns=1,response=answer))
 '''
 
 
@@ -103,13 +104,13 @@ class NativeTest(unittest.TestCase):
                 for path in ("task.json","result.json",".agents/hooks.json"):
                     self.assertFalse((home/path).exists())
 
-    def test_missing_nonce_and_existing_hooks(self):
+    def test_wrong_session_and_existing_hooks(self):
         home = self.prepare("antigravity")
         with self.assertRaises(ValueError):
             self.invoke(home,"No marker")
         hooks = home/".agents/hooks.json"
         hooks.write_text("keep")
-        with self.assertRaises(FileExistsError):
+        with self.assertRaisesRegex(ValueError,"unexpected trial hooks"):
             self.invoke(home)
         self.assertEqual(hooks.read_text(),"keep")
         self.assertFalse((home/"task.json").exists())

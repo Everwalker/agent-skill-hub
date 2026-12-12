@@ -21,6 +21,19 @@ class MacCycle(unittest.TestCase):
         fixture.args.mac_since="2026-12-12T00:00:00Z"
         service.setup(self.h)
 
+    def test_confirmed_missing_preserves_rows_and_reappearing_revision(self):
+        from types import SimpleNamespace
+        source=SimpleNamespace(identity="same",read=lambda _:None)
+        uri=learn.ROOT_URI+"/missing.md"
+        listing=lambda _:([(uri,1.0)],False)
+        service.state.discover(self.h,"stream",listing,0,source=source.identity)
+        with service.state.store(self.h) as c:
+            c.execute("UPDATE auto_jobs SET status='dead-letter', attempts=3, error_code='invalid_input'")
+        self.assertEqual(service.reconcile_sources(self.h,source),{"not_found":1})
+        self.assertEqual(service.inspect_queue(self.h)["counts"],{"source_missing":1})
+        service.state.discover(self.h,"stream",listing,0,source=source.identity)
+        self.assertEqual(service.inspect_queue(self.h)["counts"],{"discovered":1})
+
     def test_known_results_are_private_before_three_receipts(self):
         def draft(_):
             obj=original.LearningRoute.draft(self.f,None)

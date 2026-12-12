@@ -171,3 +171,55 @@ def main():
 
 if __name__=="__main__":
     main()
+
+
+def verify_stream(root,trace,work,installed,expected,session,input_file,result_file):
+    """Accept one native agy stream bound to a fresh work directory and exact file reads."""
+    c.require(isinstance(session,str) and SESSION.fullmatch(session),"invalid conversation")
+    events=[json.loads(line) for line in c.within(root,trace).read_bytes().splitlines() if line.strip()]
+    c.require(2<=len(events)<=512 and all(isinstance(row,dict) for row in events),"invalid event stream")
+    first,last=events[0],events[-1]
+    c.require(first.get("event")=="init" and first.get("conversation_id")==session
+              and first.get("init",{}).get("cwd")==str(work) and last.get("event")=="result",
+              "conversation or workspace mismatch")
+    started={}
+    seen=[]
+    allowed={str(installed):"skill",str(work/input_file):"input",str(work/result_file):"result"}
+    for row in events[1:-1]:
+        c.require(row.get("event")=="step_update","unexpected session boundary")
+        step=row["step_update"]
+        c.require(step.get("conversation_id")==session,"mixed sessions")
+        if not step.get("tool_name"):
+            continue
+        info=step.get("tool_info",{})
+        path=info.get("parameters",{}).get("Path")
+        name=step["tool_name"]
+        index=step["step_index"]
+        c.require(type(index) is int and index>=0 and name==info.get("name")
+                  and path in allowed and name==("write_file" if allowed[path]=="result" else "read_file")
+                  and not any(x.get("error") or x.get("is_error") for x in (row,step,info)),
+                  "unexpected trial operation")
+        if step.get("state")=="ACTIVE":
+            started[index]=(name,path)
+        else:
+            c.require(step.get("state")=="DONE" and started.pop(index,None)==(name,path),
+                      "unpaired native tool step")
+            if name=="read_file":
+                out=info.get("output")
+                c.require(isinstance(out,str) and out and not re.search(
+                    r"(?i)error|denied|not found|failed|无法|失败",out),"unconfirmed native read")
+            seen.append((allowed[path],index))
+    result=last["result"]
+    c.require(not started and result.get("conversation_id")==session and result.get("status")=="SUCCESS"
+              and result.get("num_turns")==1 and not result.get("error"),"incomplete native run")
+    order=any(k=="skill" and any(k2=="input" and j>i and
+              any(k3=="result" and z>j for k3,z in seen) for k2,j in seen) for k,i in seen)
+    response=result.get("response")
+    if isinstance(response,str):
+        response=json.loads(response)
+    value=json.loads(c.within(root,result_file).read_bytes())
+    exact=all(isinstance(v,dict) and v==expected and all(type(v[k]) is type(x) for k,x in expected.items())
+              for v in (value,response))
+    return {"host":"antigravity","passed":order and exact,
+            "skill_read_observed":any(k=="skill" for k,_ in seen),
+            "local_tool_observed":order,"structured_answer_matched":exact,"turn_completed":True}

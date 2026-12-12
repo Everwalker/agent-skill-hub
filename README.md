@@ -1,5 +1,7 @@
 # Agent Skill Hub
 
+[本机三端自动学习与验收](docs/mac-handsfree.md) · 适用于开启 `mac_since` 的 macOS 安装。以下通用命令另有兼容模式。
+
 让 Codex、Antigravity 和 Hermes 复用同一套经过评测的技能。Skill Hub 以 OpenViking 为统一上下文与语义检索总线，结合本地 Git 版本库，自动从 OpenViking 经验、Hermes 原生自学技能和 Codex/Antigravity 会话收尾中提炼、校验并三端同步 `SKILL.md`。
 
 **Git 保存版本，OpenViking 提供检索。** 开启自动发布后，技能只写入自己的 OpenViking 私有库，不把技能公开给整个账号，也不把会话记录推到 GitHub。

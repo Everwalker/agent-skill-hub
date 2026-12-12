@@ -5,16 +5,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import secrets
 import selectors
-import shlex
 import signal
 import subprocess
-import sys
 import tempfile
 import time
 
-import antigravity_trial_receipt as receipt
 from evaluation_contracts import MAX_BYTES, require, within
 import trial_rollout as trial
 
@@ -55,21 +51,6 @@ def _create(stack, path, data, mode=0o600):
         stream.write(data)
 
 
-def _hooks(stack, home, fixture, installed, tag):
-    nonce = secrets.token_hex(16)
-    config = fixture/"binding.json"
-    binding = dict(workspace=str(home), installed=str(installed), input="task.json",
-                   result="result.json", tag=tag, bind_nonce=nonce)
-    _create(stack, config, json.dumps(binding).encode())
-    # The native hook schema takes one command string. Only trusted paths, no task text.
-    command = shlex.join([sys.executable, "-B", str(Path(receipt.__file__).resolve()),
-                          str(config), str(fixture/"trace")])
-    hooks = {event: [dict(type="command", command=command, timeout=10)]
-             for event in ("SessionStart", "PreInvocation", "PostToolUse", "Stop")}
-    _create(stack, home/".agents/hooks.json", json.dumps(hooks).encode())
-    return nonce
-
-
 def run(h, home: Path, host: str, name: str, tag: str, prompt: str,
         input_text: str, expected: dict):
     root = trial.target(h, home, host)
@@ -78,6 +59,8 @@ def run(h, home: Path, host: str, name: str, tag: str, prompt: str,
     require(len(raw) <= MAX_BYTES and isinstance(expected, dict) and expected
             and prompt.strip() and not prompt.lstrip().startswith("-"), "invalid fixed task")
     json.loads(raw)
+    prompt += (" If you consult any relevant procedure, read it in its own step first. "
+               "Then separately read the input file again before computing the result.")
     with ExitStack() as stack:
         lock = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         stack.callback(os.close, lock)
@@ -105,29 +88,45 @@ def run(h, home: Path, host: str, name: str, tag: str, prompt: str,
                    LANG="en_US.UTF-8", PYTHONDONTWRITEBYTECODE="1")
         client = Path.home()/".local/bin"/_CLIENT[host]
         if host == "codex":
-            env["CODEX_HOME"] = str(home/".codex")
+            # The CLI uses its own account, while skills come from the trial HOME.
+            env["CODEX_HOME"] = str(Path.home()/".codex")
             argv = [client, "exec", "--json", "--sandbox", "read-only", "--skip-git-repo-check",
-                    "--ephemeral", prompt+"\nRead task.json with cat task.json from this directory."]
+                    "--ephemeral", "--ignore-user-config", "--model","gpt-6.3-astra",
+                    "-c",'model_reasoning_effort="low"',prompt+"\nRead task.json with cat task.json from this directory."]
         elif host == "hermes":
             env["HERMES_HOME"] = str(home/".hermes")
             argv = [client, "chat", "--oneshot", "--format", "stream-json", "--toolsets", "skills,file",
                     "-q", prompt + "\nRead task.json at " + str(task)]
+            checkout=Path.home()/".hermes/hermes-agent"
+            if home.parent==Path.home()/".hermes/profiles" and (checkout/"pm/environments.py").is_file():
+                # Use the application's normal profile selection. Never copy any account data.
+                env.update(HOME=str(Path.home()),HERMES_HOME=str(home),HERMES_DISABLE_LAZY_INSTALLS="1")
+                argv[2:2]=["--ignore-user-config","--source","tool","--provider","openai-codex",
+                           "--model","gpt-6.3-astra","--reasoning","low"]
+                argv[1:1]=["--profile",home.name]
+            elif (checkout/"pm/environments.py").is_file():
+                from native_hermes_review import installed_python
+                python=installed_python(checkout.resolve())
+                env.update(PYTHONPATH=str(checkout),HERMES_DISABLE_LAZY_INSTALLS="1")
+                argv=[python,"-B","-m","hermes_cli.main",*argv[1:]]
         else:
+            # Antigravity discovers trial skills through the dedicated workspace.
+            env["HOME"]=str(Path.home())
             result = home/"result.json"
             require(not os.path.lexists(result), "occupied result path")
-            nonce = _hooks(stack, home, fixture, root/name/"SKILL.md", tag)
+            require(not os.path.lexists(home/".agents/hooks.json"),"unexpected trial hooks")
             stack.callback(result.unlink, missing_ok=True)
-            argv = [client, "--sandbox", "--print",
-                    prompt + "\nAlso write the identical JSON to result.json. [trial:" + nonce + "]"]
+            argv = [client, "--output-format", "stream-json", "--sandbox", "--print",
+                    prompt + "\nAlso write the identical JSON to result.json using write_file. Use read_file for every read."]
         output = _invoke(argv, work, env)
         if host == "antigravity":
-            session = within(fixture, "trace.binding").read_text().strip()
+            first=next((line for line in output.splitlines() if line.strip()),b"{}")
+            session=json.loads(first).get("conversation_id")
+            _create(stack,fixture/"trace",output)
             answer = within(home, "result.json").read_bytes()
-            require(isinstance(json.loads(output), dict) and output.strip() == answer.strip(),
-                    "unbound native answer")
             _create(stack, fixture/"result.json", answer)
             _create(stack, fixture/"task.json", within(home, "task.json").read_bytes())
-            contract.update(conversation=session, input="task.json", result="result.json")
+            contract.update(conversation=session, input="task.json", result="result.json", stream=True)
         else:
             _create(stack, fixture/"trace", output)
         _create(stack, fixture/"contract.json", json.dumps(contract).encode())

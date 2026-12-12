@@ -89,6 +89,23 @@ def inspect_queue(h):
     return {"counts":counts,"oldest_source":first,"daily_budget_used":spends}
 
 
+def reconcile_sources(h,reader):
+    # Migrate only historical, pre-body failures. No persistence of the returned text.
+    with state.store(h) as c:
+        missing=c.execute("""SELECT DISTINCT uri FROM auto_jobs WHERE source=? AND seeded=0
+            AND status IN ('retry','dead-letter') AND content_sha IS NULL
+            AND error_code='invalid_input' LIMIT 8""",(reader.identity,)).fetchall()
+    resolved=0
+    for (uri,) in missing:
+        if ov_hub.EXPERIENCE.fullmatch(uri) and reader.read(uri) is None:
+            with state.store(h) as c:
+                resolved+=c.execute("""UPDATE auto_jobs SET status='source_missing',retry_at=0,
+                    error_code='not_found' WHERE uri=? AND source=? AND seeded=0 AND content_sha IS NULL
+                    AND status IN ('retry','dead-letter') AND error_code='invalid_input'""",
+                    (uri,reader.identity)).rowcount
+    return {"not_found":resolved}
+
+
 def offer(h,a,reader,local,since,now):
     rows=[(r,row) for r in (reader,local) for row in state.due(h,since,source=r.identity,now=now)]
     if not rows:
@@ -112,6 +129,11 @@ def offer(h,a,reader,local,since,now):
                 status=state.retry(h,job,"inference_unavailable")
             elif status!="awaiting_feedback":
                 state.mark(h,job,status)
+        except ov_hub.MissingMemory:
+            status="source_missing"
+            with state.store(h) as c:
+                c.execute("""UPDATE auto_jobs SET status='source_missing',attempts=attempts+1,
+                    error_code='not_found',retry_at=0 WHERE id=?""",(job,))
         except q.Offline:
             status=state.retry(h,job,"inference_unavailable")
             counts[status]+=1
@@ -125,14 +147,16 @@ def offer(h,a,reader,local,since,now):
     return {"model":route.model,"processed":dict(counts)}
 
 
-def pilots(h):
+def pilots(h,hermes_home=None):
     base=h.ROOT.parent/"PrivateTrials"
     result=[]
     for host in trials.HOSTS:
-        home=base/host
+        home=(hermes_home/"profiles/skillhub-pilot" if host=="hermes" and hermes_home else base/host)
         q.must(not any(x.is_symlink() for x in (home,*home.parents)),"redirected pilot")
         if not home.exists():
             home.mkdir(mode=0o700,parents=True)
+            if host=="hermes" and hermes_home:
+                q.atomic(home/"config.yaml",b"model:\n  default: gpt-6.3-astra\n  provider: openai-codex\n",0o600)
             q.atomic(home/".skillhub-trial-home.json",h.dump({"version":1,"host":host}).encode(),0o600)
         trials.target(h,home,host)
         result.append((home,host))
@@ -302,7 +326,7 @@ def run(h,a,reader,publisher):
         setup(h)
         health=Health(h)
         local=turn_review.Reader(h,q)
-        targets=pilots(h)
+        targets=pilots(h,a.sync_hermes_home)
         stream=hashlib.sha256(json.dumps([reader.identity,since,None]).encode()).hexdigest()
         def listing():
             n=state.discover(h,stream,lambda offset:learn.experience_page(reader,offset,since),
@@ -314,6 +338,7 @@ def run(h,a,reader,publisher):
         while True:
             step=health.stage
             step("discovery",listing)
+            step("sources",lambda:reconcile_sources(h,reader))
             step("handoff",lambda: (turn_review.discover(state,h,activation) or {}))
             step("drafts",lambda:private_drafts(h))
             step("hermes",lambda:{"changes":len(hermes_bridge.ingest_recent(h,a.sync_hermes_home,since=activation))})

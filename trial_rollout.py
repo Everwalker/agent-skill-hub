@@ -27,7 +27,10 @@ def target(h,home,host):
     q.must(not marker.is_symlink() and stat.S_ISREG(mode.st_mode) and mode.st_uid==os.getuid()
            and not mode.st_mode & 0o077 and mode.st_size<=128,"missing protected pilot marker")
     q.must(h.read_json(marker)=={"host":host,"version":1},"pilot marker does not bind this native host")
-    root=home/(".agents/skills" if host=="antigravity" else h.TARGETS[host])
+    if host=="hermes" and home.parent==Path.home()/".hermes/profiles":
+        root=home/"skills"
+    else:
+        root=home/(".agents/skills" if host=="antigravity" else h.TARGETS[host])
     q.must(not any(p.is_symlink() for p in (root,*root.parents)),"redirected native target")
     return root
 
@@ -191,7 +194,7 @@ def outcome(h,home,host,name,tag,fixture,contract):
     name=h.skill_name(name)
     c=json.loads(checks.within(fixture,contract).read_bytes())
     q.must(isinstance(c,dict) and set(c)==({"tag","skill","package_sha256","checks","trace","expected"} |
-                        ({"conversation","input","result"} if host=="antigravity" else set()))
+                        (({"conversation","input","result"} | ({"stream"} if c.get("stream") is True else set())) if host=="antigravity" else set()))
            and c["tag"]==tag and c["skill"]==name and isinstance(c["checks"],list)
            and 1<=len(c["checks"])<=16 and isinstance(c["expected"],dict) and bool(c["expected"]),
            "invalid approved outcome contract")
@@ -205,7 +208,11 @@ def outcome(h,home,host,name,tag,fixture,contract):
         installed=root/name/"SKILL.md"
         if host=="antigravity":
             import antigravity_trial_receipt
-            result=antigravity_trial_receipt.verify(fixture,c["trace"],installed,c["expected"],
+            if c.get("stream"):
+                result=antigravity_trial_receipt.verify_stream(fixture,c["trace"],home,installed,c["expected"],
+                                                               c["conversation"],c["input"],c["result"])
+            else:
+                result=antigravity_trial_receipt.verify(fixture,c["trace"],installed,c["expected"],
                                                     c["conversation"],tag,c["input"],c["result"])
         elif host=="codex":
             tasks=[x for x in c["checks"] if x.get("kind")=="sha256" and x.get("file")=="work/task.json"]

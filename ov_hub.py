@@ -52,6 +52,9 @@ def lan_http_allowed(host):
 class RetryableOpenViking(ValueError):
     pass
 
+class MissingMemory(ValueError):
+    """The source returned a definitive not-found response, not a transport failure."""
+
 class API:
     def __init__(self, url, key, account=None, user=None):
         u = urllib.parse.urlsplit(url)
@@ -107,6 +110,8 @@ class API:
         """Read one private memory, accepting the preference root as well as experiences."""
         hub.must(MEMORY_URI.fullmatch(uri), "provide one exact private memory Markdown URI")
         raw = self.read(uri)
+        if raw is None:
+            raise MissingMemory("memory no longer available")
         hub.must(raw and len(raw.encode()) <= 32000, "missing or oversized memory")
         return raw
 

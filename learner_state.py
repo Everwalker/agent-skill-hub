@@ -54,6 +54,9 @@ def discover(h,stream,page,since,only=None,budget=8,source=""):
                     cur=c.execute("""INSERT OR IGNORE INTO auto_jobs(id,uri,stamp,source)
                                      VALUES (?,?,?,?)""",(event_id,uri,stamp,source))
                     staged+=cur.rowcount
+                    # Only the exact source revision reappearing may reopen a missing job.
+                    c.execute("""UPDATE auto_jobs SET status='discovered',retry_at=0,error_code=''
+                              WHERE id=? AND status='source_missing' AND attempts<8""",(event_id,))
                     touched.add(uri)
                     latest[uri]=max(stamp,latest.get(uri,stamp))
             # Only this listing confirms a revision, even if it was already queued.
