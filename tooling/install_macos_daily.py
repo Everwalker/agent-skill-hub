@@ -3,11 +3,25 @@ import argparse,json,os,shlex,shutil,sys,tempfile,tomllib
 from pathlib import Path
 p=argparse.ArgumentParser(description=__doc__)
 p.add_argument("--apply",action="store_true")
+p.add_argument("--handsfree",action="store_true",help="hand off to the three-host registry without direct installation")
+p.add_argument("--capture-root",action="append",default=[],help="explicit additional workspace root, repeatable")
 a=p.parse_args()
 home=Path.home().resolve()
 source=Path(__file__).resolve().parents[1]
 base=home/"Library/Application Support/AgentSkillHub"
 target=base/"DailyAdapter"
+if a.capture_root and not a.handsfree:
+    sys.exit("--capture-root requires --handsfree")
+if a.handsfree:
+    from mac_install import _wrapper
+    runtime=base/"OpenViking/registry"
+    for filename in ("daily.py","turn_review.py","mac_service.py","skillctl"):
+        path=runtime/filename
+        if not path.is_file() or path.resolve()!=path or path.read_bytes()!=(source/filename).read_bytes():
+            sys.exit("Provision the matching OpenViking registry first.")
+    if any(not Path(d).is_absolute() or not Path(d).is_dir() or os.pathsep in d for d in a.capture_root):
+        sys.exit("Use existing absolute capture roots without colons.")
+    wrapper=_wrapper(str(runtime/"daily.py"),a.capture_root).decode()
 backup=base/"daily-preinstall-config"
 names=["daily.py","skillctl","hub_v3.py","skill_governance.py","turn_review.py","experience_triage.py"]
 paths=[
@@ -56,9 +70,12 @@ def atomic(path,text,mode):
         os.chmod(tmp,mode); os.replace(tmp,path)
     finally:
         Path(tmp).unlink(missing_ok=True)
-for name in names:
-    shutil.copy2(source/name,target/name)
-    (target/name).chmod(0o600)
+if a.handsfree:
+    atomic(target/"daily.py",wrapper,0o600)
+else:
+    for name in names:
+        shutil.copy2(source/name,target/name)
+        (target/name).chmod(0o600)
 written=[]
 try:
     for i,(path,text) in enumerate(zip(paths,new)):
