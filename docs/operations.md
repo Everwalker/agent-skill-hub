@@ -1,6 +1,6 @@
 # Skill Hub 运行手册
 
-如果是第一次使用，请先按[项目首页](../README.md)完成合成验收。早期项目试点和手工发布不是日常自动学习的前置步骤。
+第一次使用请按[项目首页](../README.md)完成安装与验证。macOS 三端自动模式请优先查看[交接与状态](mac-handsfree.md#交接与状态)和[旧版升级](mac-setup.md#旧版升级)。下文也涵盖早期单独运行的学习器和手工命令。
 
 ## 部署配置
 
@@ -12,6 +12,7 @@
 | `SKILLHUB_OV_PUBLISHER_KEY` | 仅在启用发布时使用，授予目标私有库的必要权限。 |
 | `SKILLHUB_OV_PUBLISHER_USER` | 发布身份；同一用户的 Agent 才能复用该私有库。 |
 | `SKILLHUB_OV_ACCOUNT` | 服务要求显式账号头时填写。 |
+| `SKILLHUB_OV_ROLE_BROKER` | 个人服务可设为 `1`，改由本地受限进程访问客户端配置。仅用于不需要显式账号头的部署，详见[单密钥说明](mac-handsfree.md#同用户单密钥部署)。 |
 
 凭据由服务管理器或本地密钥存储注入，不放进 Git 和 Agent 配置。使用服务端权限约束读写范围。
 
@@ -22,6 +23,8 @@
 - **长期运行**：把完整命令配置到用户级服务，在 macOS 可用 LaunchAgent。保留同一份仓库和 `--since` 水位，不要每次重启都改成当前时间。同一工作副本只运行一个发布进程。仓库不包含面向所有机器的自动注册服务。
 
 ## 评测与存储边界
+
+启用 `mac_since` 的三端自动模式要求质量检查、独立对照和三端同版本试用。使用统计仅用于观察。此模式不接受 `--publish-drafts`，不适用下文的旧版直接晋升方式。
 
 - 只扫描上线后修改、归属当前账号的私有经验文件；旧文件若被新会话更新，可能成为新输入。后台把发现的任务和扫描位置一起保存，后续轮询分批继续；同时复查目录开头并循环对账，不依赖递归列表严格按时间排序。
 - `auto_learn.py` 的默认闸门是 `--gate-mode quality`：先做确定性的格式、触发条件与安全红线检查（`SKILL.md` 包格式、描述长度、`applies_when` 与 `does_not_apply` 条件、具体步骤、验收，外加 `scrub_check` 与 `AUTO_HOLD`/`HARD` 红线），再由 `auto_learn.py` 接入的一次独立模型调用复核触发条件与步骤是否连贯，该模式不生成盲测集。`hub_v3.evaluate_quality` 自身的模型复核回调是可缺省的可选参数，因此 `skillctl drain` 仍默认 `--gate-mode replay`。显式改用 `--gate-mode replay` 时才做闭卷对照：用正向、边界和负向用例比较无技能、旧版和候选，用例由另一轮调用只从经验生成，测试生成器不读取候选，更新时保留核心正向、边界和全部负向用例，其余回归用例按最近使用的窗口滚动，旧用例仍留在 Git 历史。在 `auto_learn.py` 下，带实测观测（`verified_observations`）、负责人确认的偏好修正（`owner_confirmed_preference`）或由使用遥测晋升的版本记为 `verified`（注：适用范围反馈本身不是执行证据，手工 `skillctl approve` 也不会写入 `maturity: "verified"`）；结构化经验草稿（`structured_experience`）与 Hermes 原生回流一律从 `auto-draft` 开始；其余没有显式指定成熟度的自动发布新版本记为 `trial`（评测等级 L1）。评测通过不代表已通过真实工具执行或宿主任务验收。安全和质量检查不等于完整隐私保证。
