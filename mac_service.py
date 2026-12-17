@@ -202,6 +202,9 @@ def pilots(h,hermes_home=None):
                 q.atomic(home/"config.yaml",b"model:\n  default: gpt-6.3-astra\n  provider: openai-codex\n",0o600)
             q.atomic(home/".skillhub-trial-home.json",h.dump({"version":1,"host":host}).encode(),0o600)
         trials.target(h,home,host)
+        if host=="hermes" and home.name=="skillhub-pilot":
+            import mac_native
+            mac_native.restore_parked(home)
         result.append((home,host))
     return result
 

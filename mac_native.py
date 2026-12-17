@@ -1,5 +1,5 @@
 """macOS trials. Only the trusted fixed-task scheduler supplies prompt and data."""
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, contextmanager, suppress
 import fcntl
 import hashlib
 import json
@@ -16,6 +16,49 @@ import trial_rollout as trial
 
 _TIMEOUT = 180
 _CLIENT = {"codex": "codex", "hermes": "hermes", "antigravity": "agy"}
+
+
+def restore_parked(home):
+    lease=home/".skillhub-parked-during-trial"
+    marker=home/"gateway.parked"
+    if os.path.lexists(lease):
+        require(lease.is_file() and not lease.is_symlink() and lease.stat().st_size==0,
+                "invalid trial parking marker")
+        if not os.path.lexists(marker):
+            lease.rename(marker)
+        elif marker.is_file() and not marker.is_symlink():
+            lease.unlink()
+
+
+@contextmanager
+def hermes_window(home,timeout=50):
+    """A multiplexing gateway must serve the dedicated profile for one shot only."""
+    require(home==Path.home()/".hermes/profiles/skillhub-pilot" and not home.is_symlink(),
+            "unexpected trial profile")
+    marker=home/"gateway.parked"
+    lease=home/".skillhub-parked-during-trial"
+    require(marker.is_file() and not marker.is_symlink() and marker.stat().st_size==0
+            and not os.path.lexists(lease),"pilot is not parked")
+    state=home.parent.parent/"gateway_state.json"
+    def roster():
+        status=json.loads(state.read_bytes())
+        require(status.get("gateway_state")=="running" and "default" in status.get("served_profiles",[]),
+                "default Hermes gateway unavailable")
+        return status["pid"],home.name in status["served_profiles"]
+    pid,served=roster()
+    require(not served,"pilot already served")
+    def wait_for(active):
+        deadline=time.monotonic()+timeout
+        while roster()!=(pid,active):
+            require(time.monotonic()<deadline,"Hermes profile transition timed out")
+            time.sleep(0.5)
+    marker.rename(lease)
+    try:
+        wait_for(True)
+        yield
+    finally:
+        restore_parked(home)
+        wait_for(False)
 
 
 def _invoke(argv, cwd, env):
@@ -100,6 +143,7 @@ def run(h, home: Path, host: str, name: str, tag: str, prompt: str,
             checkout=Path.home()/".hermes/hermes-agent"
             if home.parent==Path.home()/".hermes/profiles" and (checkout/"pm/environments.py").is_file():
                 # Use the application's normal profile selection. Never copy any account data.
+                stack.enter_context(hermes_window(home))
                 env.update(HOME=str(Path.home()),HERMES_HOME=str(home),HERMES_DISABLE_LAZY_INSTALLS="1")
                 argv[2:2]=["--ignore-user-config","--source","tool","--provider","openai-codex",
                            "--model","gpt-6.3-astra","--reasoning","low"]

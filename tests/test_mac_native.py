@@ -96,6 +96,26 @@ class NativeTest(unittest.TestCase):
     def invoke(self, home, prompt="Compute"):
         return native.run(self.h, home, home.name, "demo", "v1", prompt, '{"n": 2}\n', {"answer":4})
 
+    def test_gateway_serves_only_for_trial_and_recovers_after_interrupt(self):
+        home=self.base/".hermes/profiles/skillhub-pilot"
+        home.mkdir(parents=True)
+        marker=home/"gateway.parked"
+        lease=home/".skillhub-parked-during-trial"
+        marker.touch()
+        def roster(*args):
+            return json.dumps(dict(pid=12,gateway_state="running",served_profiles=
+                                   ["default"]+([] if marker.exists() else [home.name]))).encode()
+        with patch.object(Path,"read_bytes",roster):
+            with self.assertRaises(TimeoutError),native.hermes_window(home):
+                self.assertFalse(marker.exists())
+                self.assertTrue(lease.exists())
+                raise TimeoutError()
+            self.assertTrue(marker.exists())
+            marker.rename(lease)
+            native.restore_parked(home)
+            self.assertTrue(marker.exists())
+            self.assertFalse(lease.exists())
+
     def test_three_native_receipts(self):
         for host in trial.HOSTS:
             with self.subTest(host=host):
