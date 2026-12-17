@@ -18,6 +18,9 @@ import urllib.request
 class Offline(Exception):
     pass
 
+class WorkerBusy(ValueError):
+    pass
+
 def must(ok, msg):
     if not ok:
         raise ValueError(msg)
@@ -504,7 +507,7 @@ def drain(h,a):
                 import fcntl
                 fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except OSError as ex:
-            raise ValueError("worker already active") from ex
+            raise WorkerBusy("worker already active") from ex
         must(h.git("symbolic-ref","--short","HEAD")=="main" and not h.git("status","--porcelain"),
              "worker requires a clean main checkout")
         project=a.project.resolve() if a.project is not None else None

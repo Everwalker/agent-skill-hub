@@ -4,6 +4,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -132,6 +133,29 @@ class IncrementalTests(unittest.TestCase):
         self.assertEqual(second["usage"][0]["antigravity_loads"],1)
         self.assertEqual(second["usage"][0]["total_loads"],1)
 
+    def test_antigravity_daemon_walk_skips_working_copy_subtrees(self):
+        # Only the native logs chain feeds the incremental scan; a working-copy log with the
+        # same read never reaches a scanner, gets no cursor row, and records no event.
+        ag=self.root/".gemini/antigravity/brain/conv9"
+        native=ag/".system_generated/logs/transcript.jsonl"
+        native.parent.mkdir(parents=True)
+        scratch=ag/"scratch/run/transcript.jsonl"
+        scratch.parent.mkdir(parents=True)
+        line=json.dumps(dict(tool="read_file",status="completed",
+                             path="~/.gemini/config/skills/"+AUDIT+"/SKILL.md"))+"\n"
+        native.write_text(line,encoding="utf-8")
+        scratch.write_text(line,encoding="utf-8")
+        first=self.scan()
+        self.assertEqual((first["files_scanned"],first["new_events"]),(1,1))
+        self.assertEqual(first["files_scanned_by_host"],{"codex":0,"hermes":0,"antigravity":1})
+        self.assertEqual(first["usage"][0]["total_loads"],1)
+        self.assertEqual(self.scan()["files_scanned"],0)
+        cursors=sqlite3.connect(self.root/".skillhub-state/queue.sqlite3")
+        self.addCleanup(cursors.close)
+        with cursors:
+            origins=[row[0] for row in cursors.execute("SELECT origin FROM usage_cursors")]
+        self.assertEqual([o.split(":",1)[0] for o in origins],["antigravity"])
+
     def test_hermes_document_append_preserves_release(self):
         path=self.root/".hermes/sessions/session.json"
         path.parent.mkdir(parents=True)
@@ -228,6 +252,36 @@ class ScanTests(unittest.TestCase):
             "{ not json"))+"\n")
         found=u.scan_antigravity_logs(self.logs/"antigravity",MANAGED)
         self.assertEqual({x["skill"] for x in found},{AUDIT,BATCH})
+    def ag_event(self,skill):
+        return json.dumps({"type":"tool_call","status":"completed","tool":"read_file",
+                           "args":{"path":"/home/dev/.gemini/config/skills/"+skill+"/SKILL.md"}})
+    def write_ag(self,name,text):
+        path=self.logs/"antigravity"/name
+        path.parent.mkdir(parents=True,exist_ok=True)
+        path.write_text(text+"\n",encoding="utf-8")
+    def test_antigravity_scan_is_limited_to_native_log_locations(self):
+        # Confirmed log locations are the <conversation>/.system_generated/logs subtree (its
+        # rotation subdirectories included) and the shallow pre-native levels. Scratch,
+        # upload and working-copy subtrees, and linked conversation directories, are never
+        # walked, while a root shaped like one conversation keeps its own logs chain.
+        self.write_ag("conv1/.system_generated/logs/transcript.jsonl",self.ag_event(AUDIT))
+        self.write_ag("conv1/.system_generated/logs/chunks/transcript/00000001.jsonl",
+                      self.ag_event(BATCH))
+        self.write_ag("conv2/turns.jsonl",self.ag_event(AUDIT))
+        self.write_ag("conv1/scratch/work/windows/transcript.jsonl",self.ag_event(STALE))
+        self.write_ag("conv1/.user_uploaded/imported.jsonl",self.ag_event(STALE))
+        outside=self.base/"ag-outside/conv3/.system_generated/logs"
+        outside.mkdir(parents=True)
+        (outside/"transcript.jsonl").write_text(self.ag_event(STALE)+"\n",encoding="utf-8")
+        (self.logs/"antigravity"/"conv-link").symlink_to(self.base/"ag-outside/conv3")
+        found=u.scan_antigravity_logs(self.logs/"antigravity",MANAGED)
+        self.assertEqual({x["skill"] for x in found},{AUDIT,BATCH})
+        self.assertEqual(len({x["session_id"] for x in found}),3)
+        names={p.relative_to(self.logs/"antigravity"/"conv1").as_posix()
+               for p in u.antigravity_log_files(self.logs/"antigravity"/"conv1")}
+        self.assertEqual(names,{".system_generated/logs/transcript.jsonl",
+                                ".system_generated/logs/chunks/transcript/00000001.jsonl"})
+        self.assertEqual([p.name for p in u.antigravity_log_files(self.logs/"absent")],[])
     def test_symlinked_directories_are_never_scanned(self):
         outside=self.base/"outside.jsonl"
         outside.write_text(codex_read("mcp.openviking.read",AUDIT)+"\n",encoding="utf-8")
@@ -534,6 +588,26 @@ class TelemetryTests(unittest.TestCase):
         self.assertEqual((again["promotions"],again["lifecycle"]["promote_candidates"]),([],[]))
         self.assertEqual({x["total_loads"] for x in again["usage"]},{2,3})
         self.assertEqual(len(self.git("log","--format=%H","--grep=Promote").splitlines()),2)
+    def test_antigravity_working_copy_logs_are_outside_the_cli_scan(self):
+        # The daemon-shaped brain layout is only trusted inside the native logs chain;
+        # a working-copy transcript under <conversation>/scratch is never observed.
+        self.release(AUDIT); self.release(BATCH)
+        ag=self.logs/"antigravity"
+        def ag_read(skill):
+            return json.dumps({"type":"tool_call","status":"completed","tool":"read_file",
+                               "args":{"path":"/home/dev/.gemini/config/skills/"+skill+"/SKILL.md"}})
+        native=ag/"conv-a/.system_generated/logs/transcript.jsonl"
+        native.parent.mkdir(parents=True)
+        native.write_text(ag_read(AUDIT)+"\n",encoding="utf-8")
+        draft=ag/"conv-a/scratch/copy/transcript.jsonl"
+        draft.parent.mkdir(parents=True)
+        draft.write_text(ag_read(BATCH)+"\n",encoding="utf-8")
+        first=json.loads(self.cli())
+        self.assertEqual((first["observations"],first["new_events"]),(1,1))
+        self.assertEqual(first["observations_by_host"],{"codex":0,"hermes":0,"antigravity":1})
+        totals={x["skill"]:x for x in first["usage"]}
+        self.assertEqual(set(totals),{AUDIT})
+        self.assertEqual(totals[AUDIT]["antigravity_loads"],1)
     def test_hermes_bridge_auto_draft_promotes_by_usage_with_a_fresh_tag(self):
         # The bridge releases honest auto-drafts; usage promotion turns one into a canonical
         # verified patch release that validate and tagged governance accept cleanly.

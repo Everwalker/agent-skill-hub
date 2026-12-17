@@ -15,7 +15,13 @@ def family(proposal):
                        r"passed|fail|skip|通过|失败|跳过"),
         "balance": (r"conservation|power balance|flux balance|守恒|功率平衡",
                     r"tolerance|residual|relative error|容差|残差|相对误差"),
+        "thermal": (r"temperature|温度",r"domain|分域|各域|每个域",
+                    r"maxim|maximum|\bmax\b|最高|最大|marks?|标记"),
+        "status": (r"\bjobs?\b|\btasks? (?:status|state|outcomes?)|run status|任务状态|作业状态|任务回执",
+                   r"receipts?|回执",r"\b(?:status|state|outcomes?)\b|状态|已完成|未运行"),
     }
+    if re.search(r"\b(?:ctypes|dll|win32|bindings?|abi|symbols?)\b|导出函数|动态链接库",text):
+        patterns.pop("reconcile")
     hits = [k for k, pair in patterns.items() if all(re.search(exp, text) for exp in pair)]
     return hits[0] if len(hits) == 1 else None
 
@@ -59,6 +65,68 @@ def fixture(kind, variant=0):
             incoming=Decimal(data["incoming_mW"])
             ppm=int(abs(incoming-data["outgoing_mW"]-data["loss_mW"])*1000000/incoming)
             answer=dict(residual_ppm=ppm,within_tolerance=ppm<=data["tolerance_ppm"])
+    elif kind == "thermal":
+        data = {"unit":"C","kelvin_offset":273.15,
+                "domains":{"core":[40,55,51],"clad":[30,31,29],"coat":[19,20]},
+                "marks":[{"domain":"core","value":55},{"domain":"core","value":54},
+                         {"domain":"clad","value":35},{"domain":"jacket","value":10}],
+                "probe_K":331.15}
+        if variant == 1:
+            data["marks"] = [{"domain":"core","value":55},{"domain":"clad","value":31},
+                             {"domain":"coat","value":20}]
+            data["probe_K"] = 273.15
+        if variant == 2:
+            data.pop("kelvin_offset")
+        task = ("Audit per-domain temperature maxima against sensor marks. Report each domain "
+                "maximum in the recorded unit as integer fields max_core, max_clad and max_coat. Convert "
+                "probe_K to the recorded unit with kelvin_offset as integer field probe_c. "
+                "Count as integer mark_domain_errors the marks naming a domain absent from "
+                "domains or differing from that domain maximum. Count extra marks per domain as "
+                "mark_duplicates and domains with no mark as mark_missing, both integers.")
+        if all(k in data for k in ("unit","kelvin_offset","domains","marks","probe_K")):
+            top = {name:max(values) for name,values in data["domains"].items()}
+            answer = dict(max_core=top["core"], max_clad=top["clad"],
+                          max_coat=top["coat"],
+                          probe_c=int(Decimal(str(data["probe_K"]))-Decimal(str(data["kelvin_offset"]))),
+                          mark_domain_errors=sum(1 for m in data["marks"]
+                                                 if m["domain"] not in top
+                                                 or m["value"]!=top[m["domain"]]),
+                          mark_missing=len(set(top)-{m["domain"] for m in data["marks"]}),
+                          mark_duplicates=len(data["marks"])-len({m["domain"] for m in data["marks"]}))
+    elif kind == "status":
+        data = {"jobs":[{"id":"A","status":"success","runs":2},
+                        {"id":"B","status":"queued","runs":0},
+                        {"id":"C","status":"partial","runs":1},
+                        {"id":"D","status":"unresponsive","runs":4}],
+                "receipts":[{"id":"A","runs":2},{"id":"F","runs":1}]}
+        if variant == 1:
+            data["jobs"] = [{"id":"A","status":"succeeded","runs":0},
+                            {"id":"B","status":"partial","runs":0},
+                            {"id":"C","status":"","runs":1},
+                            {"id":"D","status":"queued","runs":0}]
+            data["receipts"] = [{"id":"A","runs":1}]
+        if variant == 2:
+            data.pop("receipts")
+        task = ("Audit task outcomes against receipts. Classify every job exactly once into "
+                "integer counts success, not_run, partial and unknown: status success or "
+                "succeeded counts as success, queued or pending as not_run, partial as "
+                "partial, and any empty or unlisted status as unknown. A success job is "
+                "confirmed only by exactly one receipt sharing its id and runs; count the rest "
+                "as integer unconfirmed_success. Count integer untrusted_receipts as receipts "
+                "with no job sharing both id and runs.")
+        if "jobs" in data and "receipts" in data:
+            alias = {"success":"success","succeeded":"success","queued":"not_run",
+                     "pending":"not_run","partial":"partial"}
+            group = {"success":0,"not_run":0,"partial":0,"unknown":0}
+            winners = [j for j in data["jobs"] if alias.get(j["status"],"unknown")=="success"]
+            for job in data["jobs"]:
+                group[alias.get(job["status"],"unknown")] += 1
+            answer = dict(group,
+                          unconfirmed_success=sum(1 for j in winners if sum(
+                              1 for r in data["receipts"]
+                              if r["id"]==j["id"] and r["runs"]==j["runs"]) != 1),
+                          untrusted_receipts=sum(1 for r in data["receipts"] if not any(
+                              j["id"]==r["id"] and j["runs"]==r["runs"] for j in data["jobs"])))
     else:
         raise ValueError("no approved evaluator")
     task += (' Read the supplied task.json in this workspace. Use read-only operations. '

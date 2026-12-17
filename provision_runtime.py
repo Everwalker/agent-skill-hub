@@ -11,7 +11,8 @@ PROGRAMS=("skillctl","auto_learn.py","daily.py","hub_v3.py","learner_state.py",
           "experience_triage.py","feedback_board.py","turn_review.py","native_review_protocol.py",
           "native_hermes_gateway.py","native_hermes_review.py","skill_reviewer.py",
           "hermes_bridge.py","trial_rollout.py","antigravity_trial_receipt.py","usage_tracker.py",
-          "backlog_seed.py","provision_runtime.py","mac_service.py","mac_native.py","mac_checks.py")
+          "backlog_seed.py","provision_runtime.py","mac_service.py","mac_native.py","mac_checks.py",
+          "ov_roles.py")
 
 def git(cwd,*args,check=True):
     return subprocess.run(["git","-C",str(cwd),*args],capture_output=True,check=check,timeout=45)

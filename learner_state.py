@@ -34,6 +34,8 @@ def store(h):
         c.execute("CREATE INDEX IF NOT EXISTS auto_jobs_due ON auto_jobs(status,retry_at,stamp)")
         c.execute("CREATE INDEX IF NOT EXISTS auto_jobs_sha ON auto_jobs(content_sha,status)")
         c.execute("CREATE INDEX IF NOT EXISTS auto_jobs_revision ON auto_jobs(source,uri,stamp)")
+        c.execute("""CREATE TABLE IF NOT EXISTS retry_counts(
+            job TEXT, reason TEXT, n INTEGER NOT NULL, PRIMARY KEY(job,reason))""")
         yield c
 
 def discover(h,stream,page,since,only=None,budget=8,source=""):
@@ -112,13 +114,19 @@ def retry(h,event_id,error_code,limit=TRANSIENT_LIMIT,now=None):
     now=time.time() if now is None else now
     with store(h) as c:
         c.execute("BEGIN IMMEDIATE")
-        row=c.execute("SELECT attempts FROM auto_jobs WHERE id=?",(event_id,)).fetchone()
+        row=c.execute("SELECT attempts,error_code FROM auto_jobs WHERE id=?",(event_id,)).fetchone()
         if row is None:
             return
-        count=row[0]+1
-        status="dead-letter" if count>=limit else "retry"
+        if row[0]==0:
+            c.execute("DELETE FROM retry_counts WHERE job=?",(event_id,))
+        elif row[1]:
+            c.execute("INSERT OR IGNORE INTO retry_counts VALUES (?,?,?)",(event_id,row[1],row[0]))
+        c.execute("""INSERT INTO retry_counts VALUES (?,?,1) ON CONFLICT(job,reason)
+                     DO UPDATE SET n=n+1""",(event_id,error_code))
+        count=c.execute("SELECT n FROM retry_counts WHERE job=? AND reason=?",(event_id,error_code)).fetchone()[0]
+        status="dead-letter" if limit is not None and count>=limit else "retry"
         c.execute("UPDATE auto_jobs SET attempts=?,status=?,retry_at=?,error_code=? WHERE id=?",
-                  (count,status,now+min(3600,60*2**min(count-1,6)),error_code,event_id))
+                  (row[0]+1,status,now+min(3600,60*2**min(count-1,6)),error_code,event_id))
         return status
 
 def summary(h):

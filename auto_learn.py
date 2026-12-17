@@ -148,6 +148,10 @@ def process(h,api,uri,ts,chooser,bench,review,a,event_id=None):
                 except ValueError:
                     reply=None
             route,reason,verdict=triage.choose(chooser,projection,info,reply[1] if reply else None)
+        if (getattr(a,"mac_since",None) and isinstance(api,turn_review.Reader)
+                and route=="candidate" and api.method_only(uri)):
+            # A reviewer cannot turn an unsupported host result into an observation.
+            route,reason="needs_evidence","no_observed_outcome"
         source=str(getattr(api,"identity",""))
         rec=None
         if verdict is not None:

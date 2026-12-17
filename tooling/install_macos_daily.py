@@ -51,10 +51,15 @@ tomllib.loads(new_codex)
 ch=json.loads(old[1]); ah=json.loads(old[3]); gm=json.loads(old[2])
 if "skillhub_local" in gm.setdefault("mcpServers",{}):
     sys.exit("Existing Antigravity skillhub_local MCP entry.")
+antih=handler("antigravity")
+if "agent-skill-hub" in ah:
+    sys.exit("Existing Antigravity agent-skill-hub hooks entry.")
+if any(isinstance(v,list) and any(h==antih for h in v) for v in ah.values()):
+    sys.exit("Legacy top-level SkillHub hooks in Antigravity config; migrate them first.")
 gm["mcpServers"]["skillhub_local"]={"command":sys.executable,"args":launch("mcp","antigravity")[1:]}
 for key in ("SessionStart","Stop"):
     ch.setdefault("hooks",{}).setdefault(key,[]).append({"hooks":[handler("codex")]})
-    ah.setdefault(key,[]).append(handler("antigravity"))
+    ah.setdefault("agent-skill-hub",{}).setdefault(key,[]).append(antih)
 new=[new_codex,*[json.dumps(x,ensure_ascii=False,indent=2)+"\n" for x in (ch,gm,ah)]]
 if not a.apply:
     print("Dry run: preserve existing user configuration and add four Skill Hub entries.")

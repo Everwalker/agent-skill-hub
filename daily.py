@@ -64,12 +64,30 @@ def db():
         CREATE TABLE IF NOT EXISTS queue
           (id TEXT PRIMARY KEY, agent TEXT, session TEXT, token TEXT, fingerprint TEXT UNIQUE,
            note TEXT, state TEXT DEFAULT 'staged', detail TEXT DEFAULT '', created INTEGER);
+        CREATE TABLE IF NOT EXISTS handoff_stats (
+           day INTEGER, agent TEXT, event TEXT, count INTEGER, last_at INTEGER,
+           PRIMARY KEY(day,agent,event));
         """)
         yield d
+
+def track(d,agent,event,n=1):
+    now=stamp()
+    d.execute("""INSERT INTO handoff_stats VALUES (?,?,?,?,?) ON CONFLICT(day,agent,event)
+        DO UPDATE SET count=count+excluded.count,last_at=excluded.last_at""",
+        (now//86400,agent,event,n,now))
+    d.execute("DELETE FROM handoff_stats WHERE day<?",(now//86400-30,))
+
+def expire(d):
+    cutoff=stamp()-180
+    for agent,count in d.execute("SELECT agent,count(*) FROM queue WHERE state='handoff' AND created<? GROUP BY agent",(cutoff,)).fetchall():
+        track(d,agent,"expired",count)
+    d.execute("DELETE FROM queue WHERE state='handoff' AND created<?",(cutoff,))
 def scoped(event,agent):
     if event.get("agent_type") or event.get("is_subagent") or event.get("subagentType"):
         return None
     raw=event.get("session_id") if agent=="codex" else event.get("conversationId")
+    if agent=="antigravity" and event.get("rootConversationId") not in (None,"",raw):
+        return None
     if not isinstance(raw,str) or not re.fullmatch(r"[\w.-]{8,160}",raw): return None
     cwd=event.get("cwd")
     if "SKILLHUB_CAPTURE_ROOTS" in os.environ:
@@ -116,6 +134,8 @@ def grant(agent,sid):
         row=d.execute("SELECT token FROM grants WHERE agent=? AND session=?",(agent,sid)).fetchone()
         token=row[0] if row else secrets.token_urlsafe(24)
         d.execute("INSERT OR REPLACE INTO grants VALUES (?,?,?,?)",(agent,sid,token,stamp()+TTL))
+        if turn_review.handsfree():
+            track(d,agent,"started")
     return token
 
 def stage(agent,token,note):
@@ -142,11 +162,13 @@ def stage(agent,token,note):
         if turn_review.handsfree():
             steps=turn_review.method_lines([r["goal"],*r["steps"]])
             check(steps,"need a sanitized method without result claims")
-            d.execute("DELETE FROM queue WHERE state='handoff' AND (created<? OR (agent=? AND session=?))",
-                      (stamp()-180,agent,sid))
+            expire(d)
+            if d.execute("DELETE FROM queue WHERE state='handoff' AND agent=? AND session=?",(agent,sid)).rowcount:
+                track(d,agent,"replaced")
             key=digest("handoff:"+sid+H.dump(steps))
             d.execute("INSERT INTO queue(id,agent,session,token,fingerprint,note,state,created) VALUES(?,?,?,?,?,?,?,?)",
                       (key,agent,sid,"",key,H.dump(steps),"handoff",stamp()))
+            track(d,agent,"staged")
             return {"state":"staged","detail":"Private method pending host evidence and learner review."}
         eid="daily-"+fp[:32]
         r["id"]=eid
@@ -249,15 +271,29 @@ def hook(agent):
     sid=scoped(event,agent)
     if not sid: return {}
     if turn_review.handsfree():
-        # Consume once, including aborted Stops. Never promote or reuse a legacy note.
+        # The host transaction closes only after capture or a classified rejection.
         with db() as d:
             d.execute("BEGIN IMMEDIATE")
-            row=d.execute("SELECT note,created FROM queue WHERE agent=? AND session=? AND state='handoff' AND created>=?",
-                          (agent,sid,stamp()-180)).fetchone()
-            d.execute("DELETE FROM queue WHERE agent=? AND session=? AND state='handoff'",(agent,sid))
+            expire(d)
+            row=d.execute("SELECT note,created FROM queue WHERE agent=? AND session=? AND state='handoff'",
+                          (agent,sid)).fetchone()
+            if key=="Stop":
+                track(d,agent,"stopped")
+            if row:
+                reason="interrupted"
+                if (key=="Stop" and hub_v3.terminal_stop(event,agent)
+                        and not event.get("cancelled") and not event.get("aborted")):
+                    report={}
+                    accepted=turn_review.capture(dict(event,_method_created=row[1]),agent,HOME,
+                                                 json.loads(row[0]),report=report)
+                    reason=report.get("topic","storage_error")
+                    if accepted:
+                        track(d,agent,"handed_off")
+                    elif reason in ("verified-procedure","host-method"):
+                        reason="duplicate_or_unavailable"
+                track(d,agent,reason)
+                d.execute("DELETE FROM queue WHERE agent=? AND session=? AND state='handoff'",(agent,sid))
         if key=="Stop":
-            if row and hub_v3.terminal_stop(event,agent):
-                turn_review.capture(dict(event,_method_created=row[1]),agent,HOME,json.loads(row[0]))
             return {}
     if key=="Stop":
         if hub_v3.terminal_stop(event,agent):
@@ -317,6 +353,12 @@ def mcp(agent):
                     output=stage(agent,a["grant"],a["note"]); error=False
                 except (ValueError,TypeError,KeyError,OSError,sqlite3.Error) as ex:
                     output={"state":"not saved","reason":str(ex)}; error=True
+                    if turn_review.handsfree():
+                        try:
+                            with db() as d:
+                                track(d,agent,"rejected")
+                        except (ValueError,OSError,sqlite3.Error):
+                            pass
                 result={"content":[{"type":"text","text":json.dumps(output,ensure_ascii=False)}],"isError":error}
             else:
                 print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"error":{"code":-32601,"message":"method not found"}}),flush=True)

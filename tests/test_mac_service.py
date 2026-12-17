@@ -1,5 +1,10 @@
 import json
 import unittest
+from unittest.mock import Mock, patch
+import sqlite3
+import time
+from contextlib import closing
+import ov_roles
 
 import auto_learn as learn
 import hub_v3 as q
@@ -63,6 +68,81 @@ class MacCycle(unittest.TestCase):
             self.assertEqual(c.execute("SELECT count(*) FROM mac_verified").fetchone()[0],1)
             self.assertEqual(c.execute("SELECT count(*) FROM native_trials WHERE status='installed'").fetchone()[0],0)
         self.assertEqual(service.promote(self.h,self.homes)["promoted"],0)
+        tag="skill-"+name+"-"+usage_tracker.managed_meta(self.h)[name]["version"]
+        body=dict(target_uri=self.h.PRIVATE,wait=True,data=self.h.snapshot(tag,name)[1]["SKILL.md"].decode())
+        with patch.object(learn,"registry",return_value=self.h):
+            ov_roles.authorize_write(name,body)
+            with self.assertRaises(ValueError):
+                ov_roles.authorize_write(name,dict(body,data=body["data"]+"other"))
+
+    def test_role_boundaries(self):
+        api=Mock()
+        uri=learn.ROOT_URI+"/demo.md"
+        ov_roles.dispatch(api,"READER","GET","content/read",dict(uri=uri))
+        ov_roles.dispatch(api,"PUBLISHER","GET","content/read",dict(uri=self.h.PRIVATE+"/learned-demo/SKILL.md"))
+        with self.assertRaises(ValueError):
+            ov_roles.dispatch(api,"PUBLISHER","GET","content/read",dict(uri=uri))
+        with self.assertRaises(ValueError):
+            ov_roles.dispatch(api,"READER","PUT","skills/learned-demo",body={})
+        with self.assertRaises(ValueError):
+            ov_roles.dispatch(api,"PUBLISHER","PUT","skills/learned-demo",body={})
+        self.assertEqual(api.call.call_count,2)
+
+    def test_unconfirmed_method_is_draft_even_if_curator_promotes(self):
+        turn=service.turn_review
+        ident="a"*64
+        with q.db(self.h) as c:
+            c.execute(turn.SCHEMA)
+            c.execute(turn.INSERT,(ident,time.time(),"codex","host-method",self.f.EXPERIENCE))
+        turn.discover(service.state,self.h,0)
+        job,uri,stamp=service.state.due(self.h,0,source="native-turn")[0]
+        def curator(req):
+            num=next(r["line"] for r in req["experience_lines"] if "Observed result" in r["text"])
+            return dict(route="candidate",reason="verified_observations",evidence_lines=[num],
+                        procedure=self.f.draft(req))
+        result=learn.process(self.h,turn.Reader(self.h,q),uri,stamp,curator,None,None,self.f.args,job)
+        self.assertEqual(result["status"],"needs_evidence")
+        self.assertEqual(service.private_drafts(self.h)["count"],1)
+        self.assertFalse(learn.catalog(self.h))
+
+    def test_missing_and_superseded_drafts_remain_in_history(self):
+        uri=learn.ROOT_URI+"/receipts.md"
+        reader=Mock(identity="fixture-source")
+        reader.read.return_value=None
+        self.f.learned("verified_observations",lambda s:"export batch" in s)
+        with service.state.store(self.h) as c:
+            job=c.execute("SELECT job_id FROM auto_draft").fetchone()[0]
+            c.execute("INSERT INTO auto_jobs(id,uri,stamp,status,source) VALUES (?,?,1,'needs_evidence',?)",
+                      (job,uri,reader.identity))
+        service.reconcile_sources(self.h,reader,set())
+        service.reconcile_sources(self.h,reader,set())
+        self.assertEqual(reader.read.call_count,1)
+        self.assertEqual(service.private_drafts(self.h)["source_missing"],1)
+        service.reconcile_sources(self.h,reader,{uri})
+        self.assertEqual(service.private_drafts(self.h)["count"],1)
+        with service.state.store(self.h) as c:
+            c.execute("INSERT INTO auto_jobs(id,uri,stamp,status,source) VALUES ('later',?,2,'not_reusable',?)",
+                      (uri,reader.identity))
+        self.assertEqual(service.private_drafts(self.h)["superseded"],1)
+
+    def test_warnings_require_a_config_defect_or_active_loss(self):
+        root=self.h.ROOT.parent
+        for agent,path in (("codex",".codex/hooks.json"),("antigravity",".gemini/config/hooks.json")):
+            target=root/path
+            target.parent.mkdir(parents=True,exist_ok=True)
+            hook=dict(type="command",command="python DailyAdapter/daily.py hook "+agent)
+            cfg={k:[hook] for k in ("SessionStart","Stop")}
+            target.write_text(json.dumps({"hooks":{k:[{"hooks":v}] for k,v in cfg.items()}}
+                                         if agent=="codex" else {"agent-skill-hub":cfg}))
+        self.assertEqual(service.host_status(root,1000)[1],[])
+        target.write_text(json.dumps(cfg))
+        self.assertIn("antigravity_hooks",service.host_status(root,1000)[1])
+        db=root/"Library/Application Support/AgentSkillHub/Daily/daily.sqlite3"
+        db.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(db)) as c,c:
+            c.execute("CREATE TABLE handoff_stats(day,agent,event,count,last_at)")
+            c.execute("INSERT INTO handoff_stats VALUES(0,'codex','staged',1,100)")
+        self.assertIn("codex_unconfirmed_handoff",service.host_status(root,1000)[1])
 
     def test_no_matching_oracle_cannot_publish(self):
         self.f.learned("verified_observations",lambda s:"Observed result" in s)

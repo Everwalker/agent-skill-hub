@@ -65,6 +65,18 @@ class DurableDiscoveryTests(unittest.TestCase):
         self.assertTrue(ls.previous_content(self.h,y,digest))
         self.assertFalse(ls.previous_content(self.h,z,digest))
 
+    def test_retries_count_per_reason_and_offline_does_not_exhaust(self):
+        ls.discover(self.h,"s",lambda i:([("source",1.)],False),0.)
+        job=ls.key("source",1.)
+        for _ in range(10):
+            self.assertEqual(ls.retry(self.h,job,"inference_unavailable",None,now=10),"retry")
+        for _ in range(2):
+            self.assertEqual(ls.retry(self.h,job,"invalid_input",3,now=10),"retry")
+            self.assertEqual(ls.retry(self.h,job,"temporary_io",now=10),"retry")
+        self.assertEqual(ls.retry(self.h,job,"invalid_input",3,now=10),"dead-letter")
+        ls.revive(self.h,job)
+        self.assertEqual(ls.retry(self.h,job,"invalid_input",3,now=10),"retry")
+
     def test_seeded_backlog_jobs_are_due_below_the_watermark(self):
         seeded="viking://~/memories/preferences/dawei/older-note.md"
         fresh="viking://~/memories/experiences/newer.md"

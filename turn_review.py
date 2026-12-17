@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import sqlite3
 import stat
 import time
@@ -18,7 +19,7 @@ import time
 MAX_TAIL = 640_000
 SAFE_ID = re.compile(r"[\w.-]{8,160}\Z")
 TEST_RESULT = (
-    re.compile(r"(?m)^=+ ([1-9][0-9]{0,3}) passed(?:, [0-9]+ (?:skipped|deselected))? in [0-9.]+s =+\s*$"),
+    re.compile(r"(?m)^(?:=+ )?([1-9][0-9]{0,3}) passed(?:, [0-9]+ (?:skipped|deselected))? in [0-9.]+s(?: =+)?\s*$"),
     re.compile(r"(?m)^Ran ([1-9][0-9]{0,3}) tests? in [0-9.]+s\r?\n\r?\nOK(?: \(skipped=[0-9]+\))?\s*$"),
 )
 CODEX_TOOLS = {"functions.exec_command","exec_command","terminal"}
@@ -104,10 +105,25 @@ def raw_events(path,sid,home):
     if not stat.S_ISREG(mode.st_mode):
         return []
     with p.open("rb") as f:
-        f.seek(max(0,mode.st_size-MAX_TAIL))
+        # Long turns may push task_started past the tail. Walk back for the
+        # boundary only. Never use older command output as current evidence.
+        pos=max(0,mode.st_size-MAX_TAIL)
+        f.seek(pos)
         if f.tell():
             f.readline(MAX_TAIL)
-        data=f.read(MAX_TAIL).splitlines()[-420:]
+        data=f.read(MAX_TAIL).splitlines()
+        if handsfree() and pos and not any(b'"task_started"' in line for line in data):
+            while pos and mode.st_size-pos<16*MAX_TAIL:
+                begin=max(0,pos-MAX_TAIL)
+                f.seek(begin)
+                prefix=f.read(pos-begin+120000).splitlines()
+                earlier=[line for line in prefix[bool(begin):] if len(line)<120000 and
+                         (b'"task_started"' in line or b'"turn_aborted"' in line)
+                         and line not in data]
+                data=earlier+data
+                if any(b'"task_started"' in line for line in earlier):
+                    break
+                pos=begin
     out=[]
     for line in data:
         if len(line)>120_000:
@@ -121,6 +137,38 @@ def raw_events(path,sid,home):
                 x["payload"]["_started"]=x.get("timestamp")
             out.append((x.get("type"),x["payload"]))
     return out
+
+def test_command(argv):
+    """Only recognize a single test runner, never an echo, script or shell pipeline."""
+    if not isinstance(argv,list) or not argv or not all(isinstance(x,str) for x in argv):
+        return False
+    if len(argv)==3 and Path(argv[0]).name in ("sh","bash","zsh") and argv[1] in ("-c","-lc"):
+        if re.search(r"[\n\r;&|<>$" + chr(96) + r"()]",argv[2]):
+            return False
+        try:
+            argv=shlex.split(argv[2])
+        except ValueError:
+            return False
+    if not argv:
+        return False
+    if Path(argv[0]).name in ("pytest","py.test"):
+        return True
+    rest=argv[1:]
+    while rest and rest[0] in ("-B","-I","-u"):
+        rest=rest[1:]
+    return bool(re.fullmatch(r"python(?:3(?:\.\d+)?)?",Path(argv[0]).name)
+                and len(rest)>=2 and rest[0]=="-m" and rest[1] in ("pytest","unittest"))
+
+def test_count(out):
+    if (not isinstance(out,str) or len(out)>14000 or
+        re.search(r"(?im)^(?:Process exited with code |Exit code: )(?!0\s*$)|\b(?:FAILED|ERRORS?|aborted|cancelled|unverified|not run|hypothetical|expected|planned|example only|fixture only)\b",out)):
+        return 0
+    for pattern in TEST_RESULT:
+        m=pattern.search(out)
+        if m:
+            skipped=re.search(r"skipped=(\d+)",m.group())
+            return max(0,int(m[1])-(int(skipped[1]) if skipped else 0))
+    return 0
 
 def collect(event,agent,home,procedure=()):
     """Return only one local handoff, tied to the latest started turn."""
@@ -160,8 +208,28 @@ def collect(event,agent,home,procedure=()):
     human=None
     calls=set()
     outcome=[]
+    wrapped=set()
+    method_only=failed_test=False
     for kind,p in rows[start+1:]:
-        if kind=="event_msg" and p.get("type")=="user_message" and isinstance(p.get("message"),str):
+        if handsfree() and kind=="event_msg" and p.get("type")=="item_completed":
+            item=p.get("item")
+            if (not isinstance(item,dict) or p.get("turn_id")!=turn or
+                    p.get("thread_id")!=event.get("session_id")):
+                continue
+            if (item.get("type")=="McpToolCall" and item.get("server")=="skillhub_local"
+                    and item.get("tool")=="skillhub_save" and item.get("status")=="completed"
+                    and isinstance(item.get("result"),dict) and item["result"].get("isError") is False):
+                method_only=True
+            if item.get("type")=="CommandExecution" and test_command(item.get("command")):
+                if item.get("status")!="completed" or type(item.get("exit_code")) is not int or item["exit_code"]!=0:
+                    failed_test=True
+                else:
+                    count=test_count(item.get("aggregated_output"))
+                    if count:
+                        outcome.append(count)
+                    else:
+                        failed_test=True
+        elif kind=="event_msg" and p.get("type")=="user_message" and isinstance(p.get("message"),str):
             human=p["message"]
         elif kind=="response_item" and p.get("type")=="message" and p.get("role")=="user":
             content=p.get("content")
@@ -170,28 +238,44 @@ def collect(event,agent,home,procedure=()):
                 # Environment/context records are not owner messages; they are usually multi-line tags.
                 if isinstance(msg,str) and not msg.strip().startswith(("<","[","{","#")):
                     human=msg
+        elif handsfree() and kind=="response_item" and p.get("type")=="custom_tool_call" and p.get("name") in ("exec","functions.exec"):
+            if isinstance(p.get("call_id"),str) and p["call_id"]:
+                wrapped.add(p["call_id"])
         elif kind=="response_item" and p.get("type") in ("function_call","custom_tool_call") and p.get("name") in CODEX_TOOLS:
             ident=p.get("call_id")
             if isinstance(ident,str) and (ident or not handsfree()):
                 calls.add(ident)
         elif kind=="response_item" and p.get("type") in ("function_call_output","custom_tool_call_output"):
             ident,out=p.get("call_id"),p.get("output")
+            if handsfree() and isinstance(ident,str) and ident in wrapped:
+                # JS output can contain arbitrary printed text. Its execution
+                # supports a method-only handoff, never an observed result.
+                wrapped.remove(ident)
+                if isinstance(out,(str,list)):
+                    method_only=True
+                continue
+            if handsfree() and isinstance(ident,str) and ident in calls:
+                calls.remove(ident)
+                if isinstance(out,list) and all(isinstance(x,dict) and x.get("type") in ("input_text","text")
+                                                and isinstance(x.get("text"),str) for x in out):
+                    out="\n".join(x["text"] for x in out)
+                count=test_count(out)
+                if count and EXIT0.search(out):
+                    outcome.append(count)
+                continue
             if isinstance(ident,str) and ident in calls and isinstance(out,str) and len(out)<=14000 and EXIT0.search(out):
-                if handsfree():
-                    calls.remove(ident)
-                    if re.search(r"(?im)^(?:Process exited with code |Exit code: )(?!0\s*$)|\b(?:FAILED|ERRORS?|aborted|cancelled|unverified|not run|hypothetical|expected|planned|example only|fixture only)\b",out):
-                        continue
                 for pattern in TEST_RESULT:
                     m=pattern.search(out)
                     if m:
                         count=int(m.group(1))
-                        if handsfree() and pattern is TEST_RESULT[1]:
-                            skipped=re.search(r"skipped=(\d+)",m.group())
-                            if skipped:
-                                count-=int(skipped.group(1))
                         if count>0:
                             outcome.append(count)
                         break
+    if handsfree() and failed_test:
+        outcome.clear()
+    if handsfree() and method_only and not outcome and "_method_created" in event:
+        summary="\n".join(["## Approach",*procedure,"Method only. No independently confirmed test result."])
+        return fingerprint("codex",turn,summary),"host-method",summary
     correction=None if handsfree() else canonical(human)
     # Counts alone are not a method. Only attach them to an existing scoped, scrubbed handoff.
     if not correction and not (outcome and procedure):
@@ -293,10 +377,12 @@ def defer(p,row):
             return False
         return c.execute(INSERT,row).rowcount==1
 
-def capture(event,agent,home,procedure=(),at=None):
+def capture(event,agent,home,procedure=(),at=None,report=None):
     # If rejected/unsupported, never break the host's successful Stop.
     try:
         data=collect(event,agent,home,procedure)
+        if report is not None:
+            report["topic"]=data[1] if data else "unsupported_or_mismatched"
         p=root()
         if not data or any(x.is_symlink() for x in (p,*p.parents)):
             return False
@@ -317,6 +403,8 @@ def capture(event,agent,home,procedure=(),at=None):
                 return defer(p,row)
             raise
     except Exception:
+        if report is not None:
+            report["topic"]="storage_error"
         # A host Stop hook must stay quiet for any adapter fault, not only the expected ones.
         return False
 
@@ -385,6 +473,9 @@ class Reader:
     def __init__(self,h,q):
         self.h=h
         self.q=q
+    def method_only(self,uri):
+        with self.q.db(self.h) as c:
+            return c.execute("SELECT topic FROM turn_signals WHERE id=?",(uri,)).fetchone()!=("verified-procedure",)
     def experience(self,uri):
         if not re.fullmatch(r"[a-f0-9]{64}",uri):
             raise ValueError("invalid native handoff key")

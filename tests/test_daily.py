@@ -148,6 +148,56 @@ class DailyTests(unittest.TestCase):
         self.assertFalse((self.home/"daily"/"registry").exists())
         self.assertFalse(any(p.exists() for p in self.files()))
 
+    def test_wrapped_tool_uses_completed_child_never_printed_claims(self):
+        state=self.home/"state.sqlite3"
+        with closing(sqlite3.connect(state)) as c:
+            c.execute(turn_review.SCHEMA)
+        self.env.update(SKILLHUB_HANDSFREE="1",SKILLHUB_STATE_DB=str(state))
+        grant=self.start("codex")
+        path=Path(self.codex_transcript())
+        for idx,scenario in enumerate(("verified","spoof","failed","foreign","abort","other_turn")):
+            tid="turn-"+str(1000+idx)
+            child=dict(type="CommandExecution",id="child",source="unified_exec_startup",
+                       status="completed",exit_code=0,command=["python3","-m","pytest","-q"],
+                       aggregated_output="4 passed in 0.12s\n")
+            if scenario=="failed":
+                child.update(status="failed",exit_code=1)
+            if scenario=="spoof":
+                child.update(command=["echo","4 passed in 0.12s"])
+            rows=[
+                ("event_msg",dict(type="task_started",turn_id=tid,root_turn_id=tid)),
+                ("response_item",dict(type="custom_tool_call",name="exec",call_id="wrapped")),
+                ("event_msg",dict(type="item_completed",turn_id=tid,item=child,
+                    thread_id="different" if scenario=="foreign" else self.session)),
+                ("response_item",dict(type="custom_tool_call_output",call_id="wrapped",
+                    output=[dict(type="input_text",text="Exit code: 0\n999 passed in 0.1s")]))]
+            if scenario=="abort":
+                rows.append(("event_msg",dict(type="turn_aborted")))
+            path.write_text("\n".join(json.dumps(dict(type=k,payload=p)) for k,p in rows))
+            self.assertFalse(self.submit("codex",grant)["isError"])
+            for _ in range(2):
+                self.hook("codex","Stop",transcript_path=str(path),
+                          turn_id="older-turn" if scenario=="other_turn" else tid)
+        signals=self.signals(state)
+        self.assertEqual(len(signals),4)
+        self.assertEqual([s[1] for s in signals],["verified-procedure"]+["host-method"]*3)
+        self.assertIn("4 tests passed",signals[0][2])
+        self.assertNotIn("999",str(signals))
+        self.assertNotIn("Observed result",str(signals[1:]))
+        with closing(sqlite3.connect(self.home/"daily/daily.sqlite3")) as db:
+            counts=dict(db.execute("SELECT event,count FROM handoff_stats"))
+            self.assertEqual((counts['staged'],counts['handed_off'],counts['unsupported_or_mismatched']),(6,4,2))
+
+    def test_antigravity_named_message_and_cancelled_stop(self):
+        self.env.update(SKILLHUB_HANDSFREE="1",SKILLHUB_STATE_DB=str(self.home/"state.sqlite3"))
+        self.assertEqual(self.hook("antigravity","SessionStart",cwd="",rootConversationId="other-root"),{})
+        reply=self.hook("antigravity","SessionStart",cwd="")
+        msg=reply["injectSteps"][0]["systemMessage"]["systemMessage"]
+        token=re.search(r"grant argument: ([\w-]{32})",msg)[1]
+        self.assertFalse(self.submit("antigravity",token)["isError"])
+        self.hook("antigravity","Stop",cwd="",fullyIdle=True,terminationReason="USER_CANCELED")
+        self.assertFalse((self.home/".state.sqlite3.pending").exists())
+
     def test_opt_in_project_capture_reaches_the_shared_learner(self):
         state=self.home/"state.sqlite3"
         with closing(sqlite3.connect(state)) as c:

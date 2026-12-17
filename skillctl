@@ -573,6 +573,19 @@ def main():
         value=read_json(path)
         value["age_seconds"]=max(0,int(time.time()-value["heartbeat"]))
         value["warnings"]=[k for k,v in value.items() if isinstance(v,dict) and v.get("error")]
+        def result(name):
+            return value.get(name,{}).get("result",{})
+        value["warnings"].extend(result("pipeline").get("alerts",[]))
+        if result("queue").get("counts",{}).get("dead-letter"):
+            value["warnings"].append("dead_letter")
+        if result("native").get("exhausted"):
+            value["warnings"].append("native_attempts_exhausted")
+        if result("learning").get("issues",{}).get("budget_deferred"):
+            value["warnings"].append("budget_deferred")
+        value["advisories"]=["drafts_"+k for k in ("source_missing","superseded","older_than_week","unmatched")
+                             if result("drafts").get(k)]
+        if result("pipeline").get("comparisons",{}).get("no_gain"):
+            value["advisories"].append("no_gain")
         if value["age_seconds"]>900:
             value["warnings"].append("stale_heartbeat")
         return dump(value).strip()

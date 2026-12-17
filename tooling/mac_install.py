@@ -1,4 +1,5 @@
 """Upgrade an existing macOS DailyAdapter without editing host configuration."""
+import copy
 import hashlib
 import json
 import os
@@ -6,10 +7,52 @@ from pathlib import Path
 import tempfile
 
 LEGACY_SHA256 = "80810476b35900fab60db5ef0250d86c5e5866b76a4cbeb0c308e79927c49517"
+ANTIGRAVITY_GROUP = "agent-skill-hub"
 
 
 def _digest(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def migrate_antigravity_hooks(config: dict, handler: dict) -> dict:
+    """Return a corrected copy of an Antigravity hooks.json mapping.
+
+    The global ~/.gemini/config/hooks.json groups events under a named
+    configuration, for example {"agent-skill-hub": {"SessionStart": [...]}}.
+    Early installers wrongly appended handlers straight onto top-level
+    SessionStart/Stop arrays. This pure function moves only the entries equal
+    to handler from top-level lists into that named group, keeping every
+    other key and entry untouched and dropping keys left empty. Running it
+    twice changes nothing. A pre-existing agent-skill-hub group holding
+    anything other than the given handler is refused with ValueError.
+    """
+    if not isinstance(config, dict) or not isinstance(handler, dict):
+        raise ValueError("config and handler must be dicts")
+    if not handler:
+        raise ValueError("handler must not be empty")
+    result = copy.deepcopy(config)
+    group = result.get(ANTIGRAVITY_GROUP, {})
+    if not isinstance(group, dict) or any(
+            not isinstance(entries, list) or any(e != handler for e in entries)
+            for entries in group.values()):
+        raise ValueError(f"Conflicting {ANTIGRAVITY_GROUP} hooks group")
+    migrated = False
+    for key, entries in list(result.items()):
+        if key == ANTIGRAVITY_GROUP or not isinstance(entries, list):
+            continue
+        remaining = [entry for entry in entries if entry != handler]
+        if len(remaining) == len(entries):
+            continue
+        if remaining:
+            result[key] = remaining
+        else:
+            del result[key]
+        if handler not in group.setdefault(key, []):
+            group[key].append(copy.deepcopy(handler))
+        migrated = True
+    if migrated or ANTIGRAVITY_GROUP in result:
+        result[ANTIGRAVITY_GROUP] = group
+    return result
 
 
 def _wrapper(source, roots):

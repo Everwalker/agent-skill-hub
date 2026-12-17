@@ -155,6 +155,9 @@ def discovered_experiences(api, query):
     return uris
 
 def api_from_env(role):
+    if os.environ.get("SKILLHUB_OV_ROLE_BROKER")=="1":
+        from ov_roles import ScopedAPI
+        return ScopedAPI(role)
     url = os.environ.get("SKILLHUB_OV_URL","")
     key = os.environ.get("SKILLHUB_OV_"+role+"_KEY")
     hub.must(key, "configure the OpenViking "+role.lower()+" credential")

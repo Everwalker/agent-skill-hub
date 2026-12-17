@@ -29,6 +29,9 @@ REVIEWERS=("automatic-heldout-v1","automatic-quality-gate-v1","hermes-bridge-v1"
 COLUMNS={"codex":"codex_loads","hermes":"hermes_loads","antigravity":"antigravity_loads"}
 DEFAULT_LOGS={"codex":".codex/sessions","hermes":".hermes/sessions","antigravity":".gemini/antigravity/brain"}
 OUTPUT_TYPES=("function_call_output","custom_tool_call_output","tool_result","tool_call_output")
+ANTIGRAVITY_LOGS_CHAIN=(".system_generated","logs")
+# Antigravity keeps working files in a scratch directory beside the logs; it is never a conversation.
+ANTIGRAVITY_INTERNAL_DIRS=frozenset({"scratch"})
 # These are the install roots skillctl publishes to, so a load is only credited for a path
 # the hub itself manages; an unrelated copy of the same file never counts.
 SKILL_NAME=r"[a-z0-9]+(?:-[a-z0-9]+)*"
@@ -106,6 +109,62 @@ def log_files(base,suffixes,*,stream=False):
                     yield p
             except OSError:
                 continue
+
+def antigravity_log_files(base,*,stream=False):
+    """JSONL logs in Antigravity's confirmed log locations under an explicitly configured root.
+
+    The brain root holds one directory per conversation, and Antigravity writes each
+    conversation's logs under <conversation>/.system_generated/logs, rotating older turns
+    into subdirectories below it. Everything else in a conversation directory (scratch,
+    uploads, working copies) is unrelated and never walked. The shallow levels the
+    pre-native layout used, plus a logs chain directly under the root, stay readable so
+    custom roots and historical logs keep working. Symlinks are skipped as in log_files.
+    """
+    if base is None:
+        return
+    base=Path(base)
+    if base.is_symlink() or not base.is_dir():
+        return
+    def logs(directory,recursive):
+        try:
+            entries=sorted(os.scandir(directory),key=lambda x:x.name)
+        except OSError:
+            return
+        for entry in entries:
+            p=Path(entry.path)
+            try:
+                if p.is_symlink():
+                    continue
+                if p.is_dir():
+                    if recursive:
+                        yield from logs(p,True)
+                    continue
+                if p.suffix==".jsonl" and p.is_file() and (stream or p.stat().st_size<=MAX_LOG_BYTES):
+                    yield p
+            except OSError:
+                continue
+    def native(directory):
+        marker=directory
+        for segment in ANTIGRAVITY_LOGS_CHAIN:
+            marker=marker/segment
+            if marker.is_symlink() or not marker.is_dir():
+                return
+        yield from logs(marker,True)
+    yield from logs(base,False)
+    yield from native(base)
+    try:
+        entries=sorted(os.scandir(base),key=lambda x:x.name)
+    except OSError:
+        return
+    for entry in entries:
+        p=Path(entry.path)
+        # A conversation directory is a plain named folder; hidden internals such as
+        # .user_uploaded and the scratch area never pass as one.
+        if p.name.startswith(".") or p.name in ANTIGRAVITY_INTERNAL_DIRS \
+                or p.is_symlink() or not p.is_dir():
+            continue
+        yield from logs(p,False)
+        yield from native(p)
 
 def jsonl(path):
     """Object events in one JSON Lines log; malformed lines are skipped."""
@@ -547,7 +606,7 @@ def scan_hermes_logs(hermes_dir,managed):
 def scan_antigravity_logs(antigravity_dir,managed):
     out=[]
     root=Path(antigravity_dir)
-    for path in log_files(antigravity_dir,(".jsonl",)):
+    for path in antigravity_log_files(antigravity_dir):
         session=session_key(root,path)
         for name,stamp in load_hits(path,managed,antigravity_load).items():
             out.append({"host":"antigravity","session_id":session,"skill":name,"observed_at":stamp})
@@ -601,17 +660,19 @@ def scan_all(h,codex_dir=None,hermes_dir=None,antigravity_dir=None):
     scanned={}
     new_events=0
     observations=0
+    observations_by_host={host:0 for host in HOSTS}
     for host,directory in directories.items():
         ready=not directory.is_symlink() and directory.is_dir()
         scanned[host]=str(directory) if ready else "not readable"
         if not ready or not names:
             continue
         rows=SCANNERS[host](directory,set(names))
+        observations_by_host[host]=len(rows)
         observations+=len(rows)
         for row in rows:
             new_events+=record(h,host,row["session_id"],row["skill"],row["observed_at"])
     return {"managed_skills":len(names),"scanned":scanned,"observations":observations,
-            "new_events":new_events,"usage":usage(h)}
+            "new_events":new_events,"observations_by_host":observations_by_host,"usage":usage(h)}
 
 def _incremental_hits(rows,path,host,versions,pending,since):
     """Persist only hashed call IDs and candidate releases, never tool arguments."""
@@ -716,7 +777,7 @@ def scan_incremental(h,*,since,limit=32):
     versions={name:[meta["version"],meta.get("package_sha256")]
               for name,meta in managed_meta(h).items() if meta.get("version")}
     report={"managed_skills":len(versions),"scanned":{},"observations":0,"new_events":0,
-            "files_scanned":0}
+            "files_scanned":0,"files_scanned_by_host":{host:0 for host in HOSTS}}
     if not versions:
         return dict(report,usage=usage(h))
     with store(h) as c:
@@ -731,7 +792,9 @@ def scan_incremental(h,*,since,limit=32):
             if not ready:
                 continue
             suffixes=(".jsonl",".json") if host=="hermes" else (".jsonl",)
-            for path in log_files(root,suffixes,stream=True):
+            walk=(antigravity_log_files(root,stream=True) if host=="antigravity"
+                  else log_files(root,suffixes,stream=True))
+            for path in walk:
                 try:
                     st=path.stat()
                 except OSError:
@@ -756,6 +819,7 @@ def scan_incremental(h,*,since,limit=32):
                 changed.append((state.get("checked",0),st.st_mtime_ns,host,path,origin,source,state,st))
         for _,_,host,path,origin,source,state,st in sorted(changed)[:limit]:
             report["files_scanned"]+=1
+            report["files_scanned_by_host"][host]+=1
             try:
                 with open(path,"rb",opener=lambda p,flags:os.open(p,flags|os.O_NOFOLLOW)) as f:
                     if not os.path.samestat(st,os.fstat(f.fileno())):
