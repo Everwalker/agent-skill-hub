@@ -146,9 +146,10 @@ class NativeTest(unittest.TestCase):
         home=self.prepare("antigravity")
         original=native._invoke
         def overlap(*args):
-            rows=original(*args).splitlines()
+            trace,pid=original(*args)
+            rows=trace.splitlines()
             rows[2],rows[3]=rows[3],rows[2]
-            return b"\n".join(rows)
+            return b"\n".join(rows),pid
         with patch.object(native,"_invoke",side_effect=overlap):
             with self.assertRaisesRegex(ValueError,"did not prove"):
                 self.invoke(home)

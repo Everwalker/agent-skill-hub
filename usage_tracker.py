@@ -786,6 +786,10 @@ def scan_incremental(h,*,since,limit=32):
         c.execute("CREATE INDEX IF NOT EXISTS usage_origin ON usage_cursors(origin)")
         changed=[]
         for host in HOSTS:
+            if host=="hermes" and os.environ.get("SKILLHUB_HANDSFREE")=="1":
+                # Only the separate managed_usage SQLite path can establish CLI origin.
+                report["scanned"][host]="scoped SQLite only"
+                continue
             root=configured(host,None)
             ready=root.is_dir() and not root.is_symlink()
             report["scanned"][host]=str(root) if ready else "not readable"

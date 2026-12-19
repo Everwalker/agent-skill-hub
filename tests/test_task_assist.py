@@ -296,6 +296,9 @@ class TaskFlow(unittest.TestCase):
                 return
             self.assertEqual(policy.check_method(self.h,case)["action"],"preview")
             for bad in (dict(case,cases=rows[:1]*2),dict(case,proposal_sha256="a"*64),
+                        dict(case,cases=[dict(rows[0],task="The correct answer is 1."),rows[1]]),
+                        dict(case,cases=[dict(rows[0],task="请统计窗口数量，正确答案是 1。"),rows[1]]),
+                        dict(case,cases=[dict(rows[0],task="请统计窗口数量，返回字段total=1。"),rows[1]]),
                         dict(case,cases=[dict(rows[0],input={"answer":{"total":1}}),rows[1]]),
                         dict(case,cases=[dict(rows[0],task="total = 1"),rows[1]])):
                 with self.assertRaises(ValueError):

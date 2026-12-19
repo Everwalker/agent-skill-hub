@@ -153,7 +153,7 @@ def stage(h,home,host,limit=3,*,ttl_seconds=DEFAULT_TTL,now=None,approved=None,p
                 db.execute("BEGIN IMMEDIATE")
                 known=db.execute("SELECT status,outcome FROM native_trials WHERE target=? AND skill=? AND tag=?",
                                 (key(root,host),name,tag)).fetchone()
-                if known and (known[0]!="installed" or known[1]=="failed"):
+                if known and (known[0] not in ("installed","recheck") or known[1]=="failed"):
                     continue
                 if not per_host and db.execute(
                     "SELECT 1 FROM native_trials WHERE skill=? AND tag=? AND outcome='failed'",(name,tag)).fetchone():
@@ -181,6 +181,9 @@ def stage(h,home,host,limit=3,*,ttl_seconds=DEFAULT_TTL,now=None,approved=None,p
                            (key(root,host),name,tag))
                 db.execute("INSERT OR IGNORE INTO native_trials VALUES (?,?,?,?,?,NULL,?)",
                            (key(root,host),name,tag,meta["package_sha256"],"installed",now))
+                db.execute("""UPDATE native_trials SET status='installed',started=? WHERE target=? AND skill=?
+                            AND tag=? AND digest=? AND status='recheck' AND outcome IS NULL""",
+                           (now,key(root,host),name,tag,meta["package_sha256"]))
             rows.append({"skill":name,"tag":tag,"host":host,"status":result,"job":"isolated-trial"})
         except (ValueError,OSError,KeyError,TypeError,subprocess.SubprocessError):
             rows.append({"skill":name,"status":"trial blocked; will retry","job":"isolated-trial"})
@@ -257,10 +260,13 @@ def outcome(h,home,host,name,tag,fixture,contract,*,managed=None):
         ident=key(root,host)
         if managed:
             import host_policy
-            (token,started),prompt=managed
-            run_id=hashlib.sha256(token).hexdigest()
+            (run_id,started),prompt=managed
             task="task.json" if host=="antigravity" else "work/task.json"
             contract_hash=host_policy.contract_digest(prompt,checks.within(fixture,task).read_bytes().decode(),c["expected"])
+            trace_hash=hashlib.sha256(checks.within(fixture,c["trace"]).read_bytes()).hexdigest()
+            q.must(db.execute("""SELECT 1 FROM mac_native_executions WHERE run_id=? AND pid>0
+                   AND contract_sha256=? AND trace_sha256=?""",(run_id,contract_hash,trace_hash)).fetchone(),
+                   "missing completed native execution")
             run=db.execute("""SELECT r.basis,t.started FROM mac_host_runs r
                 JOIN native_trials t USING(target,skill,tag,digest)
                 JOIN mac_host_targets m USING(target)

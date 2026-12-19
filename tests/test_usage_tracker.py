@@ -105,6 +105,16 @@ class IncrementalTests(unittest.TestCase):
         self.assertEqual((result["files_scanned"],result["new_events"]),(1,1))
         self.assertEqual(result["usage"][0]["total_loads"],3)
 
+    def test_mac_skips_unscoped_hermes_logs(self):
+        path=self.root/".hermes/sessions/session.jsonl"
+        path.parent.mkdir(parents=True)
+        path.write_text(hermes_pair("call","skill_view",{"name":AUDIT},False)+"\n")
+        with patch.dict(os.environ,SKILLHUB_HANDSFREE="1"):
+            result=self.scan()
+            self.assertEqual(result["scanned"]["hermes"],"scoped SQLite only")
+            self.assertEqual(result["files_scanned_by_host"]["hermes"],0)
+            self.assertEqual(result["new_events"],0)
+
     def test_split_call_failure_and_version_change(self):
         path=self.root/".hermes/sessions/session.jsonl"
         path.parent.mkdir(parents=True)

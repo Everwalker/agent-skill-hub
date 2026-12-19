@@ -115,7 +115,7 @@ def _invoke(argv, cwd, env):
             if child.poll() is None:
                 with suppress(ProcessLookupError):
                     os.killpg(child.pid, signal.SIGKILL)
-    return bytes(data)
+    return bytes(data),process.pid
 
 
 def _create(stack, path, data, mode=0o600):
@@ -200,7 +200,6 @@ def run(h, home: Path, host: str, name: str, tag: str, prompt: str,
         proof=None
         if run_id:
             import host_policy
-            proof=(undo.ticket,original_prompt)
             actual=host_policy.contract_digest(original_prompt,input_text,expected)
             with trial.ledger(h) as db:
                 run=db.execute("SELECT basis FROM mac_host_runs WHERE run_id=?",(run_id,)).fetchone()
@@ -208,11 +207,17 @@ def run(h, home: Path, host: str, name: str, tag: str, prompt: str,
                     undo()
                     raise ValueError("native task differs from registered bank")
         try:
-            output = _invoke(argv, work, env)
+            output,pid = _invoke(argv, work, env)
         except NotStarted:
             if undo is not None:
                 undo()
             raise
+        if run_id:
+            # Only completed, successful child processes produce a usable execution record.
+            with trial.ledger(h) as db:
+                db.execute("INSERT INTO mac_native_executions VALUES(?,?,?,?)",
+                           (run_id,pid,hashlib.sha256(output).hexdigest(),actual))
+            proof=((run_id,undo.started),original_prompt)
         if host == "antigravity":
             first=next((line for line in output.splitlines() if line.strip()),b"{}")
             session=json.loads(first).get("conversation_id")

@@ -38,11 +38,23 @@ def configure(h, targets):
               run_id TEXT PRIMARY KEY NOT NULL, target TEXT NOT NULL, skill TEXT NOT NULL,
               tag TEXT NOT NULL, digest TEXT NOT NULL, basis TEXT NOT NULL,
               started INTEGER NOT NULL, contract_sha256 TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS mac_native_executions(
+              run_id TEXT PRIMARY KEY NOT NULL, pid INTEGER NOT NULL CHECK(pid>0),
+              trace_sha256 TEXT NOT NULL, contract_sha256 TEXT NOT NULL);
         """)
         c.execute("BEGIN IMMEDIATE")
         if "run_id" not in {r[1] for r in c.execute("PRAGMA table_info(mac_host_runs)")}:
             c.execute("ALTER TABLE mac_host_runs ADD COLUMN run_id TEXT")
         c.execute("CREATE UNIQUE INDEX IF NOT EXISTS mac_run_id ON mac_host_runs(run_id)")
+        # Superseded development receipts did not bind stdout to an actual child.
+        # Retain history and allow fresh local qualification. Never change a global release.
+        c.execute("""UPDATE native_trials AS t SET status='recheck',outcome=NULL
+            WHERE status='qualified' AND outcome='verified' AND EXISTS (
+              SELECT 1 FROM mac_host_runs r LEFT JOIN mac_native_executions e USING(run_id)
+              WHERE t.target=r.target AND t.skill=r.skill AND t.tag=r.tag AND t.digest=r.digest
+              AND e.run_id IS NULL)""")
+        c.execute("""UPDATE mac_host_runs SET state='unverified' WHERE state='verified'
+                 AND NOT EXISTS (SELECT 1 FROM mac_native_executions e WHERE e.run_id=mac_host_runs.run_id)""")
         c.execute("DELETE FROM mac_host_targets")
         c.executemany("INSERT INTO mac_host_targets VALUES(?,?)",bindings)
 
@@ -90,7 +102,7 @@ def reserve(h, home, host, meta, basis):
                 c.execute("INSERT INTO mac_host_runs VALUES(?,?,?,?,?,?,?,?)",previous)
             c.execute("UPDATE mac_budget SET consumed=consumed-1 WHERE day=? AND kind='native' AND consumed>0",(day,))
     undo.run_id=run_id
-    undo.ticket=(token,active[0])
+    undo.started=active[0]
     return undo
 
 
@@ -109,9 +121,10 @@ def bank_digest(c,tag,digest):
 def accepted(c,target,name,tag,digest,*,fixed=False,state="verified",legacy_case=False):
     if "run_id" not in {r[1] for r in c.execute("PRAGMA table_info(mac_host_runs)")}:
         return False
-    row=c.execute("""SELECT r.basis,p.contract_sha256,t.status FROM mac_host_runs r
+    row=c.execute("""SELECT r.basis,e.contract_sha256,t.status FROM mac_host_runs r
         JOIN native_trials t USING(target,skill,tag,digest)
         LEFT JOIN mac_native_receipts p USING(run_id,target,skill,tag,digest,basis,started)
+        LEFT JOIN mac_native_executions e ON e.run_id=p.run_id AND e.contract_sha256=p.contract_sha256
         WHERE r.target=? AND r.skill=? AND r.tag=? AND r.digest=? AND r.state=?
         AND r.run_id IS NOT NULL AND t.outcome='verified' AND t.status IN ('installed','qualified')""",
         (target,name,tag,digest,state)).fetchone()
@@ -278,10 +291,13 @@ def independent_prompt(row):
         return True
     q.must(walk(row["input"]),"answer-like field in input")
     body=row["task"]+" "+json.dumps(row["input"],ensure_ascii=False)
+    q.must(not re.search(r"(?i)(?:\b(?:correct|expected|final)\s+(?:answer|output|result)\b|"
+                         r"\b(?:answer|solution)\s*(?:is\b|[:=])|(?:正确|预期|最终)?(?:答案|结果|输出)\s*(?:是|为|[:：=]))",
+                         body),"answer supplied in task")
     for k,v in expected.items():
         q.must(k.strip() and not re.search(
-            r"(?i)(?<!\w)"+re.escape(k)+r"""["']?\s*(?:=|:|：|\bis\b|为)\s*["']?"""+
-            re.escape(str(v))+r"(?!\w)",body),"answer-like assignment in task")
+            r"(?i)(?<![a-z0-9_])"+re.escape(k)+r"""["']?\s*(?:=|:|：|\bis\b|为|是)\s*["']?"""+
+            re.escape(str(v))+r"(?![a-z0-9_])",body),"answer-like assignment in task")
 
 
 def check_case(h,home,host,case,apply=False):
@@ -371,6 +387,10 @@ def check_method(h,case,apply=False):
     q.must(not any(triage.conflicts(line,structured=True) for line in source.splitlines()
                    if line!="Method only. No independently confirmed test result."),"conflicting host evidence")
     family=mac_checks.family(record)
+    visible=mac_checks.family({"description":record["description"],
+                               "steps":q.render(h,record,None,"0.0.0")})
+    q.must(not family or visible==family,"fixed task family is not explicit in the rendered method")
+    family=visible
     if family:
         q.must(case.get("bank")==family,"use the corresponding fixed bank")
         rows=[dict(task=task,input=json.loads(data),expected=expected) for task,data,expected in

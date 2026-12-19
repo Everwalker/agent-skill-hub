@@ -83,6 +83,14 @@ class MacCycle(unittest.TestCase):
                     return host_policy.reserve(self.h,home,host,initial,"fixed")
                 if not idx:
                     undo=reserve()
+                    self.assertFalse(hasattr(undo,"ticket"))
+                    forged=((undo.run_id,undo.started),prompt)
+                    real_outcome=trial.outcome
+                    def reserved_fixture(*args,**kwargs):
+                        return real_outcome(*args,managed=forged)
+                    with patch.object(trial,"outcome",side_effect=reserved_fixture):
+                        with self.assertRaisesRegex(ValueError,"missing completed native execution"):
+                            mac_native.run(self.h,home,host,name,tag,prompt,data,answer)
                     with self.assertRaisesRegex(ValueError,"managed pilot"):
                         mac_native.run(self.h,home,host,name,tag,prompt,data,answer)
                     self.assertNotEqual(host_policy.decision(self.h,host,initial)[0],"verified")
@@ -95,6 +103,7 @@ class MacCycle(unittest.TestCase):
                 if idx==2:
                     with trial.ledger(self.h) as c:
                         self.assertEqual(c.execute("SELECT count(DISTINCT run_id) FROM mac_native_receipts").fetchone()[0],3)
+                        self.assertEqual(c.execute("SELECT count(*) FROM mac_native_executions WHERE pid>0 AND length(trace_sha256)=64").fetchone()[0],3)
                         c.execute("UPDATE mac_host_runs SET run_id='stale' WHERE target=?",
                                   (trial.key(trial.target(self.h,home,host),host),))
                         self.assertFalse(host_policy.accepted(c,trial.key(trial.target(self.h,home,host),host),
