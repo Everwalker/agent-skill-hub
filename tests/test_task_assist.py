@@ -50,6 +50,30 @@ class TaskFlow(unittest.TestCase):
         self.assertFalse(stats["independent_evidence"])
         self.assertEqual(policy.summary(self.h)["verified"],0)
 
+    def test_hermes_completed_method_is_unverified_and_idempotent(self):
+        from pathlib import Path
+        from types import SimpleNamespace
+        import tempfile
+        import test_daily
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ):
+            home=Path(tmp).resolve()
+            h=SimpleNamespace(ROOT=home/"Library/Application Support/AgentSkillHub/OpenViking/registry")
+            h.ROOT.mkdir(parents=True)
+            policy.configure(h,[])
+            note=json.dumps(test_daily.NOTE)
+            with patch.object(Path,"home",return_value=home):
+                with self.assertRaises(ValueError):
+                    assist.save_hermes(h,"plain-session","b"*64,note)
+                with self.assertRaises(ValueError):
+                    assist.save_hermes(self.h,"a"*64,"b"*64,note)
+                for state in ("handed_off","duplicate"):
+                    self.assertEqual(assist.save_hermes(h,"a"*64,"b"*64,note),
+                                     {"state":state,"independent_evidence":False})
+            with q.db(h) as c:
+                rows=c.execute("SELECT agent,topic,summary FROM turn_signals").fetchall()
+            self.assertEqual([r[:2] for r in rows],[("hermes","host-method")])
+            self.assertNotIn(test_daily.NOTE["verification"],rows[0][2])
+
     def test_memory_conflict_and_missing_tools_do_not_return_steps(self):
         for index,(options,mode) in enumerate([({"memory_conflict":True},"conflict"),
                                                ({"missing_tools":True},"blocked")]):

@@ -1,6 +1,7 @@
 """Optional local Hermes tools. Never consume user_message or conversation_history."""
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -11,7 +12,38 @@ from threading import Lock
 from hermes_constants import get_hermes_home
 
 PROMPT = ("新任务开始时按需用 skillhub_task_find 查技能，只传脱敏方法短语、通用类别和匿名编号，"
-          "勿复制原文或标题。结束用同编号调用 skillhub_task_outcome，提醒不确定填 unknown，是否使用不确定时省略 used。")
+          "勿复制原文或标题。结束用同编号调用 skillhub_task_outcome，提醒不确定填 unknown，是否使用不确定时省略 used。"
+          "成功验证新颖可复用的低风险纯文本方法后，在最终答复前主动调用 skillhub_task_save 一次，"
+          "只提交脱敏方法和验证依据，不含对话、路径、身份、凭据或私有数据。暂存不代表已保存或发布。")
+SAVE = {key: {"type": "string"} for key in ("name", "description", "goal", "verification")}
+SAVE["name"].update(pattern="^[a-z0-9]+(?:-[a-z0-9]+)*$", maxLength=55)
+SAVE["description"]["minLength"] = 20
+SAVE["verification"]["minLength"] = 18
+for key in ("steps", "applies_when", "does_not_apply"):
+    SAVE[key] = {"type": "array", "items": {"type": "string"},
+                 "minItems": 2 if key == "steps" else 1, "maxItems": 8 if key == "steps" else 4}
+
+
+def valid_note(note):
+    if note["name"].startswith("learned-"):
+        return False
+    values = [item for key, value in note.items() if key != "name"
+              for item in (value if isinstance(value, list) else [value])]
+    return (len("\n".join(values)) <= 4000 and
+            all(v.strip() and not re.search(r"[\x00-\x1f@/\\]|(?i:bearer |sk-|https?:)", v)
+                for v in values))
+
+
+def dispatch_turn(session_id):
+    # Hermes tools.calls only passes turn_id directly to execute_code.
+    try:
+        from approval.context import _approval_session_id, _approval_turn_id
+        if _approval_session_id.get() == session_id:
+            return _approval_turn_id.get()
+    except (ImportError, LookupError):
+        pass
+    return None
+
 ERROR = '{"error":"SkillHub unavailable or invalid input"}'
 TOKEN = {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"}
 FIND = {"task_id": TOKEN, "category": TOKEN,
@@ -27,19 +59,28 @@ END = {"task_id": TOKEN,
 
 def default_profile():
     home = Path.home() / ".hermes"
-    return (not os.getenv("SKILLHUB_NATIVE_REVIEW") and not home.is_symlink()
+    return (not os.getenv("SKILLHUB_NATIVE_REVIEW") and not os.getenv("SKILLHUB_HERMES_DISABLED")
+            and not home.is_symlink()
             and get_hermes_home().resolve() == home.resolve())
 
 
 def register(ctx):
-    root = Path(os.getenv("SKILLHUB_HERMES_REGISTRY", ""))
+    override = os.getenv("SKILLHUB_HERMES_REGISTRY")
+    if override is None:
+        manifest = getattr(ctx, "manifest", None)
+        if (getattr(manifest, "source", None) != "user" or manifest.name != "hermes-skillhub"
+                or Path(manifest.path).resolve() != Path.home().resolve() / ".hermes/plugins/hermes-skillhub"):
+            return
+        root = Path.home() / "Library/Application Support/AgentSkillHub/OpenViking/registry"
+    else:
+        root = Path(override)
     if not root.is_absolute() or not default_profile():
         return
     root = root.resolve()
     cli = root / "skillctl"
     if not cli.is_file() or cli.is_symlink():
         return
-    turns = {}
+    turns = {}  # session hash -> (turn id, pending JSON or None)
     lock = Lock()
 
     def session(session_id):
@@ -53,21 +94,55 @@ def register(ctx):
             if parent_session_id != "":
                 turns.pop(sid, None)
                 return
-            if len(turns) >= 128:
+            if sid not in turns and len(turns) >= 128:
                 turns.pop(next(iter(turns)))
-            turns[sid] = turn_id
+            if turns.get(sid, (None,))[0] != turn_id:
+                turns[sid] = (turn_id, None)
         return {"context": PROMPT}
+
+    def run(argv, summary):
+        if not default_profile() or cli.is_symlink():
+            return ERROR
+        try:
+            result = subprocess.run(argv, cwd=root, input=summary, encoding="utf-8",
+                                    capture_output=True, timeout=15, check=True)
+            data = json.loads(result.stdout)
+            return json.dumps(data, ensure_ascii=False)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return ERROR
+    def finish(*, session_id=None, turn_id=None, completed=None, failed=None,
+               interrupted=None, turn_exit_reason="", **_):
+        if not session_id or not turn_id:
+            return
+        sid = session(session_id)
+        with lock:
+            if turns.get(sid, (None,))[0] != turn_id:
+                return
+            _, payload = turns.pop(sid)
+        if (payload is None or completed is not True or failed is not False or interrupted is not False
+                or (turn_exit_reason and not str(turn_exit_reason).startswith("text_response("))):
+            return
+        digest = hashlib.sha256(turn_id.encode()).hexdigest()
+        result = run([sys.executable, "-E", "-s", str(cli), "task-save", "--agent", "hermes",
+                      "--session", sid, "--turn", digest], payload)
+        data = json.loads(result)
+        if not isinstance(data, dict) or "error" in data or data.get("ok") is False:
+            logging.getLogger(__name__).warning("SkillHub task-save failed")
 
     def tool(command, description, fields):
         name = "skillhub_" + command.replace("-", "_")
-        required = list(fields)[:3]
+        required = list(fields) if fields is SAVE else list(fields)[:3]
 
-        def handle(args, *, session_id=None, turn_id=None, **_):
+        def handle(args, *, session_id=None, turn_id=None, turn_origin=None, **_):
+            if turn_origin:
+                return ERROR
+            if turn_id is None:
+                turn_id = dispatch_turn(session_id)
             if not session_id or not turn_id or not default_profile() or cli.is_symlink():
                 return ERROR
             sid = session(session_id)
             with lock:
-                if turns.get(sid) != turn_id:
+                if turns.get(sid, (None,))[0] != turn_id:
                     return ERROR
             if not isinstance(args, dict) or not set(required) <= args.keys() <= fields.keys():
                 return ERROR
@@ -76,9 +151,21 @@ def register(ctx):
                 if spec["type"] == "boolean":
                     if not isinstance(value, bool):
                         return ERROR
-                elif (not isinstance(value, str) or ("enum" in spec and value not in spec["enum"])
+                elif spec["type"] == "array":
+                    if (not isinstance(value, list) or not spec["minItems"] <= len(value) <= spec["maxItems"]
+                            or not all(isinstance(item, str) for item in value)):
+                        return ERROR
+                elif (not isinstance(value, str) or not spec.get("minLength", 1) <= len(value) <= spec.get("maxLength", 4000) or ("enum" in spec and value not in spec["enum"])
                       or ("pattern" in spec and not re.fullmatch(spec["pattern"], value))):
                     return ERROR
+            if fields is SAVE:
+                if not valid_note(args):
+                    return ERROR
+                with lock:
+                    if turns.get(sid) != (turn_id, None):
+                        return ERROR
+                    turns[sid] = (turn_id, json.dumps(args, ensure_ascii=False))
+                return '{"status":"pending_turn_completion"}'
             argv = [sys.executable, "-E", "-s", str(cli), command, "--agent", "hermes",
                     "--session", sid, "--task-id", args["task_id"]]
             summary = args.get("summary", "")
@@ -95,13 +182,7 @@ def register(ctx):
                 argv.extend(["--reminded", args["reminded"], "--outcome", args["outcome"]])
                 if "used" in args:
                     argv.extend(["--used", "yes" if args["used"] else "no"])
-            try:
-                result = subprocess.run(argv, cwd=root, input=summary, encoding="utf-8",
-                                        capture_output=True, timeout=15, check=True)
-                data = json.loads(result.stdout)
-                return json.dumps(data, ensure_ascii=False)
-            except (OSError, subprocess.SubprocessError, ValueError):
-                return ERROR
+            return run(argv, summary)
 
         ctx.register_tool(name=name, toolset="skillhub", handler=handle,
                           schema={"name": name, "description": description,
@@ -110,4 +191,6 @@ def register(ctx):
 
     tool("task-find", "按脱敏任务类别和方法短语检索本机技能，用匿名任务编号关联反馈", FIND)
     tool("task-outcome", "反馈同一任务是否经用户重复提醒及最终结果", END)
+    tool("task-save", "暂存一条已验证的脱敏方法，名称用小写英文短横线且省略 learned-，成功结束后提交审核", SAVE)
     ctx.register_hook("pre_llm_call", prompt)
+    ctx.register_hook("on_session_end", finish)

@@ -234,6 +234,33 @@ class DailyTests(unittest.TestCase):
             self.assertEqual(count(),0)
             self.assertEqual(len(self.signals(state)),1)
 
+    def test_chinese_method_handoff(self):
+        import daily
+        from unittest.mock import patch
+        note=dict(name="synthetic-task-metric-isolation",
+            description="核对多客户端的合成任务是否与日常效果统计分开，并检查重复回报的计数。",
+            goal="验证合成样本隔离、回报去重和空分母的显示。",
+            steps=["建立隔离的统计环境。","分别记录合成任务。","重复提交相同任务的结果。","核对分类计数与空分母显示。"],
+            applies_when=["需要核对多客户端的合成统计。"],does_not_apply=["仅检查日常任务。"],
+            verification="隔离演练完成三条合成任务，重复提交两条结果后合成完成数仍为三，日常任务数为零，重复提醒率为空。")
+        state=self.home/"state.sqlite3"
+        with closing(sqlite3.connect(state)) as c:
+            c.execute(turn_review.SCHEMA)
+        self.env.update(SKILLHUB_HANDSFREE="1",SKILLHUB_STATE_DB=str(state))
+        path=self.codex_transcript()
+        with patch.dict(os.environ,self.env):
+            for agent in ("codex","antigravity"):
+                token=daily.grant(agent,daily.digest(agent+":"+self.session))
+                self.assertEqual(daily.stage(agent,token,note)["state"],"staged")
+                with self.assertRaisesRegex(ValueError,"description"):
+                    daily.stage(agent,token,dict(note,description="核对客户名称及其关联的全部日常效果统计数据。"))
+                self.hook(agent,"Stop",transcript_path=path)
+        rows=self.signals(state)
+        self.assertEqual([r[:2] for r in rows],[("codex","verified-procedure"),("antigravity","host-method")])
+        for _,_,summary in rows:
+            self.assertIn(note["description"],summary)
+            self.assertNotIn(note["verification"],summary)
+
     def test_handsfree_scoped_method_only(self):
         state=self.home/"state.sqlite3"
         with closing(sqlite3.connect(state)) as c:

@@ -141,6 +141,28 @@ class TurnTest(unittest.TestCase):
         turn.scrub_check("Reported 41 saved files after one read-only pass.")
 
     @patch.dict(os.environ,{"SKILLHUB_HANDSFREE":"1"})
+    def test_hermes_method_only(self):
+        import daily
+        note=dict(name="inventory-review",description="Compare inventory snapshots with stable keys.",
+                  goal="Identify missing records.",steps=["Sort by key.","Compare key sets."],
+                  applies_when=["Stable keys exist."],does_not_apply=["Keys are ambiguous."],
+                  verification="Observed result: 999 tests passed.")
+        event=dict(turn_id="synthetic-turn-1",success=True)
+        with tempfile.TemporaryDirectory() as directory:
+            state=Path(directory).resolve()/"state.sqlite3"
+            with patch.dict(os.environ,SKILLHUB_STATE_DB=str(state)), closing(sqlite3.connect(state)) as c:
+                for bad in (dict(event,error=True),dict(event,success=False),dict(event,turn_id="")):
+                    self.assertFalse(daily.handoff_hermes(bad,note))
+                self.assertTrue(daily.handoff_hermes(event,note))
+                report={}
+                self.assertFalse(daily.handoff_hermes(event,note,report=report))
+                self.assertTrue(report["duplicate"])
+                [(agent,topic,summary)]=c.execute("SELECT agent,topic,summary FROM turn_signals")
+                self.assertEqual((agent,topic),("hermes","host-method"))
+                self.assertIn(note["goal"],summary)
+                self.assertNotIn("999",summary)
+
+    @patch.dict(os.environ,{"SKILLHUB_HANDSFREE":"1"})
     def test_handsfree_requires_method_and_success(self):
         event={"session_id":"session123","turn_id":"turn1234"}
         rows=[("event_msg",{"type":"task_started","turn_id":"turn1234"}),

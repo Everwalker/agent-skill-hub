@@ -143,9 +143,9 @@ def grant(agent,sid):
             track(d,agent,"started")
     return token
 
-def stage(agent,token,note):
-    check(isinstance(token,str) and re.fullmatch(r"[A-Za-z0-9_-]{32}",token),"no active standalone grant")
-    check(isinstance(note,dict) and set(note)=={"name",*DETAILS},"invalid note schema")
+def normalize_note(agent,note):
+    check(isinstance(note,dict) and set(note)=={"name",*DETAILS},
+          "invalid note schema; note must be an object with exactly name, description, goal, steps, verification, applies_when, does_not_apply")
     name=H.skill_name(note["name"])
     check(len(name)<=55 and not name.startswith("learned-"),"use a short unprefixed name")
     check(isinstance(note["steps"],list) and 2<=len(note["steps"])<=8,"need 2–8 reproducible steps")
@@ -157,6 +157,30 @@ def stage(agent,token,note):
     all_text="\n".join(v if isinstance(v,str) else "\n".join(v) for k,v in r.items() if k in DETAILS)
     check(len(all_text)<=4000 and not RISK.search(all_text),"outside private text-only policy")
     check(len(r["verification"])>=18 and len(r["description"])>=20,"verification or description too vague")
+    return r
+
+def prepare_method(r):
+    fields=dict(steps=[r["goal"],*r["steps"]],description=r["description"],
+                applies_when=r["applies_when"],does_not_apply=r["does_not_apply"])
+    method=turn_review.method_note(fields)
+    if not method:
+        for field,values in fields.items():
+            for index,value in enumerate(values if isinstance(values,list) else [values]):
+                if not turn_review.method_lines([value]):
+                    label=("goal" if index==0 else f"steps[{index-1}]") if field=="steps" else field
+                    raise ValueError(f"{label}: need a sanitized method without result claims")
+        raise ValueError("invalid method scope")
+    return method
+
+def handoff_hermes(event,note,*,report=None):
+    """Caller supplies an enrolled, completed primary turn with a unique turn_id and success=True."""
+    check(turn_review.handsfree(),"handsfree disabled")
+    method=prepare_method(normalize_note("hermes",note))
+    return turn_review.capture(event,"hermes",HOME,method,report=report)
+
+def stage(agent,token,note):
+    check(isinstance(token,str) and re.fullmatch(r"[A-Za-z0-9_-]{32}",token),"no active standalone grant")
+    r=normalize_note(agent,note)
     fp=hub_v3.fingerprint(H,r)
     with db() as d:
         d.execute("BEGIN IMMEDIATE")
@@ -165,9 +189,7 @@ def stage(agent,token,note):
         check(verified,"no active standalone grant; project context or session is not enrolled")
         sid=verified[0]
         if turn_review.handsfree():
-            steps=turn_review.method_note(dict(steps=[r["goal"],*r["steps"]],description=r["description"],
-                                               applies_when=r["applies_when"],does_not_apply=r["does_not_apply"]))
-            check(steps,"need a sanitized method without result claims")
+            steps=prepare_method(r)
             expire(d)
             if d.execute("DELETE FROM queue WHERE state='handoff' AND agent=? AND session=?",(agent,sid)).rowcount:
                 track(d,agent,"replaced")
@@ -364,7 +386,10 @@ def hook(agent):
         ". Do not print it. Learn only what was actually verified. Normal final answer remains unchanged.")
     if turn_review.handsfree():
         instruction+=" Only the sanitized method is handed to the learner. Keep result claims out of goals, steps, description and scope."
-        instruction+=(" At the start of every new task call skillhub_find with this grant, a short sanitized task "
+        instruction+=(" skillhub_save takes grant and a nested note object. Note requires exactly name "
+            "(short lowercase slug without learned-), description (at least 20 characters), goal, "
+            "steps (array), applies_when (array), does_not_apply (array) and verification (at least 18 characters). "
+            "At the start of every new task call skillhub_find with this grant, a short sanitized task "
             "description, a stable category and a unique task_id for this task. "
             "Optional skillhub_find selection is automatic, named or synthetic. Client selection does not imply use. "
             "Check personal memory, applicability "

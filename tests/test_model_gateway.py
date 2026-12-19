@@ -251,5 +251,52 @@ class GatewayRestart(unittest.TestCase):
         self.assertTrue(self.path.is_socket())
 
 
+class CodexReviewProtocol(unittest.TestCase):
+    def test_proposal_enum_types(self):
+        from native_review_protocol import TOOLS
+        props = TOOLS["skillhub_propose"]["function"]["parameters"]["properties"]
+        for name in ("action", "route", "reason"):
+            self.assertEqual(props[name]["type"], "string")
+            self.assertTrue(props[name]["enum"])
+
+    def test_installed_adapter_requires_completed_stream(self):
+        try:
+            from openviking.models.vlm.backends.codex_responses_adapter import CodexCompletionsAdapter
+            from openviking.models.vlm.backends.codex_vlm import CodexVLM
+        except ModuleNotFoundError as exc:
+            if exc.name!="openviking":
+                raise
+            self.skipTest("optional OpenViking SDK unavailable")
+        try:
+            from openviking.session.bounded_input import scoped_output_limit
+        except ModuleNotFoundError:
+            scoped_output_limit=lambda:None
+        ns = SimpleNamespace
+        events = []
+        adapter = CodexCompletionsAdapter(lambda: ns(responses=ns(create=lambda **kw: iter(events))), "fixture")
+        native = Mock(spec=CodexVLM)
+        native.get_client.return_value = ns(chat=ns(completions=adapter))
+        cfg = ns(provider=APPROVED[0], api_base=APPROVED[1], model="fixture", get_vlm_instance=lambda: native)
+        request = dict(action="review_complete", snapshot="s", messages=[dict(role="user", content="fixture")],
+                       tool_names=["skills_list"], tokens=2500)
+
+        def review():
+            return operation("fixture", {APPROVED}, request, resolver=lambda _: (cfg, "s"))
+
+        item = ns(type="function_call", name="skills_list", arguments="{}", call_id="call_fixture")
+        done = ns(type="response.output_item.done", item=item)
+        for events in ([ns(type="response.failed")], [done], [done, ns(type="response.incomplete")]):
+            with self.assertRaises(Offline) as failure:
+                review()
+            self.assertEqual(offline_reason(failure.exception), "inference_unavailable")
+            self.assertIsNone(scoped_output_limit())
+        events = [ns(type="response.completed", response=ns(status="completed", output=[item]))]
+        self.assertEqual(review()["message"]["tool_calls"][0]["id"], "call_fixture")
+        item.arguments = "broken"
+        with self.assertRaises(Offline) as error:
+            review()
+        self.assertEqual(offline_reason(error.exception), "review_contract")
+
+
 if __name__ == "__main__":
     unittest.main()

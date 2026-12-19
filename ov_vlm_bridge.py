@@ -6,7 +6,7 @@ import logging
 from pathlib import Path
 import sys
 import urllib.parse
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 
 import ov_hub as ov
 
@@ -56,12 +56,54 @@ def complete(cfg,request):
     result=asyncio.run(cfg.get_completion_async(messages=messages,max_tokens=request["tokens"]))
     return obj(result)
 
+def completed_stream(adapter):
+    """Older Codex adapters can return partial tool calls after an incomplete stream."""
+    from types import SimpleNamespace
+    from learner_state import offline
+    from openviking.models.vlm.backends.codex_responses_adapter import CodexCompletionsAdapter
+    if not isinstance(adapter,CodexCompletionsAdapter):
+        raise ValueError("unsupported native stream adapter")
+    def checked(stream):
+        try:
+            for event in stream:
+                kind=getattr(event,"type",None)
+                if kind in ("response.failed","response.incomplete","error","response.cancelled"):
+                    raise offline("inference_unavailable")
+                if kind=="response.completed":
+                    response=getattr(event,"response",None)
+                    if getattr(response,"status",None)!="completed" or not getattr(response,"output",None):
+                        raise offline("inference_unavailable")
+                    yield event
+                    return
+                yield event
+            raise offline("inference_unavailable")
+        finally:
+            close=getattr(stream,"close",None)
+            if callable(close):
+                close()
+    def wrap(factory):
+        if factory is None:
+            return None
+        def get_client():
+            api=factory().responses
+            return SimpleNamespace(responses=SimpleNamespace(create=lambda **kw:checked(api.create(**kw))))
+        return get_client
+    # Keep the SDK's own request builder and normal account refresh. No global monkeypatch.
+    return CodexCompletionsAdapter(wrap(adapter._client_factory),adapter._model,
+                                  auth_retry_client_factory=wrap(adapter._auth_retry_client_factory))
+
+
 def complete_review(cfg,args):
     """Use the selected backend’s real tool-call API, never plain-text emulation."""
     from native_review_protocol import sdk_message
     if cfg.provider not in TOOL_PROVIDERS:
         raise ValueError("tool protocol route is not approved")
-    from openviking.models.vlm.retry_vlm import RetryVLM
+    try:
+        from openviking.models.vlm.retry_vlm import RetryVLM
+    except ModuleNotFoundError as exc:
+        if exc.name!="openviking.models.vlm.retry_vlm":
+            raise
+        RetryVLM=()  # SDKs returning the native backend directly.
     native=cfg.get_vlm_instance()
     if isinstance(native,RetryVLM):
         native=native.inner
@@ -74,12 +116,31 @@ def complete_review(cfg,args):
     if not hasattr(completions,"create"):
         raise ValueError("selected provider does not expose the OpenAI tool-call API")
     # The adapter, not this bridge, maps Chat tools onto the provider's native tool API.
-    response=completions.create(model=cfg.model,stream=False,**args)
+    from learner_state import offline
+    scope=nullcontext()
+    stream_errors=()
+    if cfg.provider=="openai-codex":
+        # This SDK otherwise converts failed streams into empty or partial Chat replies.
+        try:
+            from openviking.session.bounded_input import bounded_calls, BoundedInputError
+        except ModuleNotFoundError as exc:
+            if exc.name!="openviking.session.bounded_input":
+                raise
+            completions=completed_stream(completions)
+        else:
+            stream_errors=(BoundedInputError,)
+            scope=bounded_calls(None,output_limit=args["max_tokens"])
+    try:
+        with scope:
+            response=completions.create(model=cfg.model,stream=False,**args)
+    except stream_errors:
+        raise offline("inference_unavailable") from None
     try:
         choice=response.choices[0]
+        if getattr(choice,"finish_reason",None) in ("length","max_tokens","incomplete","failed","cancelled","in_progress"):
+            raise offline("inference_unavailable")
         return sdk_message(choice.message,{t["function"]["name"] for t in args["tools"]})
     except (ValueError,TypeError,KeyError,AttributeError,IndexError):
-        from learner_state import offline
         raise offline("review_contract") from None
 
 def main():

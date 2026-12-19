@@ -1,4 +1,7 @@
 """Local task retrieval. Only selected, tagged, text-only procedures cross this boundary."""
+import json
+import os
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -196,10 +199,32 @@ def call(h,agent,sid,name,args):
     return result
 
 
+def save_hermes(h,session,turn,raw):
+    """Trusted local Hermes completion hook only. A method is never positive evidence."""
+    import daily
+    import turn_review
+    root=Path.home()/"Library/Application Support/AgentSkillHub/OpenViking/registry"
+    q.must(root==h.ROOT and root.resolve()==root and host_policy.enabled(h),
+           "task-save needs the active private Mac registry")
+    q.must(all(isinstance(x,str) and re.fullmatch(r"[a-f0-9]{64}",x) for x in (session,turn)),
+           "invalid anonymous turn")
+    q.must(len(raw)<=24576,"method too long")
+    # The hook is a separate CLI invocation. Never let ambient state overrides redirect a note.
+    os.environ["SKILLHUB_HANDSFREE"]="1"
+    os.environ["SKILLHUB_STATE_DB"]=str(root/".skillhub-state/queue.sqlite3")
+    report={}
+    event=dict(turn_id=turn_review.fingerprint("hermes",session,turn),success=True)
+    saved=daily.handoff_hermes(event,json.loads(raw),report=report)
+    q.must(saved or report.get("duplicate"),"method handoff unavailable")
+    return {"state":"handed_off" if saved else "duplicate","independent_evidence":False}
+
+
 def register(sub,h):
     def invoke(a):
         if a.command=="task-summary":
             return h.dump(task_metrics.summary(h)).strip()
+        if a.command=="task-save":
+            return h.dump(save_hermes(h,a.session,a.turn,sys.stdin.read(24577))).strip()
         if a.command=="task-outcome":
             args=dict(task_id=a.task_id,reminded=a.reminded,outcome=a.outcome)
             if a.used is not None:
@@ -212,13 +237,16 @@ def register(sub,h):
                       **{k:getattr(a,k) for k in FLAGS})
             name="skillhub_find"
         return h.dump(call(h,a.agent,a.session,name,args)).strip()
-    for command in ("task-find","task-outcome","task-summary"):
+    for command in ("task-find","task-outcome","task-summary","task-save"):
         p=sub.add_parser(command)
         p.set_defaults(fn=invoke)
         if command=="task-summary":
             continue
-        p.add_argument("--agent",required=True,choices=trial_rollout.HOSTS)
+        p.add_argument("--agent",required=True,choices=("hermes",) if command=="task-save" else trial_rollout.HOSTS)
         p.add_argument("--session",required=True)
+        if command=="task-save":
+            p.add_argument("--turn",required=True)
+            continue
         p.add_argument("--task-id",required=True)
         if command=="task-find":
             p.add_argument("--category",required=True)

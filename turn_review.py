@@ -62,7 +62,7 @@ def method_lines(procedure):
     import experience_triage as triage
     steps=[]
     for item in procedure:
-        line=host_line(item)
+        line=host_line(item,method=True)
         if (not line or canonical(line) or line.startswith(INSTRUCTION_PREFIX)
             or any(line==rule for _,rule,_ in RULES)
             or len(line)>480 or triage.MARKER.search(line) or triage.MUTATING.search(line)
@@ -211,6 +211,13 @@ def collect(event,agent,home,procedure=()):
                        "Description (not evidence): "+procedure["description"],
                        *("Applies when (not evidence): "+x for x in procedure["applies_when"]),
                        *("Does not apply (not evidence): "+x for x in procedure["does_not_apply"])]
+        if agent=="hermes":
+            turn=event.get("turn_id")
+            if (event.get("success") is not True or not isinstance(turn,str)
+                    or not SAFE_ID.fullmatch(turn)):
+                return None
+            summary="\n".join(["## Approach",*procedure,"Method only. No independently confirmed test result."])
+            return fingerprint(agent,turn,summary),"host-method",summary
     if agent=="antigravity":
         return antigravity(event,procedure)
     if agent!="codex":
@@ -330,7 +337,7 @@ def scrub_check(text):
     if SCRUB_TRIPWIRE.search(text):
         raise ValueError("possible secret, email or private machine path")
 
-def host_line(text):
+def host_line(text,*,method=False):
     """One bounded, redacted, single-line handoff from host-supplied text, or None when unsafe."""
     if not isinstance(text,str) or "\x00" in text or len(text.encode())>MAX_HOST_TEXT:
         return None
@@ -350,7 +357,8 @@ def host_line(text):
         scrub_check(line)
     except ValueError:
         return None
-    if RISK.search(line) or triage.HARD.search(line) or triage.PRIVATE_LINE.search(line):
+    # 客户端 denotes a software client. Keep customer data blocked elsewhere.
+    if RISK.search(line.replace("客户端"," ") if method else line) or triage.HARD.search(line) or triage.PRIVATE_LINE.search(line):
         return None
     return line
 

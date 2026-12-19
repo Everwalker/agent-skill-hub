@@ -149,7 +149,7 @@ def run(h, home: Path, host: str, name: str, tag: str, prompt: str,
             argv = [client, "chat", "--oneshot", "--format", "stream-json", "--toolsets", "skills,file",
                     "-q", prompt + "\nRead task.json at " + str(task)]
             checkout=Path.home()/".hermes/hermes-agent"
-            if home.parent==Path.home()/".hermes/profiles" and (checkout/"pm/environments.py").is_file():
+            if home.parent==Path.home()/".hermes/profiles":
                 # Use the application's normal profile selection. Never copy any account data.
                 stack.enter_context(hermes_window(home))
                 env.update(HOME=str(Path.home()),HERMES_HOME=str(home),HERMES_DISABLE_LAZY_INSTALLS="1")

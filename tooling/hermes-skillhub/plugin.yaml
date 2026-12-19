@@ -1,5 +1,10 @@
 name: hermes-skillhub
-version: "0.1.0"
-description: 本机按需检索技能并反馈任务结果
+version: "0.2.0"
+description: 本机检索技能、反馈任务结果并在主轮次成功后提交脱敏方法
+provides_tools:
+  - skillhub_task_find
+  - skillhub_task_outcome
+  - skillhub_task_save
 provides_hooks:
   - pre_llm_call
+  - on_session_end

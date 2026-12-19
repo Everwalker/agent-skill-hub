@@ -74,9 +74,9 @@ class NativeTest(unittest.TestCase):
         self.h.ROOT.mkdir()
         (self.base/".local/bin").mkdir(parents=True)
 
-    def prepare(self, host):
-        home = self.base/host
-        home.mkdir(mode=0o700)
+    def prepare(self, host, home=None):
+        home = home or self.base/host
+        home.mkdir(mode=0o700, parents=True)
         marker = home/".skillhub-trial-home.json"
         marker.write_text(json.dumps(dict(version=1, host=host)))
         marker.chmod(0o600)
@@ -115,6 +115,28 @@ class NativeTest(unittest.TestCase):
             native.restore_parked(home)
             self.assertTrue(marker.exists())
             self.assertFalse(lease.exists())
+
+    def test_profile_without_source_checkout(self):
+        home=self.prepare("hermes",self.base/".hermes/profiles/skillhub-pilot")
+        with patch.object(native,"hermes_window") as window, patch.object(
+                native,"_invoke",side_effect=TimeoutError) as invoke:
+            with self.assertRaises(TimeoutError):
+                native.run(self.h,home,"hermes","demo","v1","Compute",'{"n":2}',{"answer":4})
+            window.assert_called_once_with(home)
+            argv,_,env=invoke.call_args.args
+            self.assertEqual(argv[1:4],["--profile",home.name,"chat"])
+            self.assertEqual(env["HERMES_HOME"],str(home))
+
+    def test_parallel_reads_do_not_prove_reuse(self):
+        home=self.prepare("antigravity")
+        original=native._invoke
+        def overlap(*args):
+            rows=original(*args).splitlines()
+            rows[2],rows[3]=rows[3],rows[2]
+            return b"\n".join(rows)
+        with patch.object(native,"_invoke",side_effect=overlap):
+            with self.assertRaisesRegex(ValueError,"did not prove"):
+                self.invoke(home)
 
     def test_launch_budget_boundary(self):
         home = self.prepare("antigravity")

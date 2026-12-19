@@ -182,6 +182,8 @@ def verify_stream(root,trace,work,installed,expected,session,input_file,result_f
               "conversation or workspace mismatch")
     started={}
     seen=[]
+    used=set()
+    order=False
     allowed={str(installed):"skill",str(work/input_file):"input",str(work/result_file):"result"}
     for row in events[1:-1]:
         c.require(row.get("event")=="step_update","unexpected session boundary")
@@ -198,6 +200,12 @@ def verify_stream(root,trace,work,installed,expected,session,input_file,result_f
                   and not any(x.get("error") or x.get("is_error") for x in (row,step,info)),
                   "unexpected trial operation")
         if step.get("state")=="ACTIVE":
+            c.require(index not in started and all(i!=index for _,i in seen),"duplicate native step")
+            # Only completed reads can inform a subsequent tool invocation.
+            if allowed[path]=="input" and any(k=="skill" and i<index for k,i in seen):
+                used.add(index)
+            if allowed[path]=="result" and any(k=="input" and i in used and i<index for k,i in seen):
+                order=True
             started[index]=(name,path)
         else:
             c.require(step.get("state")=="DONE" and started.pop(index,None)==(name,path),
@@ -210,8 +218,6 @@ def verify_stream(root,trace,work,installed,expected,session,input_file,result_f
     result=last["result"]
     c.require(not started and result.get("conversation_id")==session and result.get("status")=="SUCCESS"
               and result.get("num_turns")==1 and not result.get("error"),"incomplete native run")
-    order=any(k=="skill" and any(k2=="input" and j>i and
-              any(k3=="result" and z>j for k3,z in seen) for k2,j in seen) for k,i in seen)
     exact=(c.answer_matches(result.get("response"),expected)
            and c.answer_matches(c.within(root,result_file).read_bytes(),expected))
     return {"host":"antigravity","passed":order and exact,
