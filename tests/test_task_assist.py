@@ -238,6 +238,14 @@ class TaskFlow(unittest.TestCase):
     def test_blind_draft_replay_requires_independent_answers_and_review(self):
         self.run_replay("success")
 
+    def test_custom_prompt_disclosure_is_rejected_before_model_or_native_launch(self):
+        row=dict(input={"windows":[[2,3]]},expected={"total":1})
+        for task in ("The result is 1.","答案就是 1。","total＝1","Count windows. １。",
+                     "The res\u200bult is one.","The correct answer is one.","请返回total=1。"):
+            with self.subTest(task=task), self.assertRaises(ValueError):
+                policy.independent_prompt(dict(row,task=task))
+        policy.independent_prompt(dict(row,task="Count windows. Return integer field total."))
+
     def test_failed_draft_cannot_drop_a_case(self):
         self.run_replay("failure")
 

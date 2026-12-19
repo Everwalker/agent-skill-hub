@@ -276,13 +276,21 @@ def summary(h):
 def independent_prompt(row):
     """Reject obvious answer copies. Trusted case authors remain responsible for independence."""
     import re
+    import unicodedata
+    def clean(text):
+        return "".join(c for c in unicodedata.normalize("NFKC",text).casefold()
+                       if unicodedata.category(c)!="Cf")
     expected=row["expected"]
+    keys={clean(k):v for k,v in expected.items()}
+    q.must(len(keys)==len(expected) and all(k.strip() for k in keys),"ambiguous result fields")
     def walk(value):
         if isinstance(value,dict):
             for k,v in value.items():
-                if k.casefold() in ("answer","answers","expected","expected_output","solution","ground_truth"):
+                key=clean(k).strip()
+                if key in ("answer","answers","expected","expected_output","solution","ground_truth",
+                           "答案","正确答案","参考答案","预期结果"):
                     return False
-                if k in expected and expected[k]==v:
+                if key in keys and (keys[key]==v or clean(str(keys[key]))==clean(str(v))):
                     return False
                 if not walk(v):
                     return False
@@ -290,14 +298,21 @@ def independent_prompt(row):
             return all(map(walk,value))
         return True
     q.must(walk(row["input"]),"answer-like field in input")
-    body=row["task"]+" "+json.dumps(row["input"],ensure_ascii=False)
-    q.must(not re.search(r"(?i)(?:\b(?:correct|expected|final)\s+(?:answer|output|result)\b|"
-                         r"\b(?:answer|solution)\s*(?:is\b|[:=])|(?:正确|预期|最终)?(?:答案|结果|输出)\s*(?:是|为|[:：=]))",
+    prompt=clean(row["task"])
+    body=prompt+" "+clean(json.dumps(row["input"],ensure_ascii=False))
+    q.must(not re.search(r"(?:\b(?:correct|expected|final)\s+(?:answer|output|result)\b|"
+                         r"\b(?:answer|solution|result|output)\s*(?:is\b|equals\b|[:=])|"
+                         r"(?:答案|结果|输出)\s*(?:就|应|应该|等)?\s*(?:是|为|于|[:=]))",
                          body),"answer supplied in task")
-    for k,v in expected.items():
-        q.must(k.strip() and not re.search(
-            r"(?i)(?<![a-z0-9_])"+re.escape(k)+r"""["']?\s*(?:=|:|：|\bis\b|为|是)\s*["']?"""+
-            re.escape(str(v))+r"(?![a-z0-9_])",body),"answer-like assignment in task")
+    for k,v in keys.items():
+        literal=clean(str(v)).strip()
+        # In custom questions, put all data in input. Even an unlabeled
+        # literal matching an expected value invalidates a blind question.
+        term=r"(?<![a-z0-9_])"+re.escape(literal)+r"(?![a-z0-9_])"
+        q.must(literal and not re.search(term,prompt),"answer literal in task")
+        q.must(not re.search(r"(?<![a-z0-9_])"+re.escape(k)+
+               r"""["']?\s*(?:=|:|\bis\b|为|是)\s*["']?"""+re.escape(literal)+r"(?![a-z0-9_])",body),
+               "answer-like assignment in task")
 
 
 def check_case(h,home,host,case,apply=False):
