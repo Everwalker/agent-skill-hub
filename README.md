@@ -2,6 +2,10 @@
 
 **把一次解决问题的方法，变成 Codex、Hermes 和 Antigravity 下次能自己找到的技能。**
 
+项目首先要让用户在同类任务中少做重复指导和纠错。我们希望三个客户端能主动找到同一份方法，各自依据工具条件和验证结果使用它。详见[项目目标、使用边界与成效衡量](docs/project-goals.md)。
+
+**版本说明**　下文介绍已发布的 v1.3.0。该版本的 macOS 自动模式仍要求独立对照和三端验证。目标文档中的按端试用与转正尚未上线。
+
 Agent Skill Hub 是一个在本机运行的 Python 工具。它从 OpenViking 经验、会话结束时提交的方法和 Hermes 新增技能中整理可复用步骤，生成带适用条件、排除项和验收方法的 `SKILL.md`。本地 Git 保存每个版本，SQLite 记录处理进度，OpenViking 负责私有检索与分发。
 
 [下载 v1.3.0](https://github.com/Everwalker/agent-skill-hub/releases/tag/v1.3.0) · [首次安装](docs/mac-setup.md) · [旧版升级](docs/mac-setup.md#旧版升级) · [验收规则](docs/mac-handsfree.md) · [故障与回退](docs/operations.md)
