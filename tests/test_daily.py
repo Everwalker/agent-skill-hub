@@ -318,6 +318,10 @@ class DailyTests(unittest.TestCase):
                     thread_id="different" if scenario=="foreign" else self.session)),
                 ("response_item",dict(type="custom_tool_call_output",call_id="wrapped",
                     output=[dict(type="input_text",text="Exit code: 0\n999 passed in 0.1s")]))]
+            if scenario=="failed":
+                rows.insert(2,("event_msg",dict(rows[2][1],item=dict(child,id="first"))))
+                child["aggregated_output"]="private-retry-output"
+                rows[2][1]["item"].update(status="completed",exit_code=0)
             if scenario=="abort":
                 rows.append(("event_msg",dict(type="turn_aborted")))
             path.write_text("\n".join(json.dumps(dict(type=k,payload=p)) for k,p in rows))
@@ -329,6 +333,9 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(len(signals),4)
         self.assertEqual([s[1] for s in signals],["verified-procedure"]+["host-method"]*3)
         self.assertIn("4 tests passed",signals[0][2])
+        self.assertIn("Test command failed.",signals[2][2])
+        self.assertNotIn("private-retry-output",str(signals))
+        self.assertNotIn("failed",signals[1][2]+signals[3][2])
         self.assertNotIn("999",str(signals))
         self.assertNotIn("Observed result",str(signals[1:]))
         with closing(sqlite3.connect(self.home/"daily/daily.sqlite3")) as db:

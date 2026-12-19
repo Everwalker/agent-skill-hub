@@ -177,16 +177,27 @@ class TurnTest(unittest.TestCase):
             result=turn.collect(event,"codex",None,method)
             self.assertTrue(triage.has_observation(result[2].splitlines()[-1]))
             staged=dict(event,_method_created=100)
+            def check_route(expected):
+                _,topic,summary=turn.collect(staged,"codex",None,method)
+                self.assertEqual(topic,"host-method")
+                self.assertNotIn("private-retry-output",summary)
+                lines=tuple(summary.splitlines())
+                self.assertEqual(triage.conflicts(lines[-1],structured=True),expected=="needs_evidence")
+                verdict=dict(route="candidate",reason="structured_experience",evidence_lines=[2],
+                             procedure={k:"opaque" for k in triage.FIELDS})
+                self.assertEqual(triage.choose(lambda _:verdict,triage.Projection(lines),{})[0],expected)
             for args in ("{}", "invalid", json.dumps({"cmd":"cat previous.log"}),
                          json.dumps({"cmd":"echo pytest && cat old.txt"})):
                 with self.subTest(args=args):
                     rows[1][1]["arguments"]=args
-                    self.assertEqual(turn.collect(staged,"codex",None,method)[1],"host-method")
+                    check_route("candidate")
             rows[1][1]["arguments"]=json.dumps({"cmd":"pytest -q"})
             rows.extend([("response_item",dict(rows[1][1],call_id="retry")),
-                         ("response_item",dict(rows[2][1],call_id="retry",output="Exit code: 1\n1 failed"))])
+                         ("response_item",dict(rows[2][1],call_id="retry",output="Exit code: 1\n1 failed private-retry-output"))])
             with self.subTest(retry=True):
-                self.assertEqual(turn.collect(staged,"codex",None,method)[1],"host-method")
+                check_route("needs_evidence")
+                rows[-1][1]["output"]="Exit code: 0\nNo tests collected"
+                check_route("candidate")
             del rows[-2:]
             rows[0][1]["_started"]="2026-12-01T00:00:00Z"
             self.assertIsNone(turn.collect(dict(event,_method_created=100),"codex",None,method))

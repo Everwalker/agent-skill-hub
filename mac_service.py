@@ -376,7 +376,7 @@ def promote(h,targets):
     for name,meta in usage_tracker.managed_meta(h).items():
         if not meta.get("isolated_trial"):
             continue
-        if meta.get("maturity")=="trial" and trials.verified_current(h,meta,targets):
+        if meta.get("maturity")=="trial" and trials.verified_current(h,meta,targets,managed=True):
             old=f"skill-{name}-{meta['version']}"
             with q.db(h) as c:
                 if not c.execute("SELECT 1 FROM mac_checks WHERE tag=? AND digest=? AND passed=1",
@@ -392,7 +392,7 @@ def promote(h,targets):
                 continue
         base=h.git("rev-parse",tag+"^")
         previous=json.loads(h.git("show",base+":catalog/"+name+".json"))
-        if not trials.verified_current(h,previous,targets):
+        if not trials.verified_current(h,previous,targets,managed=True):
             continue
         old=f"skill-{name}-{previous['version']}"
         source=h.snapshot(old,name)[1]
@@ -400,10 +400,12 @@ def promote(h,targets):
         q.must(h.portable_body(source["SKILL.md"].decode())[1].strip()==
                h.portable_body(promoted["SKILL.md"].decode())[1].strip(),"promotion body mismatch")
         with q.db(h) as c:
-            c.execute("""INSERT INTO mac_verified SELECT ?,?,?,?,? FROM mac_checks
+            c.execute("BEGIN IMMEDIATE")
+            if not trials.managed_set(h,c,targets,name,old,previous["package_sha256"]):
+                continue
+            changed+=c.execute("""INSERT INTO mac_verified SELECT ?,?,?,?,? FROM mac_checks
                     WHERE tag=? AND digest=? AND passed=1""",
-                      (name,tag,old,meta["package_sha256"],int(time.time()),old,previous["package_sha256"]))
-        changed+=1
+                      (name,tag,old,meta["package_sha256"],int(time.time()),old,previous["package_sha256"])).rowcount
     return {"promoted":changed}
 
 

@@ -32,6 +32,8 @@ print('{"ok":true,"title":"核对重复项"}')
         host.start()
         self.addCleanup(host.stop)
         self.register = runpy.run_path("tooling/hermes-skillhub/__init__.py")["register"]
+        self.success = dict(platform="cli", completed=True, failed=False, interrupted=False,
+                            turn_exit_reason="text_response(finish_reason=stop)")
         self.ids = dict(session_id="private-session", turn_id="turn")
         self.args = dict(task_id="t1", category="export-check", summary="核对重复项")
 
@@ -51,9 +53,9 @@ print('{"ok":true,"title":"核对重复项"}')
         hook = self.hooks["pre_llm_call"]
         find = self.tools["skillhub_task_find"]["handler"]
         finish = self.tools["skillhub_task_outcome"]["handler"]
-        self.assertIsNone(hook(**self.ids, parent_session_id="parent"))
+        self.assertIsNone(hook(**self.ids, platform="cli", parent_session_id="parent"))
         find(self.args, **self.ids)
-        prompt = hook(**self.ids, parent_session_id="", user_message="PRIVATE", conversation_history=["PRIVATE"])
+        prompt = hook(**self.ids, platform="cli", parent_session_id="", user_message="PRIVATE", conversation_history=["PRIVATE"])
         self.assertIn("skillhub_task_find", prompt["context"])
         self.assertNotIn("PRIVATE", str(prompt))
         for bad in [dict(category="/private/path"), dict(summary="a@b.com"), dict(registry="override"),
@@ -64,8 +66,10 @@ print('{"ok":true,"title":"核对重复项"}')
         result = find(dict(self.args, memory_conflict=True, missing_tools=True), **self.ids)
         self.assertEqual(json.loads(result)["title"], "核对重复项")
         finish(dict(task_id="t1", reminded="unknown", outcome="success"), **self.ids)
+        self.assertEqual(len(self.log.read_text().splitlines()), 1)
+        self.hooks["on_session_end"](**self.ids, **self.success)
         other = dict(session_id="second", turn_id="turn")
-        hook(**other, parent_session_id="")
+        hook(**other, platform="cli", parent_session_id="")
         find(self.args, **other)
         start, end, second = map(json.loads, self.log.read_text().splitlines())
         sid = start[0][4]
@@ -76,9 +80,28 @@ print('{"ok":true,"title":"核对重复项"}')
                                   "--memory-conflict", "--missing-tools"], "核对重复项"])
         self.assertEqual(end, [["task-outcome", *common, "--reminded", "unknown", "--outcome", "success"], ""])
 
+    def test_platform_and_turn_binding(self):
+        self.enable()
+        start = self.hooks["pre_llm_call"]
+        end = self.hooks["on_session_end"]
+        report = self.tools["skillhub_task_outcome"]["handler"]
+        args = dict(task_id="t1", reminded="unknown", outcome="success", used=True)
+        for platform in (None, "", "local", "gateway", "telegram", "cron", "api", "api_server"):
+            start(**self.ids, platform="cli", parent_session_id="")
+            self.assertIsNone(start(**self.ids, platform=platform, parent_session_id=""))
+            self.assertIn("error", report(args, **self.ids))
+            self.assertIn("error", self.tools["skillhub_task_find"]["handler"](self.args, **self.ids))
+        start(**self.ids, platform="cli", parent_session_id="")
+        self.assertIn("pending", report(args, **self.ids))
+        newer = dict(self.ids, turn_id="next")
+        start(**newer, platform="cli", parent_session_id="")
+        end(**self.ids, **self.success)
+        end(**newer, **self.success)
+        self.assertFalse(self.log.exists())
+
     def test_optional_fields(self):
         self.enable()
-        self.hooks["pre_llm_call"](**self.ids, parent_session_id="")
+        self.hooks["pre_llm_call"](**self.ids, platform="cli", parent_session_id="")
         find = self.tools["skillhub_task_find"]["handler"]
         finish = self.tools["skillhub_task_outcome"]["handler"]
         report = dict(task_id="t1", reminded="unknown", outcome="success")
@@ -88,7 +111,9 @@ print('{"ok":true,"title":"核对重复项"}')
         self.assertFalse(self.log.exists())
         find(dict(self.args, excluded=True, selection="synthetic"), **self.ids)
         for used in (False, True):
+            self.hooks["pre_llm_call"](**self.ids, platform="cli", parent_session_id="")
             finish(dict(report, used=used), **self.ids)
+            self.hooks["on_session_end"](**self.ids, **self.success)
         start, no, yes = map(json.loads, self.log.read_text().splitlines())
         self.assertIn("--excluded", start[0])
         self.assertEqual(start[0][-2:], ["--selection", "synthetic"])
@@ -122,16 +147,20 @@ print('{"ok":true,"title":"核对重复项"}')
                     goal="Check totals", verification="Counts match the original totals",
                     steps=["Count rows", "Compare totals"], applies_when=["Table"],
                     does_not_apply=["Image"])
-        success = dict(completed=True, failed=False, interrupted=False, turn_exit_reason="text_response(finish_reason=stop)")
-        for status in ({}, dict(success, failed=True), dict(success, interrupted=True),
+        success = self.success
+        report = self.tools["skillhub_task_outcome"]["handler"]
+        outcome = dict(task_id="t1", reminded="unknown", outcome="success", used=True)
+        for status in ({}, dict(success, platform=None), dict(success, platform="telegram"),
+                       dict(success, turn_exit_reason=""), dict(success, failed=True), dict(success, interrupted=True),
                        dict(success, completed=False), dict(success, turn_exit_reason="pending_tool_result")):
-            start(**self.ids, parent_session_id="")
+            start(**self.ids, platform="cli", parent_session_id="")
             self.assertIn("pending", save(note, **self.ids))
+            self.assertIn("pending", report(outcome, **self.ids))
             finish(**self.ids, **status)
             finish(**self.ids, **success)
-        start(**self.ids, parent_session_id="parent")
+        start(**self.ids, platform="cli", parent_session_id="parent")
         self.assertIn("error", save(note, **self.ids))
-        self.assertIn("skillhub_task_save", start(**self.ids, parent_session_id="")["context"])
+        self.assertIn("skillhub_task_save", start(**self.ids, platform="cli", parent_session_id="")["context"])
         for invalid in (dict(note, steps=["one"]), dict(note, goal="/private/path"),
                         dict(note, extra="x"), dict(note, applies_when=[False]), {}):
             self.assertIn("error", save(invalid, **self.ids))

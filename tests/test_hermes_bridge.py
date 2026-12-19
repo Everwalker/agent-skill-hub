@@ -206,6 +206,42 @@ class HermesBridge(unittest.TestCase):
         self.assertEqual(scan()[0]["skill"],"healthy")
         self.assertFalse(scan())
 
+    @patch.dict(os.environ, SKILLHUB_HANDSFREE="1")
+    def test_handsfree_usage_requires_rc2_cli_creator_and_current_surface(self):
+        (self.hub / "catalog/learned-test.json").write_text(
+            json.dumps({"name": "learned-test", "scope": "private"}))
+        db = sqlite3.connect(self.hermes / "state.db")
+        self.addCleanup(db.close)
+        db.executescript("""
+            CREATE TABLE sessions(id TEXT PRIMARY KEY,source,parent_session_id);
+            CREATE TABLE messages(id INTEGER PRIMARY KEY,session_id,role,tool_call_id,
+                                  tool_calls,tool_name,content,timestamp,active);
+            INSERT INTO sessions VALUES ('root','cli',NULL);
+        """)
+        def scan():
+            db.execute("""INSERT INTO messages
+                SELECT NULL,id,'tool',NULL,NULL,'skill_view',?,20,1 FROM sessions""",
+                (json.dumps(dict(name="learned-test", success=True)),))
+            db.commit()
+            return bridge.managed_usage(h, self.hermes, since=10)
+
+        self.assertEqual(scan(), 0)
+        db.executescript("""
+            ALTER TABLE sessions ADD COLUMN created_source TEXT;
+            ALTER TABLE sessions ADD COLUMN handoff_state TEXT;
+            UPDATE sessions SET created_source='cli';
+            INSERT INTO sessions VALUES ('peer','local',NULL,'cli',NULL),
+                ('child','cli','root','cli',NULL), ('transfer','local',NULL,'cli','pending');
+        """)
+        for i, label in enumerate(("telegram", "cron", "api", "api_server", "subagent",
+                                   "subthread", "oneshot", "tui", "unknown", "CLI", "", None)):
+            for j, pair in enumerate(((label, "cli"), ("local", label), ("cli", label))):
+                db.execute("INSERT INTO sessions VALUES (?,?,NULL,?,NULL)", (f"{i}-{j}", *pair))
+        with patch.object(usage, "record", wraps=usage.record) as record:
+            self.assertEqual(scan(), 2)
+            self.assertEqual(record.call_count, 3)  # Includes the deferred root message.
+
+    @patch.dict(os.environ, SKILLHUB_HANDSFREE="0")
     def test_state_usage_only_successful_active_managed_top_level_results(self):
         path = self.hermes / "state.db"
         (self.hub / "catalog/learned-test.json").write_text(

@@ -54,6 +54,38 @@ class Matching(unittest.TestCase):
                 self.assertEqual(self.find("核对导出清单，" + phrase), "none", phrase)
             self.assertEqual(self.find("按唯一编号核对导出清单"), "verified")
 
+    def test_bilingual_terms(self):
+        cases = [
+            ("Grouped success rates and pooled proportions", "分组成功率与合并比例"),
+            ("Competition and dense rankings with ties", "同分的竞赛排名和稠密排名"),
+            ("Mean, median and unscaled median absolute deviation", "求未缩放的中位数和中位绝对偏差"),
+        ]
+        for description, query in cases:
+            self.meta.update(description=description)
+            self.h.portable_body.return_value = "", self.body.replace("Unique IDs", "Numeric data")
+            for _, task in cases:
+                expected = "verified" if task == query else "none"
+                self.assertEqual(a.search(self.h, "hermes", task)["mode"], expected, task)
+            for task in ("mean median", "平均值和中位数", "整理旅行照片", "plan a holiday"):
+                self.assertEqual(a.search(self.h, "hermes", task)["mode"], "none", task)
+
+    def test_mad_scale_exclusions(self):
+        self.meta.update(description="Median and unscaled MAD")
+        for exclusion in ("normal-consistent scaled MAD", "scaled MAD"):
+            self.h.portable_body.return_value = "", self.body.replace("No unique ID", exclusion + "\nmissing values")
+            for task in ("median and unscaled MAD", "求未缩放MAD", "未缩放的中位数和中位绝对偏差"):
+                self.assertEqual(a.search(self.h, "hermes", task)["mode"], "verified", task)
+            for task in ("unscaled MAD with missing values", "median and normal-consistent scaled MAD", "median and scaled MAD",
+                         "中位数和已缩放的中位绝对偏差"):
+                self.assertEqual(a.search(self.h, "hermes", task)["mode"], "none", task)
+
+    def test_shared_nouns_are_not_missing_prerequisites(self):
+        self.meta.update(description="Calculate grouped rates and pooled percentage from counts")
+        self.h.portable_body.return_value="",self.body.replace("No unique ID",
+            "Inputs provide only precomputed rates without underlying counts.")
+        self.assertEqual(self.find("Find pooled percentage and mean of defined grouped rates from accepted and attempted counts"),"verified")
+        self.assertEqual(self.find("Find pooled percentage from rates without counts"),"none")
+
     def test_cli(self):
         parser = argparse.ArgumentParser()
         a.register(parser.add_subparsers(dest="command"), self.h)

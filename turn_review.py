@@ -248,7 +248,7 @@ def collect(event,agent,home,procedure=()):
     calls={}
     outcome=[]
     wrapped=set()
-    method_only=failed_test=False
+    method_only=failed_test=confirmed_failure=False
     for kind,p in rows[start+1:]:
         if handsfree() and kind=="event_msg" and p.get("type")=="item_completed":
             item=p.get("item")
@@ -262,6 +262,8 @@ def collect(event,agent,home,procedure=()):
             if item.get("type")=="CommandExecution" and test_command(item.get("command")):
                 if item.get("status")!="completed" or type(item.get("exit_code")) is not int or item["exit_code"]!=0:
                     failed_test=True
+                    confirmed_failure |= (item.get("status")=="failed" or
+                                          (type(item.get("exit_code")) is int and item["exit_code"]!=0))
                 else:
                     count=test_count(item.get("aggregated_output"))
                     if count:
@@ -308,10 +310,14 @@ def collect(event,agent,home,procedure=()):
                         outcome.append(count)
                     else:
                         failed_test=True
+                        confirmed_failure |= bool(re.search(
+                            r"(?m)^(?:Process exited with code |Exit code: )-?[1-9][0-9]*\s*$",out))
     if failed_test:
         outcome.clear()
     if handsfree() and method_only and not outcome and "_method_created" in event:
-        summary="\n".join(["## Approach",*procedure,"Method only. No independently confirmed test result."])
+        result=("Test command failed." if confirmed_failure else
+                "Method only. No independently confirmed test result.")
+        summary="\n".join(["## Approach",*procedure,result])
         return fingerprint("codex",turn,summary),"host-method",summary
     correction=None if handsfree() else canonical(human)
     # Counts alone are not a method. Only attach them to an existing scoped, scrubbed handoff.

@@ -55,12 +55,54 @@ class MacCycle(unittest.TestCase):
         with q.db(self.h) as c:
             c.execute("INSERT INTO mac_checks VALUES(?,?,?,?,?,?)",
                       (tag,initial["package_sha256"],"reconcile",1,"{}",1))
-        for idx,(home,host) in enumerate(self.homes):
+        import os,sys
+        import host_policy,mac_native,test_mac_native
+        (q.state(self.h)/"mac.lock").touch()
+        host_policy.configure(self.h,self.homes)
+        base=self.h.ROOT.parent
+        clients=base/".local/bin"
+        clients.mkdir(parents=True)
+        prompt,data,answer=mac_checks.fixture("reconcile")
+        fake=(test_mac_native.FAKE.replace("demo",name)
+              .replace(r"""b'{"n": 2}\n'""",repr(data.encode()))
+              .replace('{"answer":4}',json.dumps(answer))
+              .replace('startswith("Compute")','startswith("Audit")'))
+        for home,host in self.homes:
             trial.stage(self.h,home,host)
-            with trial.ledger(self.h) as c:
-                c.execute("UPDATE native_trials SET outcome='verified' WHERE target=?",
-                          (trial.key(trial.target(self.h,home,host),host),))
-            self.assertEqual(service.promote(self.h,self.homes)["promoted"],int(idx==2))
+            client=clients/mac_native._CLIENT[host]
+            client.write_text("#!"+sys.executable+"\n"+fake)
+            client.chmod(0o700)
+        with trial.ledger(self.h) as c:
+            c.execute("UPDATE native_trials SET outcome='verified'")
+        self.assertEqual(service.promote(self.h,self.homes)["promoted"],0)
+        self.assertFalse(trial.verified_current(self.h,initial,self.homes))
+        self.assertEqual(host_policy.refresh(self.h,self.homes)["blocked"],3)
+        with patch.dict(os.environ,HOME=str(base)):
+            for idx,(home,host) in enumerate(self.homes):
+                def reserve():
+                    return host_policy.reserve(self.h,home,host,initial,"fixed")
+                if not idx:
+                    undo=reserve()
+                    with self.assertRaisesRegex(ValueError,"managed pilot"):
+                        mac_native.run(self.h,home,host,name,tag,prompt,data,answer)
+                    self.assertNotEqual(host_policy.decision(self.h,host,initial)[0],"verified")
+                    undo()
+                    with self.assertRaisesRegex(ValueError,"registered bank"):
+                        mac_native.run(self.h,home,host,name,tag,"Compute",'{"n":2}',{"answer":4},before_launch=reserve)
+                mac_native.run(self.h,home,host,name,tag,prompt,data,answer,before_launch=reserve)
+                self.assertEqual(host_policy.refresh(self.h,self.homes)["updated"],1)
+                self.assertEqual(host_policy.decision(self.h,host,initial),("verified",False))
+                if idx==2:
+                    with trial.ledger(self.h) as c:
+                        self.assertEqual(c.execute("SELECT count(DISTINCT run_id) FROM mac_native_receipts").fetchone()[0],3)
+                        c.execute("UPDATE mac_host_runs SET run_id='stale' WHERE target=?",
+                                  (trial.key(trial.target(self.h,home,host),host),))
+                        self.assertFalse(host_policy.accepted(c,trial.key(trial.target(self.h,home,host),host),
+                                                              name,tag,initial["package_sha256"]))
+                        c.rollback()
+                    with patch.object(mac_checks,"fixture",return_value=(prompt,data,{"answer":4})):
+                        self.assertEqual(service.promote(self.h,self.homes)["promoted"],0)
+                self.assertEqual(service.promote(self.h,self.homes)["promoted"],int(idx==2))
         self.assertEqual(usage_tracker.managed_meta(self.h)[name]["maturity"],"verified")
         for home,host in self.homes:
             trial.reconcile(self.h,home,host)

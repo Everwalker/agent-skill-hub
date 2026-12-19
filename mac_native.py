@@ -110,6 +110,7 @@ def run(h, home: Path, host: str, name: str, tag: str, prompt: str,
     require(len(raw) <= MAX_BYTES and isinstance(expected, dict) and expected
             and prompt.strip() and not prompt.lstrip().startswith("-"), "invalid fixed task")
     json.loads(raw)
+    original_prompt = prompt
     prompt += (" If you consult any relevant procedure, read it in its own step first. "
                "Then separately read the input file again before computing the result.")
     with ExitStack() as stack:
@@ -171,6 +172,17 @@ def run(h, home: Path, host: str, name: str, tag: str, prompt: str,
             argv = [client, "--output-format", "stream-json", "--sandbox", "--print",
                     prompt + "\nAlso write the identical JSON to result.json using write_file. Use read_file for every read."]
         undo=before_launch() if before_launch is not None else None
+        run_id=getattr(undo,"run_id",None)
+        proof=None
+        if run_id:
+            import host_policy
+            proof=(undo.ticket,original_prompt)
+            actual=host_policy.contract_digest(original_prompt,input_text,expected)
+            with trial.ledger(h) as db:
+                run=db.execute("SELECT basis FROM mac_host_runs WHERE run_id=?",(run_id,)).fetchone()
+                if not run or (run[0]=="fixed" and actual!=host_policy.bank_digest(db,tag,row[0])):
+                    undo()
+                    raise ValueError("native task differs from registered bank")
         try:
             output = _invoke(argv, work, env)
         except NotStarted:
@@ -188,4 +200,4 @@ def run(h, home: Path, host: str, name: str, tag: str, prompt: str,
         else:
             _create(stack, fixture/"trace", output)
         _create(stack, fixture/"contract.json", json.dumps(contract).encode())
-        return trial.outcome(h, home, host, name, tag, fixture, "contract.json")
+        return trial.outcome(h, home, host, name, tag, fixture, "contract.json", managed=proof)

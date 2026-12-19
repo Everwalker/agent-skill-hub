@@ -675,10 +675,21 @@ def managed_usage(h, hermes_home, *, since):
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
+        columns = {row[1] for row in db.execute("PRAGMA table_info(sessions)")}
+        if "created_source" in columns:
+            # RC2 peer refresh changes cli to local but preserves the creator.
+            origin = "s.source COLLATE BINARY IN ('cli','local') AND s.created_source COLLATE BINARY='cli'"
+            if "handoff_state" in columns:
+                origin += " AND s.handoff_state IS NULL"
+        elif os.environ.get("SKILLHUB_HANDSFREE") == "1":
+            # mac_service requires creator evidence. Leave the cursor untouched.
+            return 0
+        else:
+            origin = "s.source NOT IN ('subagent','subthread')"
         end = db.execute("SELECT coalesce(max(id),0) FROM messages").fetchone()[0]
         if end < last:
             last = 0
-        rows = db.execute("""
+        rows = db.execute(f"""
             SELECT s.id, m.timestamp, json_extract(m.content,'$.name')
             FROM messages m JOIN sessions s ON s.id=m.session_id
             WHERE m.id>? AND m.timestamp>? AND m.timestamp<=?
@@ -692,7 +703,7 @@ def managed_usage(h, hermes_home, *, since):
                         AND json_extract(call.value,'$.id')=m.tool_call_id
                         AND json_extract(call.value,'$.function.name')='skill_view'
                   )))
-              AND s.parent_session_id IS NULL AND s.source NOT IN ('subagent','subthread')
+              AND s.parent_session_id IS NULL AND {origin}
               AND CASE WHEN json_valid(m.content) THEN
                   json_type(m.content,'$.success')='true'
                   AND coalesce(json_extract(m.content,'$.ok'),1)=1

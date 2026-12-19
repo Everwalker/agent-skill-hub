@@ -47,7 +47,35 @@ def tools():
     ]
 
 
+# Keep multiword concepts atomic so one phrase cannot supply several votes.
+_TERM_ALIASES = {
+    "mad": r"中位数?绝对偏差|\bmedian[ -]+absolute[ -]+deviations?\b",
+    "median": r"中位数",
+    "mean": r"平均值|均值",
+    "unscaled": r"未缩放|不缩放|未经缩放|\bun-scaled\b",
+    "scaled": r"已缩放|缩放",
+    "group": r"分组|各组|\bgroups\b|\bgrouped\b",
+    "success": r"成功|\bsuccesses\b",
+    "rate": r"比率|比例|\brates\b|\bproportions?\b|\bratios?\b",
+    "pooled": r"合并|汇总|\bcombined\b",
+    "tie": r"同分|并列|\bties\b|\btied\b",
+    "competition": r"竞赛",
+    "dense": r"稠密|密集",
+    "rank": r"排名|名次|\branks\b|\brankings?\b",
+}
+_TERM_PATTERN = re.compile("|".join(
+    rf"(?P<{key}>{pattern})"
+    for key, pattern in _TERM_ALIASES.items()
+), re.ASCII)
+
+
+def normalize(text):
+    text = text.lower().replace("成功率", " success rate ")
+    return _TERM_PATTERN.sub(lambda m: f" {m.lastgroup} ", text).strip()
+
+
 def terms(text):
+    text = normalize(text)
     words=set(re.findall(r"[a-z0-9]{3,}",text.lower()))-SKIP
     for part in re.findall(r"[\u3400-\u9fff]+",text):
         words.update(part[i:i+2] for i in range(len(part)-1))
@@ -78,8 +106,9 @@ def reconcile(text, category=""):
                 and (LIST.search(category.replace("_"," ")) or re.search("对账|reconcil", category, re.I)))
 
 
-def excluded(task, excludes):
+def excluded(task, excludes, positive=frozenset()):
     # A shared prerequisite is not evidence of its absence.
+    query = terms(task)
     for line in excludes.splitlines():
         clause=line.strip(" -。.")
         if not clause:
@@ -88,8 +117,23 @@ def excluded(task, excludes):
             if NO_ID.search(task):
                 return True
             clause=NO_ID.sub("",clause).strip()
-        overlap=terms(clause) & terms(task)
-        if (len(clause)>=2 and clause.casefold() in task.casefold()) or len(overlap)>=2:
+        negative = terms(clause)
+        overlap = negative & query
+        # "Rates without counts" shares its nouns with "rates from counts".
+        # Those nouns alone cannot establish the missing prerequisite.
+        if (overlap and overlap <= positive and negative-positive
+                and re.search(r"\b(?:without|missing|must|requires?|only)\b|缺失|没有|仅有",clause,re.I)
+                and not re.search(r"\b(?:without|missing|not|no|only|impute\w*|unavailable)\b|缺失|没有|仅有|未提供",task,re.I)):
+            continue
+        if "scaled" in negative and "unscaled" in query and "scaled" not in query:
+            overlap -= {"median", "mad"}
+            if len(overlap) >= 2:
+                return True
+            continue
+        literal = re.escape(clause.lower())
+        if re.match("[a-z0-9]", clause.lower()):
+            literal = r"(?<![a-z0-9])" + literal
+        if len(overlap) >= 2 or (len(clause) >= 2 and re.search(literal, task.lower())):
             return True
     return False
 
@@ -125,6 +169,8 @@ def search(h,agent,task,category=""):
                 continue
             positive=terms(trigger+" "+name)
             common=len(query & positive)
+            if "mad" in positive and "mad" not in query and query & positive <= {"mean", "median"}:
+                continue
             kind=meta.get("task_family") or mac_checks.family({"description":trigger})
             if not kind and reconcile(trigger):
                 kind="reconcile"
@@ -137,7 +183,7 @@ def search(h,agent,task,category=""):
             same=bool(kind and family==kind)
             if common<2 and not same:
                 continue
-            if excluded(task,excludes):
+            if excluded(task,excludes,positive):
                 continue
             mode,review=host_policy.decision(h,agent,meta)
             if hint and mode=="verified":

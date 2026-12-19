@@ -105,7 +105,7 @@ def fingerprint(h,r,correction_base=None):
         data["_correction_base"]=correction_base
     return sha(h.dump(data).encode())
 
-def enqueue(h,r,agent=None,project=None,correction_base=None,update_mode=None,*,observed_method=False,task_family=None):
+def enqueue(h,r,agent=None,project=None,correction_base=None,update_mode=None,*,observed_method=False,task_family=None,replay=False):
     r=normalize(h,r)
     must(agent is None or r["agent"]==agent,"producer mismatch")
     if r["result"]!="verified":
@@ -120,6 +120,9 @@ def enqueue(h,r,agent=None,project=None,correction_base=None,update_mode=None,*,
     if update_mode is not None:
         must(update_mode in ("append","rewrite"),"unknown queued update mode")
     stored=dict(r)
+    if replay:
+        must(observed_method and r.get("_maturity")=="trial" and r["scope"]=="private","invalid replay")
+        stored["_method_replay"]=True
     if correction_base is not None:
         stored["_correction_base"]=correction_base
     if update_mode is not None:
@@ -390,6 +393,7 @@ def process(h,row,a,run):
     eid,fp,raw,bound=row
     record=json.loads(raw)
     correction=record.pop("_correction_base",None)
+    replayed=record.pop("_method_replay",False)
     # The queued update mode is a worker instruction, not evidence, so it is dropped before the
     # record is normalized and re-hashed against the fingerprint stored at enqueue time.
     queued_mode=record.pop("_update_mode",None)
@@ -492,6 +496,9 @@ def process(h,row,a,run):
     must(h.git("show-ref","--verify","--quiet",f"refs/tags/{tag}",allow_fail=True).returncode==1,"release tag collision")
     backup=[p.read_bytes() if p.exists() else None for p in (cp_path,sp_path)]
     before=h.git("rev-parse","HEAD")
+    if replayed or os.path.lexists(state(h)/("method-replay-"+eid+".json")):
+        from host_policy import verify_replay_source
+        verify_replay_source(h,eid,r)
     try:
         atomic(cp_path,h.dump(meta).encode()); atomic(sp_path,files["SKILL.md"])
         h.git("add","--",cp,sp)

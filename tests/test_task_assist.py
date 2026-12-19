@@ -236,6 +236,21 @@ class TaskFlow(unittest.TestCase):
             self.assertEqual(c.execute("SELECT count(*) FROM mac_verified").fetchone(),(0,))
 
     def test_blind_draft_replay_requires_independent_answers_and_review(self):
+        self.run_replay("success")
+
+    def test_failed_draft_cannot_drop_a_case(self):
+        self.run_replay("failure")
+
+    def test_replay_source_cannot_change_during_review(self):
+        self.run_replay("stale")
+
+    def test_fixed_family_uses_only_builtin_inputs(self):
+        self.run_replay("bank")
+
+    def test_replay_cannot_carry_unbound_success_claim(self):
+        self.run_replay("claim")
+
+    def run_replay(self,scenario):
         import experience_triage as triage
         import turn_review
         name="learned-sort-window-spans"
@@ -247,6 +262,11 @@ class TaskFlow(unittest.TestCase):
                       steps=["Check the endpoints and count valid windows."],
                       applies_when=["A list of time windows is available."],
                       does_not_apply=["Weighted windows."],verification="Compare against an independent count.")
+        if scenario=="bank":
+            record.update(description="Audit a regression test suite for passed, failed and skipped totals.",
+                          steps=["Find the regression test rows and report passed and skipped counts."])
+        if scenario=="claim":
+            record.update(verification="999 tests passed.")
         with q.db(self.h) as c:
             c.execute(turn_review.SCHEMA)
             c.execute("INSERT INTO turn_signals VALUES ('signal',1,'hermes','host-method',?)",(source,))
@@ -261,25 +281,51 @@ class TaskFlow(unittest.TestCase):
               for x in ([[1,2]],[[1,3],[2,4]])]
         case=dict(skill=name,proposal_sha256=q.sha(raw.encode()),cases=rows)
         with patch("model_gateway.GatewayFollow") as route:
+            if scenario=="claim":
+                with self.assertRaisesRegex(ValueError,"unbound result"):
+                    policy.check_method(self.h,case,True)
+                route.assert_not_called()
+                return
+            if scenario=="bank":
+                with self.assertRaisesRegex(ValueError,"fixed bank"):
+                    policy.check_method(self.h,case,True)
+                del case["cases"]
+                case["bank"]="regression"
+                self.assertEqual(policy.check_method(self.h,case)["cases"],3)
+                route.assert_not_called()
+                return
             self.assertEqual(policy.check_method(self.h,case)["action"],"preview")
-            for bad in (dict(case,cases=rows[:1]*2),dict(case,proposal_sha256="a"*64)):
+            for bad in (dict(case,cases=rows[:1]*2),dict(case,proposal_sha256="a"*64),
+                        dict(case,cases=[dict(rows[0],input={"answer":{"total":1}}),rows[1]]),
+                        dict(case,cases=[dict(rows[0],task="total = 1"),rows[1]])):
                 with self.assertRaises(ValueError):
                     policy.check_method(self.h,bad,True)
             route.assert_not_called()
             client=route.return_value
             client.model="local-test"
-            client.factory.return_value=lambda payload:{"total":True}
-            with self.assertRaisesRegex(ValueError,"mismatch"):
-                policy.check_method(self.h,case,True)
-            self.assertFalse((self.h.ROOT/"catalog"/(name+".json")).exists())
+            if scenario=="failure":
+                client.factory.return_value=lambda payload:{"total":True}
+                with self.assertRaisesRegex(ValueError,"mismatch"):
+                    policy.check_method(self.h,case,True)
+                with self.assertRaisesRegex(ValueError,"previous mismatch"):
+                    policy.check_method(self.h,dict(case,cases=[dict(rows[0],input={"new":42}),rows[1]]),True)
+                self.assertFalse((self.h.ROOT/"catalog"/(name+".json")).exists())
+                return
             def ask(payload):
                 if "reference" in payload:
                     self.assertNotIn("expected",payload)
                     return dict(total=len(payload["input"]["windows"]))
                 self.assertEqual(payload["skill"],name)
+                if scenario=="stale":
+                    with q.db(self.h) as c:
+                        c.execute("UPDATE auto_jobs SET status='superseded' WHERE id='draft'")
                 return {"passed":True}
             client.factory.return_value=ask
             result=policy.check_method(self.h,case,True)
+            if scenario=="stale":
+                self.assertEqual(result["status"],"held")
+                self.assertFalse((self.h.ROOT/"catalog"/(name+".json")).exists())
+                return
             self.assertEqual(result["status"],"released")
             self.assertFalse(result["host_verified"])
             meta=self.h.read_json(self.h.ROOT/"catalog"/(name+".json"))

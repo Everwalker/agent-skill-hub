@@ -80,24 +80,24 @@ def register(ctx):
     cli = root / "skillctl"
     if not cli.is_file() or cli.is_symlink():
         return
-    turns = {}  # session hash -> (turn id, pending JSON or None)
+    turns = {}  # session hash -> (turn id, pending save, outcomes by task)
     lock = Lock()
 
     def session(session_id):
         return hashlib.sha256(("hermes:" + session_id).encode()).hexdigest()
 
-    def prompt(*, session_id=None, turn_id=None, parent_session_id=None, **_):
+    def prompt(*, session_id=None, turn_id=None, parent_session_id=None, platform=None, **_):
         if not session_id or not turn_id or not default_profile():
             return
         sid = session(session_id)
         with lock:
-            if parent_session_id != "":
+            if platform != "cli" or parent_session_id != "":
                 turns.pop(sid, None)
                 return
             if sid not in turns and len(turns) >= 128:
                 turns.pop(next(iter(turns)))
             if turns.get(sid, (None,))[0] != turn_id:
-                turns[sid] = (turn_id, None)
+                turns[sid] = (turn_id, None, {})
         return {"context": PROMPT}
 
     def run(argv, summary):
@@ -111,16 +111,22 @@ def register(ctx):
         except (OSError, subprocess.SubprocessError, ValueError):
             return ERROR
     def finish(*, session_id=None, turn_id=None, completed=None, failed=None,
-               interrupted=None, turn_exit_reason="", **_):
+               interrupted=None, platform=None, turn_exit_reason="", **_):
         if not session_id or not turn_id:
             return
         sid = session(session_id)
         with lock:
             if turns.get(sid, (None,))[0] != turn_id:
                 return
-            _, payload = turns.pop(sid)
-        if (payload is None or completed is not True or failed is not False or interrupted is not False
-                or (turn_exit_reason and not str(turn_exit_reason).startswith("text_response("))):
+            _, payload, outcomes = turns.pop(sid)
+        if (platform != "cli" or completed is not True or failed is not False or interrupted is not False
+                or not str(turn_exit_reason).startswith("text_response(")):
+            return
+        for argv in outcomes.values():
+            data = json.loads(run(argv, ""))
+            if not isinstance(data, dict) or "error" in data or data.get("ok") is False:
+                logging.getLogger(__name__).warning("SkillHub task-outcome failed")
+        if payload is None:
             return
         digest = hashlib.sha256(turn_id.encode()).hexdigest()
         result = run([sys.executable, "-E", "-s", str(cli), "task-save", "--agent", "hermes",
@@ -133,8 +139,8 @@ def register(ctx):
         name = "skillhub_" + command.replace("-", "_")
         required = list(fields) if fields is SAVE else list(fields)[:3]
 
-        def handle(args, *, session_id=None, turn_id=None, turn_origin=None, **_):
-            if turn_origin:
+        def handle(args, *, session_id=None, turn_id=None, turn_origin=None, platform="cli", **_):
+            if turn_origin or platform != "cli":
                 return ERROR
             if turn_id is None:
                 turn_id = dispatch_turn(session_id)
@@ -162,9 +168,9 @@ def register(ctx):
                 if not valid_note(args):
                     return ERROR
                 with lock:
-                    if turns.get(sid) != (turn_id, None):
+                    if turns.get(sid, ())[:2] != (turn_id, None):
                         return ERROR
-                    turns[sid] = (turn_id, json.dumps(args, ensure_ascii=False))
+                    turns[sid] = (turn_id, json.dumps(args, ensure_ascii=False), turns[sid][2])
                 return '{"status":"pending_turn_completion"}'
             argv = [sys.executable, "-E", "-s", str(cli), command, "--agent", "hermes",
                     "--session", sid, "--task-id", args["task_id"]]
@@ -182,6 +188,15 @@ def register(ctx):
                 argv.extend(["--reminded", args["reminded"], "--outcome", args["outcome"]])
                 if "used" in args:
                     argv.extend(["--used", "yes" if args["used"] else "no"])
+                with lock:
+                    state = turns.get(sid)
+                    if not state or state[0] != turn_id:
+                        return ERROR
+                    outcomes = state[2]
+                    if args["task_id"] not in outcomes and len(outcomes) >= 128:
+                        return ERROR
+                    outcomes[args["task_id"]] = argv
+                return '{"status":"pending_turn_completion"}'
             return run(argv, summary)
 
         ctx.register_tool(name=name, toolset="skillhub", handler=handle,
@@ -190,7 +205,7 @@ def register(ctx):
                                                  "required": required, "additionalProperties": False}})
 
     tool("task-find", "按脱敏任务类别和方法短语检索本机技能，用匿名任务编号关联反馈", FIND)
-    tool("task-outcome", "反馈同一任务是否经用户重复提醒及最终结果", END)
+    tool("task-outcome", "暂存同一任务是否经用户重复提醒及最终结果", END)
     tool("task-save", "暂存一条已验证的脱敏方法，名称用小写英文短横线且省略 learned-，成功结束后提交审核", SAVE)
     ctx.register_hook("pre_llm_call", prompt)
     ctx.register_hook("on_session_end", finish)

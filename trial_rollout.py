@@ -209,7 +209,7 @@ def withdraw(h,root,name,tag,digest):
             (backup/name).rename(live)
             raise
 
-def outcome(h,home,host,name,tag,fixture,contract):
+def outcome(h,home,host,name,tag,fixture,contract,*,managed=None):
     """Verify the exact installed version and an independently approved fixture/trace."""
     root=target(h,home,host)
     q.must(host in HOSTS,"native outcome adapter unavailable for this host")
@@ -254,6 +254,22 @@ def outcome(h,home,host,name,tag,fixture,contract):
         q.must(result["skill_read_observed"] and result["local_tool_observed"] and result["turn_completed"]
                and (host!="codex" or result["final_answer_observed"]),
                "native trace did not prove a complete skill-backed run")
+        ident=key(root,host)
+        if managed:
+            import host_policy
+            (token,started),prompt=managed
+            run_id=hashlib.sha256(token).hexdigest()
+            task="task.json" if host=="antigravity" else "work/task.json"
+            contract_hash=host_policy.contract_digest(prompt,checks.within(fixture,task).read_bytes().decode(),c["expected"])
+            run=db.execute("""SELECT r.basis,t.started FROM mac_host_runs r
+                JOIN native_trials t USING(target,skill,tag,digest)
+                JOIN mac_host_targets m USING(target)
+                WHERE r.run_id=? AND r.state='pending' AND r.target=? AND m.host=?
+                AND r.skill=? AND r.tag=? AND r.digest=? AND t.outcome IS NULL""",
+                (run_id,ident,host,name,tag,row[0])).fetchone()
+            q.must(run and run[1]==started and (run[0]=="approved-case" or
+                   (run[0]=="fixed" and contract_hash==host_policy.bank_digest(db,tag,row[0]))),
+                   "stale or mismatched native run")
         if validation_error or not result["structured_answer_matched"]:
             # Commit the veto before touching the filesystem. A blocked archive
             # must never roll back a proven failure to a previous success.
@@ -267,11 +283,36 @@ def outcome(h,home,host,name,tag,fixture,contract):
             db.execute("UPDATE native_trials SET status='withdrawn' WHERE target=? AND skill=? AND tag=?",
                        (key(root,host),name,tag))
             return {"status":"withdrawn","tag":tag,"host":host,"task_verified":False}
+        if managed:
+            db.execute("INSERT INTO mac_native_receipts VALUES(?,?,?,?,?,?,?,?)",
+                       (run_id,ident,name,tag,row[0],*run,contract_hash))
+        elif db.execute("SELECT 1 FROM sqlite_master WHERE name='mac_host_targets'").fetchone():
+            active=db.execute("SELECT 1 FROM mac_host_targets WHERE target=?",(ident,)).fetchone()
+            q.must(not active or (not os.path.lexists(q.state(h)/"mac.lock") and not db.execute(
+                   "SELECT 1 FROM mac_host_runs WHERE target=? AND tag=?",(ident,tag)).fetchone()),
+                   "managed pilot requires native runner")
         db.execute("UPDATE native_trials SET outcome='verified' WHERE target=? AND skill=? AND tag=?",
                    (key(root,host),name,tag))
         return {"status":"verified","tag":tag,"host":host,"task_verified":True,"artifacts":evidence}
 
-def verified_current(h,meta,targets=None):
+def managed_set(h,db,targets,name,tag,digest):
+    import host_policy
+    if not targets or len(targets)!=len(HOSTS) or {host for _,host in targets}!=set(HOSTS):
+        return False
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='mac_host_targets'").fetchone():
+        return False
+    if db.execute("SELECT 1 FROM native_trials WHERE skill=? AND tag=? AND outcome='failed'",(name,tag)).fetchone():
+        return False
+    for home,host in targets:
+        ident=key(target(h,home,host),host)
+        if not db.execute("SELECT 1 FROM mac_host_targets WHERE host=? AND target=?",(host,ident)).fetchone():
+            return False
+        if not host_policy.accepted(db,ident,name,tag,digest,fixed=True):
+            return False
+    return True
+
+
+def verified_current(h,meta,targets=None,*,managed=False):
     name=h.skill_name(meta["name"])
     if meta.get("isolated_trial") is not True or meta.get("maturity")!="trial":
         return False
@@ -284,6 +325,13 @@ def verified_current(h,meta,targets=None):
             return False
         good={ident for ident,d,status,result in rows
               if d==digest and status=="installed" and result=="verified"}
+        if managed or (os.path.lexists(q.state(h)/"mac.lock") and
+                       db.execute("SELECT 1 FROM sqlite_master WHERE name='mac_host_targets'").fetchone()):
+            try:
+                if not managed_set(h,db,targets,name,tag,digest):
+                    return False
+            except (ValueError,OSError,TypeError,KeyError):
+                return False
         if targets is None:
             return bool(good)
         if not isinstance(targets,(list,tuple)) or not targets:
