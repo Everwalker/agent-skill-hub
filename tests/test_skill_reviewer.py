@@ -397,6 +397,17 @@ class GatewayBackendTest(unittest.TestCase):
                 self.assertEqual(offline_reason(caught.exception), reason)
                 self.assertNotIn("private", str(caught.exception))
 
+    def test_completed_but_empty_review_gets_one_bounded_retry(self):
+        calls=[]
+        def empty(body):
+            calls.append(body)
+            raise reviewer.offline("no_proposal")
+        client=SimpleNamespace(route={"snapshot":"original"},call=empty)
+        with tempfile.TemporaryDirectory() as folder,self.assertRaises(Offline):
+            reviewer.choose(HubStub(Path(folder)),PROJECTED,gateway_client=client)
+        self.assertEqual([c["snapshot"] for c in calls],["original","original"])
+        self.assertEqual(calls[0]["messages"],calls[1]["messages"][:-1])
+
     def test_offline_reply_does_not_fall_back(self):
         client = SimpleNamespace(model="fixture-planner", route={"snapshot": "stable"},
                                  call=lambda body: {"unavailable": True})

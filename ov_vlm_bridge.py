@@ -147,7 +147,7 @@ def complete_review(cfg,args):
                "invalid review content":"content","empty review response":"empty"}
         code="json" if isinstance(exc,json.JSONDecodeError) else codes.get(str(exc),"message")
         print("review_contract:"+code,file=sys.stderr,flush=True)
-        raise offline("review_contract") from None
+        raise offline("no_proposal" if code=="empty" else "review_contract") from None
 
 def main():
     wire=sys.stdin.buffer.read(262145)
