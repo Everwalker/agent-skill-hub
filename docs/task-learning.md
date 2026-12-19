@@ -66,6 +66,8 @@ python3 skillctl mac-status
 
 ## Antigravity 无界面调用
 
+如果没有可用的默认模型，可为单次 \`host-check\` 设置 \`SKILLHUB_AGY_MODEL\`，值取本机 \`agy models\` 返回的模型标识。未设置时使用原生客户端默认选择。
+
 在支持 `--settings` 的 Antigravity CLI 中，按[官方权限说明](https://antigravity.google/docs/permissions/)为本次调用传入临时设置，仅在会话允许列表中追加以下三条规则。保留已有拒绝规则，不修改全局配置，不使用通配符。
 
 - `mcp(skillhub_local/skillhub_find)`

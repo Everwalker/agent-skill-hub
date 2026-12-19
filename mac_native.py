@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import selectors
 import signal
 import subprocess
@@ -16,6 +17,28 @@ import trial_rollout as trial
 
 _TIMEOUT = 180
 _CLIENT = {"codex": "codex", "hermes": "hermes", "antigravity": "agy"}
+
+
+def check_observer(client,home):
+    """Fail before unpausing a pilot when the installed launcher's observer changed."""
+    if not client.is_file() or client.stat().st_size>256_000:
+        return
+    launcher=client.read_bytes()
+    if b"Hermes Auto Review observer missing or mismatched" not in launcher:
+        return
+    for rel in ("plugin.yaml","__init__.py"):
+        path=home/"plugins/hermes-auto-review"/rel
+        require(path.resolve()==path and path.is_file() and path.stat().st_size<=2_000_000
+                and hashlib.sha256(path.read_bytes()).hexdigest().encode() in launcher,
+                "pilot observer differs from the installed Hermes launcher")
+
+
+def antigravity_model():
+    name=os.environ.get("SKILLHUB_AGY_MODEL")
+    if not name:
+        return []
+    require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}",name),"invalid Antigravity model name")
+    return ["--model",name]
 
 
 def restore_parked(home):
@@ -152,6 +175,7 @@ def run(h, home: Path, host: str, name: str, tag: str, prompt: str,
             checkout=Path.home()/".hermes/hermes-agent"
             if home.parent==Path.home()/".hermes/profiles":
                 # Use the application's normal profile selection. Never copy any account data.
+                check_observer(client,home)
                 stack.enter_context(hermes_window(home))
                 env.update(HOME=str(Path.home()),HERMES_HOME=str(home),HERMES_DISABLE_LAZY_INSTALLS="1")
                 argv[2:2]=["--ignore-user-config","--source","tool","--provider","openai-codex",
@@ -169,7 +193,7 @@ def run(h, home: Path, host: str, name: str, tag: str, prompt: str,
             require(not os.path.lexists(result), "occupied result path")
             require(not os.path.lexists(home/".agents/hooks.json"),"unexpected trial hooks")
             stack.callback(result.unlink, missing_ok=True)
-            argv = [client, "--output-format", "stream-json", "--sandbox", "--print",
+            argv = [client, *antigravity_model(), "--output-format", "stream-json", "--sandbox", "--print",
                     prompt + "\nAlso write the identical JSON to result.json using write_file. Use read_file for every read."]
         undo=before_launch() if before_launch is not None else None
         run_id=getattr(undo,"run_id",None)

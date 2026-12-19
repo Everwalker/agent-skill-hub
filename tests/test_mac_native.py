@@ -62,6 +62,21 @@ else:
 
 
 class NativeTest(unittest.TestCase):
+    def test_scoped_model_and_observer_preflight(self):
+        import mac_native
+        from unittest.mock import patch
+        with patch.dict(os.environ,SKILLHUB_AGY_MODEL="test-high"):
+            self.assertEqual(mac_native.antigravity_model(),["--model","test-high"])
+            os.environ["SKILLHUB_AGY_MODEL"]="--settings"
+            with self.assertRaises(ValueError):
+                mac_native.antigravity_model()
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()
+            client=root/"hermes"
+            client.write_text("Hermes Auto Review observer missing or mismatched")
+            with self.assertRaises(ValueError):
+                mac_native.check_observer(client,root)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
