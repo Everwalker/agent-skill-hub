@@ -1,6 +1,6 @@
 name: hermes-skillhub
 version: "0.2.0"
-description: 本机检索技能、反馈任务结果并在主轮次成功后提交脱敏方法
+description: 仅本机 CLI 主轮次（含 oneshot）检索技能、反馈任务结果并在主轮次成功后提交脱敏方法
 provides_tools:
   - skillhub_task_find
   - skillhub_task_outcome

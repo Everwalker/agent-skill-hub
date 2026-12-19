@@ -21,7 +21,8 @@ cp tooling/hermes-skillhub/{plugin.yaml,__init__.py} "$D/" &&
 停用用 `hermes plugins disable hermes-skillhub` 并重启，或启动前设置
 SKILLHUB_HERMES_DISABLED=1。SKILLHUB_NATIVE_REVIEW 非空时也停用。
 
-仅当 pre_llm_call 提供 platform=cli、空字符串 parent_session_id 和完整会话及轮次编号时注入固定提示并允许该轮调用工具。网关承载的 CLI 同样使用 cli。平台缺失、Telegram、cron、API 和子会话均拒绝。插件依赖 Hermes 的平台判定，无法独立验证客户端物理位置。
+三个工具均注册 `default_platforms=("cli",)`。这只限制默认工具集，已显式授权的平台仍可能列出工具。插件在提示、调用和提交时检查本机路由、当前发送者和启动来源。仅允许 `cli` 和 `oneshot`，包括本机 `hermes chat --oneshot --format stream-json --toolsets skillhub -q ...`。同样映射成 cli 的 `--source tool`、子代理、分叉、已标记的后台唤醒及缺少本机上下文的请求均拒绝。
+pre_llm_call 还须提供 platform=cli、空 parent_session_id、会话和轮次编号，sender_id 须为空字符串或本机所有者。依赖 Hermes 网关进程内的会话上下文。Hermes 若将其他输入标记为同一所有者且来源完全相同，插件无法证明物理位置或真人在场。
 主代理按新任务分配匿名编号，例如 task_id=t1、category=export-check、
 summary=核对缺失和重复项。结束沿用编号，未知值填 unknown。
 skillhub_task_save 接收 daily.schema 的七个 note 字段，每轮只暂存一条。

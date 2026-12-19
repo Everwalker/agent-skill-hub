@@ -86,12 +86,29 @@ def register(ctx):
     def session(session_id):
         return hashlib.sha256(("hermes:" + session_id).encode()).hexdigest()
 
-    def prompt(*, session_id=None, turn_id=None, parent_session_id=None, platform=None, **_):
+    def local_cli(sender_id=""):
+        # The agent surface collapses tool and oneshot into cli. Read the bound
+        # launch policy and route, never client labels or process environment.
+        try:
+            from gateway.owner_identity import host_owner_subject
+            from gateway.session_context import bound_session_env
+            owner = host_owner_subject()
+            return (ctx.session_source() in ("cli", "oneshot")
+                    and bound_session_env("HERMES_SESSION_PLATFORM") == "local"
+                    and owner and sender_id in ("", owner)
+                    and bound_session_env("HERMES_SESSION_USER_ID") == owner
+                    and bound_session_env("HERMES_SESSION_ACTOR_ID") == owner
+                    and not ctx.in_delegated_child(include_subprocesses=True)
+                    and not ctx.fork_origin() and not ctx.turn_origin())
+        except (ImportError, AttributeError, LookupError, OSError):
+            return False
+
+    def prompt(*, session_id=None, turn_id=None, parent_session_id=None, platform=None, sender_id=None, **_):
         if not session_id or not turn_id or not default_profile():
             return
         sid = session(session_id)
         with lock:
-            if platform != "cli" or parent_session_id != "":
+            if platform != "cli" or parent_session_id != "" or not local_cli(sender_id):
                 turns.pop(sid, None)
                 return
             if sid not in turns and len(turns) >= 128:
@@ -119,7 +136,7 @@ def register(ctx):
             if turns.get(sid, (None,))[0] != turn_id:
                 return
             _, payload, outcomes = turns.pop(sid)
-        if (platform != "cli" or completed is not True or failed is not False or interrupted is not False
+        if (platform != "cli" or not local_cli() or completed is not True or failed is not False or interrupted is not False
                 or not str(turn_exit_reason).startswith("text_response(")):
             return
         for argv in outcomes.values():
@@ -140,7 +157,7 @@ def register(ctx):
         required = list(fields) if fields is SAVE else list(fields)[:3]
 
         def handle(args, *, session_id=None, turn_id=None, turn_origin=None, platform="cli", **_):
-            if turn_origin or platform != "cli":
+            if turn_origin or platform != "cli" or not local_cli():
                 return ERROR
             if turn_id is None:
                 turn_id = dispatch_turn(session_id)
@@ -199,7 +216,7 @@ def register(ctx):
                 return '{"status":"pending_turn_completion"}'
             return run(argv, summary)
 
-        ctx.register_tool(name=name, toolset="skillhub", handler=handle,
+        ctx.register_tool(name=name, toolset="skillhub", handler=handle, default_platforms=("cli",),
                           schema={"name": name, "description": description,
                                   "parameters": {"type": "object", "properties": fields,
                                                  "required": required, "additionalProperties": False}})
