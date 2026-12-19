@@ -86,6 +86,16 @@ class Matching(unittest.TestCase):
         self.assertEqual(self.find("Find pooled percentage and mean of defined grouped rates from accepted and attempted counts"),"verified")
         self.assertEqual(self.find("Find pooled percentage from rates without counts"),"none")
 
+    def test_rank_direction_is_a_condition_not_a_matching_noun(self):
+        self.meta.update(description="Competition rank and dense rank for tied descending scores.")
+        self.h.portable_body.return_value="",self.body.replace("No unique ID","Lower scores rank first.")
+        for task in ("Audit competition rank for tied descending scores",
+                     "calculate tied scores competition rank dense rank","同分的竞赛排名和稠密排名"):
+            self.assertEqual(self.find(task),"verified",task)
+        for task in ("competition rank with lower scores first","ascending dense rank of scores",
+                     "低分优先的竞赛排名和稠密排名"):
+            self.assertEqual(self.find(task),"none",task)
+
     def test_cli(self):
         parser = argparse.ArgumentParser()
         a.register(parser.add_subparsers(dest="command"), self.h)

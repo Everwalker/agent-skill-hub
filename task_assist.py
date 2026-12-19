@@ -62,6 +62,8 @@ _TERM_ALIASES = {
     "competition": r"竞赛",
     "dense": r"稠密|密集",
     "rank": r"排名|名次|\branks\b|\brankings?\b",
+    "ascending": r"升序|低分在前|低分优先|\b(?:lower|lowest) (?:scores? )?(?:rank )?first\b",
+    "descending": r"降序|高分在前|高分优先|\b(?:higher|highest) (?:scores? )?(?:rank )?first\b",
 }
 _TERM_PATTERN = re.compile("|".join(
     rf"(?P<{key}>{pattern})"
@@ -119,6 +121,12 @@ def excluded(task, excludes, positive=frozenset()):
             clause=NO_ID.sub("",clause).strip()
         negative = terms(clause)
         overlap = negative & query
+        if "rank" in positive:
+            directions = negative & {"ascending","descending"}
+            if directions & query:
+                return True
+            if directions and overlap <= positive:
+                continue
         # "Rates without counts" shares its nouns with "rates from counts".
         # Those nouns alone cannot establish the missing prerequisite.
         if (overlap and overlap <= positive and negative-positive
