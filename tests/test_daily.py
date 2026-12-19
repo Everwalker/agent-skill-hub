@@ -107,12 +107,132 @@ class DailyTests(unittest.TestCase):
         base=self.home/".codex"/"sessions"; base.mkdir(parents=True)
         rows=[{"type":"event_msg","payload":{"type":"task_started","turn_id":"turnproj1","root_turn_id":"turnproj1"}},
               {"type":"response_item","payload":{"type":"function_call","name":"exec_command",
-               "call_id":"call_p1","arguments":"{}"}},
+               "call_id":"call_p1","arguments":json.dumps({"cmd":"python3 -m unittest"})}},
               {"type":"response_item","payload":{"type":"function_call_output","call_id":"call_p1",
                "output":"Ran 7 tests in 1.2s\n\nOK\nExit code: 0"}}]
         transcript=base/("rollout-"+self.session+".jsonl")
         transcript.write_text("\n".join(json.dumps(r) for r in rows))
         return str(transcript)
+
+    def request(self,agent,name=None,**args):
+        import daily,io,sys
+        from unittest.mock import patch
+        msg={"id":1,"method":"tools/call" if name else "tools/list",
+             "params":{"name":name,"arguments":args}}
+        with patch.object(sys,"stdin",io.TextIOWrapper(io.BytesIO(json.dumps(msg).encode()))), patch.object(sys,"stdout",io.StringIO()) as out:
+            daily.mcp(agent)
+        return json.loads(out.getvalue())
+
+    def test_resume_scope(self):
+        import daily
+        from unittest.mock import patch
+        inside=self.home/"inside"; inside.mkdir()
+        outside=self.home/"outside"; outside.mkdir()
+        self.env.update(SKILLHUB_HANDSFREE="1",SKILLHUB_ALLOW_PROJECT_CAPTURE="0")
+        self.env.pop("SKILLHUB_CAPTURE_ROOTS",None)
+        for scoped in (False,True):
+            if scoped:
+                self.env["SKILLHUB_CAPTURE_ROOTS"]=str(inside)
+            with self.subTest(scoped=scoped), patch.dict(os.environ,self.env), patch.object(daily.H,"ROOT",self.home):
+                self.session=f"other-session-{scoped}"
+                other=self.start("codex")
+                self.session=f"resume-session-{scoped}"
+                cwd=str(inside if scoped else self.home)
+                context=json.dumps(self.hook("codex","SessionStart",cwd=cwd))
+                token=re.search(r"grant argument: ([\w-]{32})",context)[1]
+                for field in ("selection","automatic","named","synthetic","used","Omit used if unknown"):
+                    self.assertIn(field,context)
+                def denied(name,grant=token,**args):
+                    return self.request("codex",name,grant=grant,task_id="turn-01",**args)["result"]["isError"]
+                query=dict(task="Compare item totals",category="counts")
+                self.assertEqual(self.hook("codex","SessionStart",cwd=str(outside),is_subagent=True),{})
+                self.assertEqual(self.hook("codex","SessionStart",cwd=str(outside),session_id=None),{})
+                self.assertFalse(denied("skillhub_find",**query))
+                with daily.db() as d:
+                    d.execute("INSERT INTO queue(id,agent,session,state) SELECT token,agent,session,'handoff' FROM grants WHERE token IN (?,?)",(token,other))
+                self.assertEqual(self.hook("codex","SessionStart",cwd=str(outside)),{})
+                self.assertTrue(denied("skillhub_find",**query))
+                self.assertTrue(denied("skillhub_outcome",reminded="no",outcome="unknown"))
+                self.assertFalse(denied("skillhub_find",other,**query))
+                self.assertFalse(denied("skillhub_outcome",other,reminded="no",outcome="unknown"))
+                with daily.db() as d:
+                    self.assertEqual(d.execute("SELECT id FROM queue WHERE id IN (?,?)",(token,other)).fetchall(),[(other,)])
+
+    def test_task_assist_routes(self):
+        import daily,sys
+        from unittest.mock import Mock,patch
+        assist=Mock()
+        names=["skillhub_find","skillhub_outcome"]
+        assist.tools.return_value=[{"name":name} for name in names]
+        assist.call.return_value={"state":"ok"}
+        request=self.request
+        agent="codex"
+        with patch.dict(sys.modules,task_assist=assist), patch.dict(os.environ,self.env):
+            os.environ["SKILLHUB_HANDSFREE"]="0"
+            self.assertEqual(len(request(agent)["result"]["tools"]),1)
+            self.assertIn("error",request(agent,names[0]))
+            os.environ["SKILLHUB_HANDSFREE"]="1"
+            self.env["SKILLHUB_HANDSFREE"]="1"
+            context=json.dumps(self.hook(agent,"SessionStart"))
+            token=re.search(r"grant argument: ([\w-]{32})",context)[1]
+            sid=daily.digest(agent+":"+self.session)
+            self.assertEqual([t["name"] for t in request(agent)["result"]["tools"]][1:],names)
+            for name,args in zip(names,[dict(task="compare counts",category="audit",task_id="job1"),
+                                        dict(task_id="job1",reminded=False,outcome="unknown")]):
+                self.assertIn(name,context)
+                self.assertTrue(request("antigravity",name,grant=token,**args)["result"]["isError"])
+                self.assertFalse(request(agent,name,grant=token,**args)["result"]["isError"])
+                assist.call.assert_called_once_with(daily.H,agent,sid,name,args)
+                assist.call.reset_mock()
+            with daily.db() as d:
+                d.execute("UPDATE grants SET expiry=0")
+            self.assertTrue(request(agent,names[0],grant=token)["result"]["isError"])
+            assist.call.assert_not_called()
+
+    def test_handoff_retry_and_turn_boundary(self):
+        import time,hashlib
+        agent="antigravity"
+        state=self.home/"state.sqlite3"
+        self.env.update(SKILLHUB_HANDSFREE="1",SKILLHUB_STATE_DB=str(state))
+        self.start(agent)
+        sid=hashlib.sha256((agent+":"+self.session).encode()).hexdigest()
+        with closing(sqlite3.connect(self.home/"daily"/"daily.sqlite3")) as d:
+            def seed(age=0):
+                d.execute("INSERT INTO queue VALUES (?,?,?,?,?,?,?,?,?)",
+                          ("old",agent,sid,"","old",json.dumps(NOTE["steps"]),"handoff","",int(time.time())-age))
+                d.commit()
+            def count():
+                return d.execute("SELECT count(*) FROM queue").fetchone()[0]
+            def stop(turn="first123",**kw):
+                self.hook(agent,"Stop",turn_id=turn,**kw)
+            seed()
+            stop(fullyIdle=False)
+            self.assertEqual(count(),1)
+            stop("second123")
+            self.assertEqual(count(),0)
+            for flags in ({"cancelled":True},{"aborted":True},{"terminationReason":"USER_CANCELED"}):
+                seed()
+                stop(**flags)
+                stop()
+                self.assertEqual(count(),0)
+            seed(181)
+            stop()
+            self.assertFalse((self.home/".state.sqlite3.pending").exists())
+            seed()
+            pending=self.home/".state.sqlite3.pending"
+            pending.touch()
+            stop()
+            self.assertEqual(count(),1)
+            state.touch()
+            with closing(sqlite3.connect(state)) as lock:
+                lock.execute("BEGIN EXCLUSIVE")
+                stop()
+                self.assertEqual(count(),1)
+            stop()
+            seed()  # Replay after a committed signal but before daily cleanup.
+            stop()
+            self.assertEqual(count(),0)
+            self.assertEqual(len(self.signals(state)),1)
 
     def test_handsfree_scoped_method_only(self):
         state=self.home/"state.sqlite3"

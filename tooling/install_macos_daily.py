@@ -1,5 +1,5 @@
 """Install the projectless skill adapter without weakening host trust controls."""
-import argparse,json,os,shlex,shutil,sys,tempfile,tomllib
+import argparse,json,os,shlex,sys,tempfile,tomllib
 from pathlib import Path
 p=argparse.ArgumentParser(description=__doc__)
 p.add_argument("--apply",action="store_true")
@@ -15,7 +15,8 @@ if a.capture_root and not a.handsfree:
 if a.handsfree:
     from mac_install import _wrapper
     runtime=base/"OpenViking/registry"
-    for filename in ("daily.py","turn_review.py","mac_service.py","skillctl"):
+    for filename in ("daily.py","turn_review.py","mac_service.py","skillctl",
+                     "host_policy.py","task_assist.py","task_metrics.py"):
         path=runtime/filename
         if not path.is_file() or path.resolve()!=path or path.read_bytes()!=(source/filename).read_bytes():
             sys.exit("Provision the matching OpenViking registry first.")
@@ -33,11 +34,12 @@ for dest in [target,backup,*paths]:
 if target.exists() or backup.exists():
     sys.exit("Daily adapter or backup exists; no files changed.")
 def raw(path,default):
-    return path.read_text() if path.is_file() else default
+    return path.read_bytes().decode() if path.is_file() else default
 def launch(mode,agent):
     return [sys.executable,str(target/"daily.py"),mode,agent]
 def handler(agent):
     return {"type":"command","command":shlex.join(launch("hook",agent)),"timeout":25}
+existed=[path.exists() for path in paths]
 old=[raw(paths[0],""),raw(paths[1],'{"hooks":{}}'),
      raw(paths[2],'{"mcpServers":{}}'),raw(paths[3],"{}")]
 codex=tomllib.loads(old[0])
@@ -64,42 +66,63 @@ new=[new_codex,*[json.dumps(x,ensure_ascii=False,indent=2)+"\n" for x in (ch,gm,
 if not a.apply:
     print("Dry run: preserve existing user configuration and add four Skill Hub entries.")
     sys.exit(0)
-backup.mkdir(parents=True,mode=0o700)
-target.mkdir(mode=0o700)
-def atomic(path,text,mode):
+def matches(path,expected):
+    return (not any(p.is_symlink() for p in (path,*path.parents))
+            and path.exists()==(expected is not None) and raw(path,None)==expected)
+
+def atomic(path,text,mode,expected=None):
     path.parent.mkdir(parents=True,exist_ok=True)
     fd,tmp=tempfile.mkstemp(dir=path.parent)
     try:
-        with os.fdopen(fd,"w",encoding="utf-8") as f:
-            f.write(text)
-        os.chmod(tmp,mode); os.replace(tmp,path)
+        with os.fdopen(fd,"wb") as f:
+            f.write(text.encode())
+        os.chmod(tmp,mode)
+        if not matches(path,expected):
+            raise RuntimeError("Configuration changed during setup; refusing overwrite.")
+        os.replace(tmp,path)
     finally:
         Path(tmp).unlink(missing_ok=True)
-if a.handsfree:
-    atomic(target/"daily.py",wrapper,0o600)
-else:
-    for name in names:
-        shutil.copy2(source/name,target/name)
-        (target/name).chmod(0o600)
+created=[]
+files={}
 written=[]
 try:
+    for directory in (backup,target):
+        directory.mkdir(parents=True,mode=0o700)
+        created.append(directory)
+    for name in (["daily.py"] if a.handsfree else names):
+        text=wrapper if a.handsfree else (source/name).read_bytes().decode()
+        files[target/name]=text
+        atomic(target/name,text,0o600)
     for i,(path,text) in enumerate(zip(paths,new)):
-        existed=path.exists()
-        original=path.read_text() if existed else None
-        if existed and original!=old[i]:
+        original=old[i] if existed[i] else None
+        if not matches(path,original):
             raise RuntimeError("Configuration changed during setup; refusing overwrite.")
-        mode=(path.stat().st_mode & 0o777) if existed else 0o600
-        if existed:
-            atomic(backup/f"{i}-{path.name}",original,0o600)
-        atomic(path,text,mode)
+        mode=(path.stat().st_mode & 0o777) if existed[i] else 0o600
+        if existed[i]:
+            saved=backup/f"{i}-{path.name}"
+            files[saved]=original
+            atomic(saved,original,0o600)
         written.append((path,original,mode,text))
-except Exception:
+        atomic(path,text,mode,original)
+except BaseException:
+    restored=True
     for path,original,mode,text in reversed(written):
-        if path.read_text()!=text:
+        if matches(path,original):
+            continue
+        if not matches(path,text):
+            restored=False
             continue
         if original is None:
             path.unlink()
         else:
-            atomic(path,original,mode)
+            atomic(path,original,mode,text)
+    # Retain backups on conflicts. Never recursively remove an install directory.
+    if restored:
+        for path,text in files.items():
+            if not path.parent.is_symlink() and not path.is_symlink() and raw(path,None)==text:
+                path.unlink()
+        for directory in reversed(created):
+            if not directory.is_symlink() and not any(directory.iterdir()):
+                directory.rmdir()
     raise
 print("Installed global standalone hooks and MCP for both hosts; existing project settings unchanged.")

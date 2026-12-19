@@ -49,9 +49,33 @@ class Triage(unittest.TestCase):
                     "Observed result: 3 tests passed, 1 failed.","实测结果：3 项通过，1 项失败。",
                     "2/3 tests passed.","Observed result: unknown.","实测结果：计划 3 项测试通过。",
                     "Observed result: report available.","3 tests passed, status unknown."):
-            for refs in ([2],[1,2]):
+            for refs in ([1],[2],[1,2]):
                 self.assertEqual(route((good,bad),refs),("needs_evidence","no_observed_outcome"),
                                  (bad,refs))
+
+    def test_conflicts_before_projection_and_method_language(self):
+        def answer(_):
+            return dict(route="candidate",reason="verified_observations",evidence_lines=[1,2],procedure=skill())
+        good="Observed result: 3 tests passed."
+        for line in ("Do not rely on total row counts","Compare the relative error","0 errors",
+                     "Other platform: not tested"):
+            with self.subTest(line=line):
+                self.assertEqual(choose(answer,Projection((good,line)),{})[0],"candidate")
+        for tail in ("step\n"*88+"1 failed","x"*500+" not run","Description (not evidence): 1 failed",
+                     "Compare the relative error, 1 failed","0 errors, tests not run"):
+            with self.subTest(tail=tail[-40:]):
+                projection=project(good+"\nCompare both exports by key.\n"+tail,scrub)
+                self.assertEqual(choose(answer,projection,{})[0],"needs_evidence")
+
+    def test_scope_and_unknown_cause(self):
+        def answer(_):
+            return dict(route="candidate",reason="verified_observations",evidence_lines=[1],procedure=skill())
+        for line in ("失败原因未知","Failure cause unknown","1 failed","未通过","Other platform: 2 failed"):
+            result=choose(answer,Projection(("3 tests passed",line)),{})
+            self.assertEqual((result[0],result[2]),("needs_evidence",skill()))
+        for line in ("Other platform: not tested","其他平台未验证"):
+            self.assertEqual(choose(answer,Projection(("3 tests passed",line)),{})[0],"candidate")
+        self.assertEqual(choose(answer,Projection(("Other scope: not run",)),{})[0],"needs_evidence")
 
     def test_planned_count_behind_an_observation_marker_is_not_evidence(self):
         """The marker proves the line was formatted as a result, never that the run happened."""

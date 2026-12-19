@@ -209,6 +209,12 @@ class QualityGateTests(unittest.TestCase):
                      steps=["Compare only receipts written after the freeze with the copied list."],
                      verification="The disposition equals the frozen receipt total.")
         row=self.queued(dict(patched,_maturity="verified"))
+        self.assertEqual(q.process(self.h,row,quality,lambda *_:None)[0],"held")
+        def review(payload):
+            self.assertIn("keep the receipt path",payload["previous_skill"])
+            self.assertNotIn("keep the receipt path",payload["proposed_skill"])
+            return {"passed":True}
+        quality.quality_reviewer=review
         self.assertEqual(q.process(self.h,row,quality,lambda *_:None),
                          ("released",f"skill-{self.name}-1.0.1"))
         text=(self.hub/"skills"/self.name/"SKILL.md").read_text()
@@ -242,7 +248,7 @@ class QualityGateTests(unittest.TestCase):
         self.assertEqual([(x["id"],x["status"],x["detail"]) for x in
                           json.loads(q.drain(self.h,worker(outage)))],
                          [("gate-02","waiting","model gateway down")])
-        self.assertEqual(json.loads(q.drain(self.h,worker()))[0]["status"],"released")
+        self.assertEqual(json.loads(q.drain(self.h,worker(lambda _:{"passed":True})))[0]["status"],"released")
         text=(self.hub/"skills"/self.name/"SKILL.md").read_text()
         self.assertIn("Compare only receipts written after the freeze",text)
         self.assertIn("Report the matching disposition and keep the receipt path.",text)

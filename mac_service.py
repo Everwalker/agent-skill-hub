@@ -12,6 +12,9 @@ import time
 
 import auto_learn as learn
 import hermes_bridge
+import host_policy
+import task_metrics
+from itertools import zip_longest
 import hub_v3 as q
 import learner_state as state
 import mac_checks
@@ -102,8 +105,11 @@ def inspect_queue(h):
                      WHERE status IN ('discovered','retry')""").fetchone()[0]
         counts=dict(c.execute("SELECT replace(status,' ','_'),count(*) FROM auto_jobs GROUP BY 1"))
         retry=dict(c.execute("SELECT error_code,count(*) FROM auto_jobs WHERE status='retry' GROUP BY 1"))
+        resume,attempts=c.execute("""SELECT min(retry_at),max(attempts) FROM auto_jobs
+                                    WHERE status='retry'""").fetchone()
         spends=dict(c.execute("SELECT kind,consumed FROM mac_budget WHERE day=?",(time.strftime("%Y-%m-%d"),)))
-    return {"counts":counts,"oldest_source":first,"daily_budget_used":spends,"retry_causes":retry}
+    return {"counts":counts,"oldest_source":first,"daily_budget_used":spends,"retry_causes":retry,
+            "next_retry_at":resume,"max_retry_attempts":attempts or 0}
 
 
 def reconcile_sources(h,reader,listed=None):
@@ -141,12 +147,22 @@ def reconcile_sources(h,reader,listed=None):
 
 
 def offer(h,a,reader,local,since,now):
-    rows=[(r,row) for r in (reader,local) for row in state.due(h,since,source=r.identity,now=now)]
+    streams=[[(r,row) for row in state.due(h,since,source=r.identity,now=now)] for r in (reader,local)]
+    # Rotate sources so persistent failures on one route cannot always end the
+    # cycle before a fresh task on the other route even gets an attempt.
+    if int(now//300)%2:
+        streams.reverse()
+    rows=[item for pair in zip_longest(*streams) for item in pair if item is not None]
     if not rows:
         return {"pending":0}
     q.must(h.git("symbolic-ref","--short","HEAD")=="main" and not h.git("status","--porcelain"),
            "automatic learning requires clean main")
-    route=model_gateway.GatewayFollow(a.model_gateway_socket)
+    try:
+        route=model_gateway.GatewayFollow(a.model_gateway_socket)
+    except q.Offline as exc:
+        reason=state.offline_reason(exc)
+        status=state.retry(h,rows[0][1][0],reason,limit=None)
+        return {"processed":{status:1},"issues":{reason:1}}
     a.model=route.model
     a.model_factory=route.factory
     _,bench,review=learn.model_prompts(a,route.factory)
@@ -171,14 +187,12 @@ def offer(h,a,reader,local,since,now):
                 c.execute("""UPDATE auto_jobs SET status='source_missing',attempts=attempts+1,
                     error_code='not_found',retry_at=0 WHERE id=?""",(job,))
         except q.Offline as exc:
-            if isinstance(exc.__cause__,(ValueError,TypeError,KeyError)) and str(exc).startswith("standalone review rejected"):
-                status=state.retry(h,job,"review_contract",state.FORMAT_LIMIT)
+            reason=state.offline_reason(exc)
+            status=state.retry(h,job,reason,limit=state.FORMAT_LIMIT if reason in state.FORMAT_REASONS else None)
+            issues[reason]+=1
+            if reason in ("gateway_timeout","gateway_unavailable","route_changed","provider_rejected"):
                 counts[status]+=1
-                continue
-            status=state.retry(h,job,"inference_unavailable",limit=None)
-            counts[status]+=1
-            issues["inference_unavailable"]+=1
-            break
+                break
         except q.WorkerBusy:
             status=state.retry(h,job,"worker_busy",limit=None)
         except (ov_hub.RetryableOpenViking,OSError,subprocess.SubprocessError):
@@ -193,18 +207,22 @@ def pilots(h,hermes_home=None):
     base=h.ROOT.parent/"PrivateTrials"
     result=[]
     for host in trials.HOSTS:
-        home=(hermes_home/"profiles/skillhub-pilot" if host=="hermes" and hermes_home else base/host)
-        q.must(not any(x.is_symlink() for x in (home,*home.parents)),"redirected pilot")
-        if not home.exists():
-            home.mkdir(mode=0o700,parents=True)
-            if host=="hermes" and hermes_home:
-                q.atomic(home/"gateway.parked",b"",0o600)
-                q.atomic(home/"config.yaml",b"model:\n  default: gpt-6.3-astra\n  provider: openai-codex\n",0o600)
-            q.atomic(home/".skillhub-trial-home.json",h.dump({"version":1,"host":host}).encode(),0o600)
-        trials.target(h,home,host)
-        if host=="hermes" and home.name=="skillhub-pilot":
-            import mac_native
-            mac_native.restore_parked(home)
+        try:
+            home=(hermes_home/"profiles/skillhub-pilot" if host=="hermes" and hermes_home else base/host)
+            q.must(not any(x.is_symlink() for x in (home,*home.parents)),"redirected pilot")
+            if not home.exists():
+                home.mkdir(mode=0o700,parents=True)
+                if host=="hermes" and hermes_home:
+                    q.atomic(home/"gateway.parked",b"",0o600)
+                    q.atomic(home/"config.yaml",b"model:\n  default: gpt-6.3-astra\n  provider: openai-codex\n",0o600)
+                q.atomic(home/".skillhub-trial-home.json",h.dump({"version":1,"host":host}).encode(),0o600)
+            trials.target(h,home,host)
+            if host=="hermes" and home.name=="skillhub-pilot":
+                import mac_native
+                mac_native.restore_parked(home)
+        except FAULTS:
+            # Broken or untrusted pilot roots are unavailable on this host only.
+            continue
         result.append((home,host))
     return result
 
@@ -222,7 +240,8 @@ def compare_one(h,a):
             prior=c.execute("SELECT tag FROM mac_verified WHERE skill=? ORDER BY rowid DESC LIMIT 1",
                             (name,)).fetchone()
         text=h.snapshot(tag,name)[1]["SKILL.md"].decode()
-        kind=mac_checks.family({"description":meta["description"],"steps":text})
+        kind=meta.get("task_family") if meta.get("observed_method") else mac_checks.family(
+            {"description":meta["description"],"steps":text})
         if kind is None:
             continue
         old=h.snapshot(prior[0],name)[1]["SKILL.md"].decode() if prior else None
@@ -250,60 +269,108 @@ def pilot_status(pilot):
     return marker.is_file() and not marker.is_symlink(),served
 
 
+def ready_client(home,host):
+    import mac_native
+    client=Path.home()/".local/bin"/mac_native._CLIENT[host]
+    if not (client.is_file() and os.access(client,os.X_OK)):
+        return False
+    if host=="hermes" and home.name=="skillhub-pilot":
+        return pilot_status(home)==(True,False)
+    return True
+
+
 def native_one(h,targets):
     import mac_native
     now=int(time.time())
     with q.db(h) as c:
         checks={tag:(digest,family) for tag,digest,family in
                 c.execute("SELECT tag,digest,family FROM mac_checks WHERE passed=1")}
-    for home,host in targets:
-        if host=="hermes" and home.name=="skillhub-pilot":
-            parked,served=pilot_status(home)
-            if not parked or served:
-                return {"blocked":1,"reason":"pilot_not_isolated"}
-    for home,host in targets:
-        trials.stage(h,home,host,approved=checks)
-    with trials.ledger(h) as c:
-        rows=c.execute("""SELECT t.target,t.skill,t.tag,t.digest FROM native_trials t
-            JOIN mac_checks m ON m.tag=t.tag AND m.digest=t.digest AND m.passed=1
-            WHERE t.status='installed' AND t.outcome IS NULL AND NOT EXISTS (
-            SELECT 1 FROM native_trials f WHERE f.tag=t.tag AND f.outcome='failed')
-            ORDER BY t.started,t.tag""").fetchall()
-    counts={"pending":0,"backoff":0,"exhausted":0}
+        # A perfect tie does not authorize global publishing. It can still
+        # justify a bounded, independently verified trial on a single host.
+        for tag,digest,family,scores in c.execute("SELECT tag,digest,family,scores FROM mac_checks WHERE passed=0"):
+            if json.loads(scores).get("candidate")==3:
+                checks[tag]=(digest,family)
+        consumed=c.execute("SELECT consumed FROM mac_budget WHERE day=? AND kind='native'",
+                           (time.strftime("%Y-%m-%d"),)).fetchone()
+    counts={"pending":0,"backoff":0,"exhausted":0,"blocked_hosts":[]}
     runnable=[]
-    for ident,name,tag,digest in rows:
-        for home,host in targets:
+    for home,host in targets:
+        try:
+            available=ready_client(home,host)
+            if not available:
+                counts["blocked_hosts"].append(host)
+            changes=trials.stage(h,home,host,approved=checks if available else {},per_host=True)
+            if any("blocked" in item["status"] for item in changes):
+                counts["blocked"]=counts.get("blocked",0)+1
+            if not available:
+                continue
             root=trials.target(h,home,host)
-            if trials.key(root,host)!=ident:
-                continue
-            meta=h.read_json(h.ROOT/"catalog"/(name+".json"))
-            if trials.eligible(h,name,meta)!=tag:
-                continue
-            with q.db(h) as c:
-                rec=c.execute("SELECT attempts,resume FROM mac_attempts WHERE tag=? AND host=?",(tag,host)).fetchone()
-            if rec and (rec[1]>now or rec[0]>=3):
-                counts["exhausted" if rec[0]>=3 else "backoff"]+=1
-                continue
-            runnable.append((home,host,root,name,tag,digest,1+(rec[0] if rec else 0)))
+            ident=trials.key(root,host)
+            with trials.ledger(h) as c:
+                rows=c.execute("""SELECT t.skill,t.tag,t.digest,t.started,a.attempts,a.resume
+                    FROM native_trials t LEFT JOIN mac_attempts a ON a.tag=t.tag AND a.host=?
+                    WHERE t.target=? AND t.status='installed' AND t.outcome IS NULL
+                    ORDER BY t.started,t.tag""",(host,ident)).fetchall()
+            for name,tag,digest,started,attempts,resume in rows:
+                if tag not in checks or checks[tag][0]!=digest:
+                    continue
+                if attempts and (resume>now or attempts>=3):
+                    counts["exhausted" if attempts>=3 else "backoff"]+=1
+                    continue
+                try:
+                    meta=h.read_json(h.ROOT/"catalog"/(name+".json"))
+                    if trials.eligible(h,name,meta)!=tag:
+                        continue
+                    trials.verify_installed(h,root,name,tag,digest)
+                except FAULTS:
+                    counts["blocked"]=counts.get("blocked",0)+1
+                    continue
+                runnable.append((attempts or 0,started,host,tag,home,meta))
+        except FAULTS:
+            if host not in counts["blocked_hosts"]:
+                counts["blocked_hosts"].append(host)
     counts["pending"]=len(runnable)
-    if not runnable:
-        return counts
-    if not budget(h,"native",9):
+    if consumed and consumed[0]>=9:
         return dict(counts,deferred=len(runnable))
-    home,host,root,name,tag,digest,n=runnable[0]
-    with q.db(h) as c:
-        c.execute("INSERT OR REPLACE INTO mac_attempts VALUES(?,?,?,?)",
-                  (tag,host,n,now+600*2**(n-1)))
-    trials.verify_installed(h,root,name,tag,digest)
-    prompt,data,answer=mac_checks.fixture(checks[tag][1])
-    result=mac_native.run(h,home,host,name,tag,prompt,data,answer)
-    counts["pending"]-=1
-    return dict(counts,host=host,status=result["status"])
+    for _,_,host,tag,home,meta in sorted(runnable):
+        launched=False
+        def reserve():
+            nonlocal launched
+            undo=host_policy.reserve(h,home,host,meta,"fixed")
+            launched=True
+            return undo
+        try:
+            prompt,data,answer=mac_checks.fixture(checks[tag][1])
+            result=mac_native.run(h,home,host,meta["name"],tag,prompt,data,answer,before_launch=reserve)
+        except FAULTS:
+            if launched:
+                raise
+            if host not in counts["blocked_hosts"]:
+                counts["blocked_hosts"].append(host)
+            continue
+        counts["pending"]-=1
+        receipt=host_policy.refresh(h,targets)
+        return dict(counts,host=host,status=result["status"],receipt=receipt)
+    return counts
+
+
+def task_status(h):
+    result=task_metrics.summary(h)
+    return {k:v for k,v in result.items() if k not in ("by_version","by_category")}
+
+
+def hermes_changes(h,home,since):
+    rows=hermes_bridge.ingest_recent(h,home,since=since)
+    counts=collections.Counter(row["status"] for row in rows)
+    return {"checked":len(rows),"changes":sum(counts[k] for k in ("ingested","updated","released")),
+            "blocked":counts["blocked"]+counts["conflict"],"states":dict(counts)}
 
 
 def promote(h,targets):
     """A promotion can be replayed after commit. Tie its body to the tested parent tag."""
     changed=0
+    if {host for _,host in targets}!=set(trials.HOSTS) or len(targets)!=len(trials.HOSTS):
+        return {"promoted":0,"incomplete_targets":True}
     for name,meta in usage_tracker.managed_meta(h).items():
         if not meta.get("isolated_trial"):
             continue
@@ -313,7 +380,7 @@ def promote(h,targets):
                 if not c.execute("SELECT 1 FROM mac_checks WHERE tag=? AND digest=? AND passed=1",
                                  (old,meta["package_sha256"])).fetchone():
                     continue
-            usage_tracker.apply_promotions(h,[{"skill":name,"version":meta["version"]}],apply=True)
+            usage_tracker.apply_promotions(h,[{"skill":name,"version":meta["version"]}],apply=True,targets=targets)
             meta=h.read_json(h.ROOT/"catalog"/(name+".json"))
         if meta.get("maturity")!="verified" or meta.get("promoted_by")!="usage-tracker-v1":
             continue
@@ -339,13 +406,43 @@ def promote(h,targets):
 
 
 def distribute(h,a,publisher):
+    from types import SimpleNamespace
+    from skill_retire import native_withdraw
     with q.db(h) as c:
-        verified={name:(tag,digest) for name,tag,digest in c.execute(
-            "SELECT skill,tag,digest FROM mac_verified ORDER BY rowid")}
+        suspended=c.execute("""SELECT m.skill,m.tag,m.digest FROM mac_verified m WHERE EXISTS (
+                SELECT 1 FROM native_trials t WHERE t.skill=m.skill AND t.tag=m.trial_tag
+                AND t.outcome='failed')""").fetchall()
+        verified={name:(tag,digest) for name,tag,digest in c.execute("""
+            SELECT skill,tag,digest FROM mac_verified m WHERE NOT EXISTS (
+                SELECT 1 FROM native_trials t WHERE t.skill=m.skill AND t.tag=m.trial_tag
+                AND t.outcome='failed') ORDER BY rowid""")}
+    # A native copy bypasses task lookup. Archive only our exact suspended version.
+    # Remote removal remains an explicit owner action; the role broker cannot delete.
+    archived=conflicts=0
+    targets=list(a.sync_native)
+    if a.sync_hermes_home is not None:
+        targets.append("hermes")
+    for name,tag,digest in suspended:
+        options=SimpleNamespace(name=name,apply=True,hermes_home=a.sync_hermes_home)
+        for host in targets:
+            try:
+                h.skill_name(name)
+                q.must(h.snapshot(tag,name)[0]["package_sha256"]==digest,"stale suspension")
+                root=(a.sync_hermes_home/"skills" if host=="hermes" else Path.home()/h.TARGETS[host])
+                side=root/(".hub-"+name+".json")
+                if not any(p.is_symlink() for p in (side,root,*root.parents)) and side.is_file():
+                    owned=q.read_note(side)
+                    q.must(isinstance(owned,dict),"invalid native state")
+                    if name in verified and (owned.get("tag"),owned.get("package_sha256"))==verified[name]:
+                        continue
+                archived+=native_withdraw(h,options,tag,host)=="archived verified native copy"
+            except FAULTS:
+                conflicts+=1
     rows=learn.publish_managed(h,publisher,a.sync_hermes_home,a.sync_native,approved=verified)
     failures=sum(row.get("publication","").startswith("blocked") or any(
         status.startswith("blocked") for status in row.get("native_sync",{}).values()) for row in rows)
-    return {"checked":len(rows),"blocked":failures,
+    return {"checked":len(rows),"blocked":failures+conflicts,
+            "suspended_versions":len(suspended),"archived":archived,"archive_conflicts":conflicts,
             "synced":{host:sum(r.get("native_sync",{}).get(host) in ("install","unchanged","replace","update")
                                for r in rows) for host in trials.HOSTS}}
 
@@ -396,11 +493,13 @@ def host_status(home,now):
 def pipeline(h,targets):
     hosts,alerts=host_status(Path.home(),int(time.time()))
     hosts["hermes"]={}
-    pilot=next(home for home,host in targets if host=="hermes")
-    if pilot.name=="skillhub-pilot":
+    for host in set(trials.HOSTS)-{host for _,host in targets}:
+        alerts.append(host+"_pilot_unavailable")
+    pilot=next((home for home,host in targets if host=="hermes"),None)
+    if pilot is not None and pilot.name=="skillhub-pilot":
         parked,served=pilot_status(pilot)
         hosts["hermes"].update(parked=parked,served=served)
-        if not parked or served:
+        if not parked or served is not False:
             alerts.append("hermes_pilot_not_isolated")
     with q.db(h) as c:
         tables={x[0] for x in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -446,21 +545,33 @@ class Health:
         q.atomic(self.path,json.dumps(self.data,sort_keys=True).encode(),0o600)
     def stage(self,name,fn):
         old=self.data.get(name,{})
+        self.data["active"]=name
+        self.save()
         started=time.monotonic()
         try:
             result=fn()
-            issue="inference_unavailable" if result.get("issues",{}).get("inference_unavailable") else (
-                "blocked" if result.get("blocked") else None)
+            issue=next((key for key in state.FORMAT_REASONS+state.INFERENCE_REASONS
+                        if result.get("issues",{}).get(key)),None)
+            if not issue and result.get("blocked"):
+                issue="blocked"
         except FAULTS as exc:
             result={}
             issue=type(exc).__name__
         info={"result":result,"updated":int(time.time()),"consecutive":0,
               "duration_ms":round(1000*(time.monotonic()-started))}
-        if issue:
+        idle=name=="learning" and not issue and (result.get("pending")==0 or
+                (result.get("processed") and set(result["processed"])<={"retry","dead-letter"}) or
+                (result.get("issues",{}).get("budget_deferred") and not result.get("processed")))
+        if idle:
+            info.update(consecutive=old.get("consecutive",0),last_ok=old.get("last_ok"))
+            issue=old.get("error")
+            if issue:
+                info["error"]=issue
+        elif issue:
             info.update(error=issue,consecutive=old.get("consecutive",0)+1,last_ok=old.get("last_ok"))
         else:
             info["last_ok"]=info["updated"]
-        if issue!=old.get("error") or info["consecutive"]==2:
+        if issue!=old.get("error") or (not idle and info["consecutive"]==2):
             print(json.dumps({"at":info["updated"],"stage":name,"error":issue,
                               "consecutive":info["consecutive"]}),flush=True)
         self.data[name]=info
@@ -483,6 +594,7 @@ def run(h,a,reader,publisher):
         health=Health(h)
         local=turn_review.Reader(h,q)
         targets=pilots(h,a.sync_hermes_home)
+        host_policy.configure(h,targets)
         stream=hashlib.sha256(json.dumps([reader.identity,since,None]).encode()).hexdigest()
         def listing():
             def page(offset):
@@ -498,27 +610,31 @@ def run(h,a,reader,publisher):
         while True:
             step=health.stage
             started=time.monotonic()
+            if len(targets)!=len(trials.HOSTS):
+                targets=pilots(h,a.sync_hermes_home)
+                host_policy.configure(h,targets)
             pages={}
             step("discovery",listing)
-            complete=(pages and not pages[max(pages)][1] and
-                      sorted(pages)==list(range(0,max(pages)+1,state.PAGE)))
-            listed=set().union(*(v[0] for v in pages.values())) if complete else None
+            # Absence from any page is never proof of deletion. Even during a
+            # multi-cycle crawl, bounded direct reads can settle missing revisions.
+            listed=set().union(*(v[0] for v in pages.values())) if pages and not health.data["discovery"].get("error") else None
             step("sources",lambda:reconcile_sources(h,reader,listed))
             step("handoff",lambda: (turn_review.discover(state,h,activation) or {}))
-            step("hermes",lambda:{"changes":len(hermes_bridge.ingest_recent(h,a.sync_hermes_home,since=activation))})
+            step("hermes",lambda:hermes_changes(h,a.sync_hermes_home,activation))
             step("usage",telemetry)
             step("hermes_usage",lambda:{"loads":hermes_bridge.managed_usage(h,a.sync_hermes_home,since=activation)})
+            step("qualification",lambda:host_policy.refresh(h,targets))
             step("promote",lambda:promote(h,targets))
             step("publication",lambda:distribute(h,a,publisher))
             step("native",lambda:native_one(h,targets))
             step("comparison",lambda:compare_one(h,a))
-            health.data["active"]="learning"
-            health.save()
             result=step("learning",lambda:offer(h,a,reader,local,since,time.time()))
-            health.data["active"]="idle"
             step("queue",lambda:inspect_queue(h))
             step("drafts",lambda:private_drafts(h,details=True))
             step("pipeline",lambda:pipeline(h,targets))
+            step("host_policy",lambda:host_policy.summary(h))
+            step("tasks",lambda:task_status(h))
+            health.data["active"]="idle"
             health.data["cycle_ms"]=round((time.monotonic()-started)*1000)
             health.save()
             if not a.interval:

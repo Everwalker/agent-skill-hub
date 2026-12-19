@@ -26,7 +26,9 @@ def authorize_write(name,body):
     path=h.ROOT/".skillhub-state/queue.sqlite3"
     must(path.is_file() and not path.is_symlink(),"no release ledger")
     with closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True)) as db:
-        row=db.execute("SELECT tag,digest FROM mac_verified WHERE skill=? ORDER BY rowid DESC LIMIT 1",
+        row=db.execute("""SELECT tag,digest FROM mac_verified m WHERE skill=?
+            AND NOT EXISTS (SELECT 1 FROM native_trials t WHERE t.skill=m.skill
+                AND t.tag=m.trial_tag AND t.outcome='failed') ORDER BY rowid DESC LIMIT 1""",
                        (name,)).fetchone()
     must(row,"no verified release")
     tag,digest=row

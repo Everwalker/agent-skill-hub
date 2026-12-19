@@ -614,6 +614,10 @@ def ingest_recent(h, hermes_home, *, since, limit=3):
         c.execute("""CREATE TABLE IF NOT EXISTS hermes_packages (
                   path TEXT PRIMARY KEY, signature TEXT NOT NULL)""")
         known = dict(c.execute("SELECT path, signature FROM hermes_packages"))
+        c.execute("""CREATE TABLE IF NOT EXISTS hermes_ingest_retry (
+                  path TEXT PRIMARY KEY, signature TEXT NOT NULL, resume REAL NOT NULL)""")
+        waiting = {p:s for p,s in c.execute(
+            "SELECT path,signature FROM hermes_ingest_retry WHERE resume>?",(time.time(),))}
     pending = []
     for directory in directories:
         try:
@@ -626,7 +630,7 @@ def ingest_recent(h, hermes_home, *, since, limit=3):
             continue
         signature = json.dumps([since, counts[directory.name],
                                 [(rel, st.st_mtime_ns, st.st_size, st.st_ino) for rel, st in stats]])
-        if known.get(str(directory)) != signature:
+        if known.get(str(directory)) != signature and waiting.get(str(directory)) != signature:
             pending.append((newest, directory, signature))
     results = []
     if pending:
@@ -640,10 +644,14 @@ def ingest_recent(h, hermes_home, *, since, limit=3):
                 result = _plan(h, root, directory, True, False, None, ())
             except (ValueError, OSError, KeyError, TypeError, RecursionError):
                 results.append({"skill": directory.name, "status": "blocked", "reason": "ingest_error"})
+                with q.db(h) as c:
+                    c.execute("INSERT OR REPLACE INTO hermes_ingest_retry VALUES(?,?,?)",
+                              (str(directory),signature,time.time()+1800))
                 continue
         results.append(result)
         with q.db(h) as c:
             c.execute("INSERT OR REPLACE INTO hermes_packages VALUES (?,?)", (str(directory), signature))
+            c.execute("DELETE FROM hermes_ingest_retry WHERE path=?",(str(directory),))
     return results
 
 

@@ -99,9 +99,7 @@ def verify(root,proof,installed,expected,session,tag,input_file,result_file):
     used=loaded and any(r["kind"]=="fixture-read" and r.get("sha")==data
                         and type(r.get("idx")) is int and r["idx"]>min(observed) for r in rows)
     result=c.within(root,result_file)
-    value=json.loads(result.read_text())
-    exact=bool(stop and rows[-1].get("sha")==sha(result) and isinstance(value,dict)
-               and value==expected and all(type(value[k]) is type(v) for k,v in expected.items()))
+    exact=bool(stop and rows[-1].get("sha")==sha(result) and c.answer_matches(result.read_bytes(),expected))
     return {"host":"antigravity","passed":bool(loaded and used and exact and stop),
             "skill_read_observed":loaded,"local_tool_observed":bool(used),
             "structured_answer_matched":exact,"turn_completed":bool(stop)}
@@ -214,12 +212,8 @@ def verify_stream(root,trace,work,installed,expected,session,input_file,result_f
               and result.get("num_turns")==1 and not result.get("error"),"incomplete native run")
     order=any(k=="skill" and any(k2=="input" and j>i and
               any(k3=="result" and z>j for k3,z in seen) for k2,j in seen) for k,i in seen)
-    response=result.get("response")
-    if isinstance(response,str):
-        response=json.loads(response)
-    value=json.loads(c.within(root,result_file).read_bytes())
-    exact=all(isinstance(v,dict) and v==expected and all(type(v[k]) is type(x) for k,x in expected.items())
-              for v in (value,response))
+    exact=(c.answer_matches(result.get("response"),expected)
+           and c.answer_matches(c.within(root,result_file).read_bytes(),expected))
     return {"host":"antigravity","passed":order and exact,
             "skill_read_observed":any(k=="skill" for k,_ in seen),
             "local_tool_observed":order,"structured_answer_matched":exact,"turn_completed":True}

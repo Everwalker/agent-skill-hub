@@ -1,5 +1,6 @@
 """Provision or update an isolated runtime Git copy without importing its source remote."""
 import argparse
+import ast
 import os
 from pathlib import Path
 import subprocess
@@ -12,7 +13,7 @@ PROGRAMS=("skillctl","auto_learn.py","daily.py","hub_v3.py","learner_state.py",
           "native_hermes_gateway.py","native_hermes_review.py","skill_reviewer.py",
           "hermes_bridge.py","trial_rollout.py","antigravity_trial_receipt.py","usage_tracker.py",
           "backlog_seed.py","provision_runtime.py","mac_service.py","mac_native.py","mac_checks.py",
-          "ov_roles.py")
+          "ov_roles.py","task_assist.py","task_metrics.py","host_policy.py")
 
 def git(cwd,*args,check=True):
     return subprocess.run(["git","-C",str(cwd),*args],capture_output=True,check=check,timeout=45)
@@ -54,14 +55,37 @@ def update(source,dest,ref,apply=False):
             and git(dest,"symbolic-ref","--short","HEAD").stdout.strip()==b"main",
             "runtime must be clean, on main and without remotes")
     commit=git(source,"rev-parse","--verify",ref+"^{commit}").stdout.decode().strip()
+    # Read the selected release's literal inventory without executing its code.
+    present=set(git(source,"ls-tree","-z","--name-only",commit,"--",*PROGRAMS).stdout.decode().split("\0"))
+    programs=present.intersection(PROGRAMS)
+    require(programs,"no program files in source")
+    if "provision_runtime.py" in present:
+        tree=ast.parse(git(source,"show",commit+":provision_runtime.py").stdout)
+        inventories=[ast.literal_eval(node.value) for node in tree.body if isinstance(node,ast.Assign)
+                     and any(isinstance(t,ast.Name) and t.id=="PROGRAMS" for t in node.targets)]
+        require(len(inventories)==1 and isinstance(inventories[0],(tuple,list))
+                and "provision_runtime.py" in inventories[0],"invalid program inventory")
+        programs=set(inventories[0])
+        require(programs<=set(PROGRAMS),"unsupported program inventory")
+        require(programs<=present,"missing program files: "+", ".join(sorted(programs-present)))
     changes={}
     for rel in PROGRAMS:
-        result=git(source,"show",commit+":"+rel,check=False)
-        if not result.returncode:
-            p=dest/rel
-            require(not p.is_symlink(),"refusing redirected program file")
-            if not p.exists() or p.read_bytes()!=result.stdout:
-                changes[rel]=result.stdout
+        if rel not in programs:
+            continue
+        data=git(source,"show",commit+":"+rel).stdout
+        # v0.8.2 omitted this mandatory import from its literal inventory.
+        if rel=="auto_learn.py" and "experience_triage.py" not in programs:
+            if any(isinstance(node,ast.Import) and any(alias.name=="experience_triage"
+                   for alias in node.names) for node in ast.parse(data).body):
+                require("experience_triage.py" in present,"missing program files: experience_triage.py")
+                programs.add("experience_triage.py")
+        p=dest/rel
+        require(not p.is_symlink(),"refusing redirected program file")
+        if not p.exists() or p.read_bytes()!=data:
+            if p.exists():
+                require(git(dest,"ls-files","--error-unmatch","--",rel,check=False).returncode==0,
+                        "refusing untracked program file: "+rel)
+            changes[rel]=data
     if not apply:
         return "program-only updates: "+", ".join(changes)
     if not changes:

@@ -63,11 +63,28 @@ def method_lines(procedure):
     steps=[]
     for item in procedure:
         line=host_line(item)
-        if (not line or len(line)>480 or triage.MARKER.search(line) or triage.MUTATING.search(line)
+        if (not line or canonical(line) or line.startswith(INSTRUCTION_PREFIX)
+            or any(line==rule for _,rule,_ in RULES)
+            or len(line)>480 or triage.MARKER.search(line) or triage.MUTATING.search(line)
             or re.search(r"(?i)\b(?:passed|failed|verified|succeeded|observed result)\b|通过了|已验证|实测结果",line)):
             return None
         steps.append(line)
     return steps
+
+def method_note(note):
+    """Re-screen both new notes and the old goal-plus-steps queue format."""
+    if not isinstance(note,dict):
+        return method_lines(note)
+    steps=method_lines(note.get("steps"))
+    description=method_lines([note.get("description")])
+    applies=method_lines(note.get("applies_when"))
+    excludes=method_lines(note.get("does_not_apply"))
+    if steps and description and applies and excludes and max(len(applies),len(excludes))<=4:
+        return dict(steps=steps,description=description[0],applies_when=applies,does_not_apply=excludes)
+
+def interrupted(event):
+    return (any(event.get(k) for k in ("cancelled","canceled","aborted","interrupted","error"))
+            or re.search("cancel|abort|interrupt|error|fail",str(event.get("terminationReason","")),re.I))
 
 def root():
     configured=os.environ.get("SKILLHUB_STATE_DB")
@@ -159,6 +176,16 @@ def test_command(argv):
     return bool(re.fullmatch(r"python(?:3(?:\.\d+)?)?",Path(argv[0]).name)
                 and len(rest)>=2 and rest[0]=="-m" and rest[1] in ("pytest","unittest"))
 
+def test_call(payload):
+    args=payload.get("arguments")
+    if isinstance(args,str):
+        try:
+            args=json.loads(args)
+        except (ValueError,RecursionError):
+            return False
+    cmd=args.get("cmd") if isinstance(args,dict) else None
+    return isinstance(cmd,str) and test_command(["sh","-c",cmd])
+
 def test_count(out):
     if (not isinstance(out,str) or len(out)>14000 or
         re.search(r"(?im)^(?:Process exited with code |Exit code: )(?!0\s*$)|\b(?:FAILED|ERRORS?|aborted|cancelled|unverified|not run|hypothetical|expected|planned|example only|fixture only)\b",out)):
@@ -174,11 +201,16 @@ def collect(event,agent,home,procedure=()):
     """Return only one local handoff, tied to the latest started turn."""
     if handsfree():
         from hub_v3 import terminal_stop
-        if not terminal_stop(event,agent) or event.get("aborted") or event.get("cancelled"):
+        if not terminal_stop(event,agent) or interrupted(event):
             return None
-        procedure=method_lines(procedure)
+        procedure=method_note(procedure)
         if not procedure:
             return None
+        if isinstance(procedure,dict):
+            procedure=[*procedure["steps"],
+                       "Description (not evidence): "+procedure["description"],
+                       *("Applies when (not evidence): "+x for x in procedure["applies_when"]),
+                       *("Does not apply (not evidence): "+x for x in procedure["does_not_apply"])]
     if agent=="antigravity":
         return antigravity(event,procedure)
     if agent!="codex":
@@ -206,7 +238,7 @@ def collect(event,agent,home,procedure=()):
     if header_turn is not None and header_turn!=current_root:
         return None
     human=None
-    calls=set()
+    calls={}
     outcome=[]
     wrapped=set()
     method_only=failed_test=False
@@ -243,8 +275,8 @@ def collect(event,agent,home,procedure=()):
                 wrapped.add(p["call_id"])
         elif kind=="response_item" and p.get("type") in ("function_call","custom_tool_call") and p.get("name") in CODEX_TOOLS:
             ident=p.get("call_id")
-            if isinstance(ident,str) and (ident or not handsfree()):
-                calls.add(ident)
+            if isinstance(ident,str) and ident:
+                calls[ident]=test_call(p)
         elif kind=="response_item" and p.get("type") in ("function_call_output","custom_tool_call_output"):
             ident,out=p.get("call_id"),p.get("output")
             if handsfree() and isinstance(ident,str) and ident in wrapped:
@@ -254,24 +286,22 @@ def collect(event,agent,home,procedure=()):
                 if isinstance(out,(str,list)):
                     method_only=True
                 continue
-            if handsfree() and isinstance(ident,str) and ident in calls:
-                calls.remove(ident)
+            if isinstance(ident,str) and ident in calls:
+                is_test=calls.pop(ident)
                 if isinstance(out,list) and all(isinstance(x,dict) and x.get("type") in ("input_text","text")
                                                 and isinstance(x.get("text"),str) for x in out):
                     out="\n".join(x["text"] for x in out)
-                count=test_count(out)
-                if count and EXIT0.search(out):
-                    outcome.append(count)
-                continue
-            if isinstance(ident,str) and ident in calls and isinstance(out,str) and len(out)<=14000 and EXIT0.search(out):
-                for pattern in TEST_RESULT:
-                    m=pattern.search(out)
-                    if m:
-                        count=int(m.group(1))
-                        if count>0:
-                            outcome.append(count)
-                        break
-    if handsfree() and failed_test:
+                if not isinstance(out,str):
+                    failed_test |= is_test
+                    continue
+                method_only=True
+                if is_test:
+                    count=test_count(out)
+                    if count and EXIT0.search(out):
+                        outcome.append(count)
+                    else:
+                        failed_test=True
+    if failed_test:
         outcome.clear()
     if handsfree() and method_only and not outcome and "_method_created" in event:
         summary="\n".join(["## Approach",*procedure,"Method only. No independently confirmed test result."])
@@ -333,7 +363,7 @@ def antigravity(event,procedure):
     if not isinstance(turn,str) or not SAFE_ID.fullmatch(turn):
         turn=conversation
     if procedure:
-        steps=[host_line(item) for item in procedure]
+        steps=list(procedure) if handsfree() else [host_line(item) for item in procedure]
         if any(step is None for step in steps):
             return None
         topic="host-method" if handsfree() else "verified-procedure"
@@ -369,41 +399,57 @@ def pending_db(p,create=False):
         raise ValueError("unsafe pending database")
     return sqlite3.connect(db.as_uri()+"?mode=rw",uri=True,timeout=0.25)
 
-def defer(p,row):
+def insert_signal(c,row,report):
+    inserted=c.execute(INSERT,row).rowcount==1
+    if report is not None:
+        report["duplicate"]=not inserted
+    return inserted
+
+def defer(p,row,report=None):
     with closing(pending_db(p,True)) as c,c:
         c.execute(SCHEMA)
         c.execute("BEGIN IMMEDIATE")
-        if c.execute("SELECT count(*) FROM turn_signals").fetchone()[0]>=128:
+        if (c.execute("SELECT count(*) FROM turn_signals").fetchone()[0]>=128
+                and not c.execute("SELECT 1 FROM turn_signals WHERE id=?",row[:1]).fetchone()):
             return False
-        return c.execute(INSERT,row).rowcount==1
+        return insert_signal(c,row,report)
 
-def capture(event,agent,home,procedure=(),at=None,report=None):
+def capture(event,agent,home,procedure=(),at=None,report=None,retry_signal=None):
     # If rejected/unsupported, never break the host's successful Stop.
     try:
         data=collect(event,agent,home,procedure)
         if report is not None:
             report["topic"]=data[1] if data else "unsupported_or_mismatched"
+        if not data:
+            return False
+        if report is not None:
+            report["signal"]=data[0]
+        if retry_signal and retry_signal!=data[0]:
+            if report is not None:
+                report["topic"]="unsupported_or_mismatched"
+            return False
         p=root()
-        if not data or any(x.is_symlink() for x in (p,*p.parents)):
+        if any(x.is_symlink() for x in (p,*p.parents)):
             return False
         key,topic,summary=data
         if len(summary.encode())>6500:
             return False
         row=(key,time.time() if at is None else at,agent,topic,summary)
         if not p.exists():
-            return handsfree() and defer(p,row)
+            return handsfree() and defer(p,row,report)
         if not p.is_file():
             return False
         try:
             with closing(sqlite3.connect(p.as_uri()+"?mode=rw",uri=True,timeout=0.25)) as c,c:
                 c.execute(SCHEMA)
-                return c.execute(INSERT,row).rowcount==1
-        except sqlite3.OperationalError as exc:
-            if handsfree() and ("locked" in str(exc) or "busy" in str(exc)):
-                return defer(p,row)
+                return insert_signal(c,row,report)
+        except sqlite3.OperationalError:
+            if handsfree():
+                return defer(p,row,report)
             raise
     except Exception:
         if report is not None:
+            report.pop("duplicate",None)
             report["topic"]="storage_error"
         # A host Stop hook must stay quiet for any adapter fault, not only the expected ones.
         return False
@@ -425,6 +471,8 @@ def existing_correction(raw,catalog):
     owner ran or passed a test. Unknown, unmanaged and nonmatching skills do
     not get an automatic write.
     """
+    if handsfree():
+        return None
     for _,rule,topic in RULES:
         name="learned-"+topic
         if name in catalog and raw=="## Approach\n"+rule+"\n"+OWNED_NOTE:
@@ -454,8 +502,9 @@ def discover(learner_state,h,since):
                     pass
                 c.executemany(INSERT,pending)
         rows=c.execute("""SELECT s.id,s.stamp FROM turn_signals s
-            WHERE s.stamp >= ? AND NOT EXISTS (SELECT 1 FROM auto_jobs a WHERE a.source=? AND a.uri=s.id)
-            ORDER BY s.stamp LIMIT 20""",(since,source)).fetchall()
+            WHERE s.stamp >= ? AND (?=0 OR s.topic IN ('host-method','verified-procedure'))
+            AND NOT EXISTS (SELECT 1 FROM auto_jobs a WHERE a.source=? AND a.uri=s.id)
+            ORDER BY s.stamp LIMIT 20""",(since,handsfree(),source)).fetchall()
         for uri,ts in rows:
             c.execute("INSERT OR IGNORE INTO auto_jobs(id,uri,stamp,source) VALUES (?,?,?,?)",
                       (learner_state.key(uri,ts,source),uri,ts,source))
@@ -480,7 +529,9 @@ class Reader:
         if not re.fullmatch(r"[a-f0-9]{64}",uri):
             raise ValueError("invalid native handoff key")
         with self.q.db(self.h) as c:
-            row=c.execute("SELECT summary FROM turn_signals WHERE id=?",(uri,)).fetchone()
+            row=c.execute("SELECT summary,topic FROM turn_signals WHERE id=?",(uri,)).fetchone()
         if not row:
             raise ValueError("missing native handoff")
+        if handsfree() and row[1] not in ("host-method","verified-procedure"):
+            raise ValueError("unsupported handsfree signal")
         return row[0]

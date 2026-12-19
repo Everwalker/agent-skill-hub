@@ -196,6 +196,16 @@ class HermesBridge(unittest.TestCase):
         self.assertEqual(scan()[0]["status"], "blocked")
         self.assertEqual(scan(), [])
 
+    def test_bad_first_package_cannot_starve_the_second(self):
+        for i,name in enumerate(("broken","healthy")):
+            os.utime(self.add_skill(name)/"SKILL.md",(100+i,100+i))
+        def scan():
+            return bridge.ingest_recent(h,self.hermes,since=10,limit=1)
+        with patch.object(bridge,"_plan",side_effect=OSError):
+            self.assertEqual(scan()[0]["skill"],"broken")
+        self.assertEqual(scan()[0]["skill"],"healthy")
+        self.assertFalse(scan())
+
     def test_state_usage_only_successful_active_managed_top_level_results(self):
         path = self.hermes / "state.db"
         (self.hub / "catalog/learned-test.json").write_text(

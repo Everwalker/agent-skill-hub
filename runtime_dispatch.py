@@ -45,6 +45,11 @@ def command(root,cfg):
             need(isinstance(cfg["mac_since"],str) and cfg["mac_since"] and selection=="gateway"
                 and not cfg.get("publish_drafts") and "trial" not in cfg,
                 "mac_since requires the gateway and dedicated three-host trials")
+            import time
+            from auto_learn import epoch
+            need(cfg.get("reviewer","standalone")=="standalone" and cfg.get("gate_mode","quality")=="quality",
+                 "mac_since requires standalone quality review")
+            need(epoch(cfg["since"])<=epoch(cfg["mac_since"])<=time.time()+120,"invalid capture epoch")
             args+=["--mac-since",cfg["mac_since"]]
         if "gate_mode" in cfg:
             need(cfg["gate_mode"] in ("quality","replay"),"unsupported gate_mode")
@@ -102,6 +107,9 @@ def command(root,cfg):
                 args+=["--sync-hermes-home",absolute(target["home"])]
             else:
                 raise ValueError("unsupported distribution target")
+        if "mac_since" in cfg:
+            need(seen=={"openviking-private","codex","antigravity","hermes"},
+                 "mac_since requires all three targets and private publication")
         if seen.intersection({"codex","antigravity","hermes"}):
             need("openviking-private" in seen,"native sync requires a verified private release")
         if "openviking-private" in seen:

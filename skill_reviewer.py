@@ -11,10 +11,12 @@ import os
 import re
 import sqlite3
 from contextlib import closing
+import urllib.error
 import urllib.parse
 import urllib.request
 
 from hub_v3 import NoRedirect, Offline
+from learner_state import offline
 import experience_triage as triage
 import native_review_protocol as proto
 
@@ -100,9 +102,9 @@ def read_aliases(h):
             return {}
         # A locked or unreadable alias table cannot show that a proposed alias is free, and an
         # alias read as absent would let a proposal rewrite its canonical skill unchecked.
-        raise Offline(f"skill alias table unavailable: {exc}") from exc
-    except sqlite3.Error as exc:
-        raise Offline(f"skill alias table unavailable: {exc}") from exc
+        raise Offline("skill alias table unavailable") from None
+    except sqlite3.Error:
+        raise Offline("skill alias table unavailable") from None
     return aliases
 
 def read_catalog(h, existing):
@@ -212,7 +214,11 @@ def run_tool_loop(completion_fn, projected, catalog_reader, max_iters=6):
             raise ValueError("unadvertised review tool")
         except (ValueError, TypeError, KeyError) as exc:
             # The model sees this rejection and may correct the attempt within the budget.
-            return {"ok": False, "error": str(exc)}
+            hints = ("read the existing skill before proposing a change",
+                     "route or reason outside policy", "create needs a name outside the catalog",
+                     "patch needs a skill already in the catalog")
+            hint = next((h for h in hints if exc.args == (h,)), "invalid review tool arguments")
+            return {"ok": False, "error": hint}
 
     evidence_text = json.dumps(projected, ensure_ascii=False)
     messages = [{"role": "system", "content": REVIEW_PROMPT},
@@ -240,9 +246,11 @@ def gateway_backend(client, tokens=2500):
         answer = client.call({"action": "review_complete", "snapshot": client.route["snapshot"],
                               "messages": proto.normalize_messages(messages), "tool_names": names,
                               "tokens": tokens})
+        if isinstance(answer, dict) and answer.get("unavailable"):
+            raise offline(answer.get("reason", "gateway_unavailable"))
         message = answer.get("message") if isinstance(answer, dict) else None
         if not isinstance(message, dict):
-            raise Offline("model gateway review reply invalid")
+            raise offline("review_contract")
         return proto.sdk_message(message, set(names))
     return complete
 
@@ -270,12 +278,18 @@ def http_backend(endpoint, model, api_key=None, timeout=90):
         try:
             with opener.open(request, timeout=timeout) as response:
                 payload = json.loads(response.read(600_000).decode("utf-8"))
-        except (OSError, ValueError) as exc:
-            raise Offline("review endpoint unavailable") from exc
+        except urllib.error.HTTPError:
+            raise offline("provider_rejected") from None
+        except OSError as exc:
+            if isinstance(getattr(exc, "reason", exc), TimeoutError):
+                raise offline("gateway_timeout") from None
+            raise offline("gateway_unavailable") from None
+        except ValueError:
+            raise offline("review_contract") from None
         choices = payload.get("choices") if isinstance(payload, dict) else None
-        message = choices[0].get("message") if isinstance(choices, list) and choices else None
+        message = choices[0].get("message") if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None
         if not isinstance(message, dict):
-            raise Offline("review endpoint reply invalid")
+            raise offline("review_contract")
         return proto.sdk_message(message, {tool["function"]["name"] for tool in tool_surface})
     return complete
 
@@ -301,8 +315,8 @@ def choose(h, projected, gateway_client=None, endpoint=None, model=None, max_ite
                 else http_backend(endpoint, model))
     try:
         verdict = run_tool_loop(complete, view, catalog, max_iters)
-    except (ValueError, TypeError, KeyError) as exc:
-        raise Offline("standalone review rejected: " + type(exc).__name__) from exc
+    except (ValueError, TypeError, KeyError):
+        raise offline("review_contract") from None
     if verdict is None:
-        raise Offline("standalone review supplied no proposal")
+        raise offline("no_proposal")
     return verdict

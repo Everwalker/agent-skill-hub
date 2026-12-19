@@ -24,6 +24,67 @@ class TrialBoundaries(unittest.TestCase):
         with self.assertRaises(ValueError):
             t.eligible(h,"learned-demo",dict(meta,maturity="trial"))
 
+    def test_pending_slots_and_missing_answer(self):
+        import auto_learn,json
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as d:
+            base=pathlib.Path(d).resolve()
+            h=auto_learn.registry()
+            h.ROOT=base/"repo"
+            catalog=h.ROOT/"catalog"
+            catalog.mkdir(parents=True)
+            home=base/"pilot"
+            home.mkdir(mode=0o700)
+            marker=home/".skillhub-trial-home.json"
+            marker.write_text('{"host":"codex","version":1}')
+            marker.chmod(0o600)
+            root=t.target(h,home,"codex")
+            ident=t.key(root,"codex")
+            name="learned-demo"
+            tag="skill-learned-demo-1.0.0"
+            slot=root/name/"SKILL.md"
+            slot.parent.mkdir(parents=True)
+            slot.write_text("specific native release")
+            digest=h.digest(h.collect_dir(slot.parent))
+            (root/(".hub-"+name+".json")).write_text(h.dump(dict(tag=tag,package_sha256=digest)))
+            (catalog/(name+".json")).write_text(h.dump(dict(package_sha256=digest)))
+            with t.ledger(h) as db:
+                db.execute("CREATE TABLE mac_host_runs(target,skill,tag,digest,basis,state,updated)")
+                for i in range(3):
+                    row=(ident,"peer"+str(i),"tag"+str(i),digest)
+                    db.execute("INSERT INTO native_trials VALUES(?,?,?,?,'installed','verified',1)",row)
+                    db.execute("INSERT INTO mac_host_runs VALUES(?,?,?,?,'test','verified',1)",row)
+            with patch.object(t,"eligible",return_value=tag),patch.object(h,"sync",return_value="unchanged"):
+                with t.ledger(h) as db:
+                    db.execute("UPDATE native_trials SET outcome=NULL")
+                self.assertEqual(t.stage(h,home,"codex",per_host=True,now=2),[])
+                with t.ledger(h) as db:
+                    db.execute("UPDATE native_trials SET outcome='verified'")
+                self.assertEqual(t.stage(h,home,"codex",per_host=True)[0]["status"],"unchanged")
+            (base/"result.json").write_text('{"rows":3}')
+            contract=dict(skill=name,tag=tag,package_sha256=digest,trace="trace",expected={"rows":3},
+                          checks=[dict(kind="json",file="result.json",expected={"rows":3})])
+            (base/"contract").write_text(json.dumps(contract))
+            def run(*answers):
+                events=[dict(type="thread.started")]
+                for cmd,out in (("cat "+str(slot),slot.read_text()),("wc -l audit.csv","3")):
+                    events.append(dict(type="item.completed",item=dict(type="command_execution",
+                        command=cmd,exit_code=0,aggregated_output=out)))
+                events.extend(dict(type="item.completed",item=dict(type="agent_message",text=a)) for a in answers)
+                events.append(dict(type="turn.completed"))
+                (base/"trace").write_text("\n".join(map(json.dumps,events)))
+                return t.outcome(h,home,"codex",name,tag,base,"contract")
+            with patch.object(t,"withdraw") as archive:
+                with self.assertRaisesRegex(ValueError,"complete"):
+                    run()
+                with self.assertRaisesRegex(ValueError,"complete"):
+                    run('{"rows":3}',"   ")
+                archive.assert_not_called()
+                with t.ledger(h) as db:
+                    self.assertEqual(db.execute("SELECT status,outcome FROM native_trials WHERE skill=?",(name,)).fetchone(),("installed",None))
+                self.assertEqual(run('{"rows":3}','{"rows":4}')["status"],"withdrawn")
+                archive.assert_called_once()
+
 class OwnedTrial(unittest.TestCase):
     def setUp(self):
         import auto_learn

@@ -338,12 +338,39 @@ def lock(root, name):
     finally:
         ld.rmdir()
 
+def check_distribution(manifest,tag):
+    """Check the resolved tag, including recovered publication intents and manual pins."""
+    if manifest.get("scope")!="private":
+        return
+    state=ROOT/".skillhub-state"
+    managed=os.path.lexists(state/"mac.lock")
+    if (manifest.get("isolated_trial") or managed) and manifest.get("maturity") in ("auto-draft","trial"):
+        raise ValueError("private candidates are not globally installable; use a scoped task lookup")
+    if not managed or not manifest.get("isolated_trial"):
+        return
+    import sqlite3
+    from contextlib import closing
+    path=state/"queue.sqlite3"
+    check(not state.is_symlink() and not path.is_symlink() and path.is_file(),
+          "missing Mac release ledger")
+    try:
+        with closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=2)) as db:
+            approved=db.execute("""SELECT 1 FROM mac_verified m WHERE skill=? AND tag=? AND digest=?
+                AND NOT EXISTS (SELECT 1 FROM native_trials t WHERE t.skill=m.skill
+                    AND t.tag=m.trial_tag AND t.outcome='failed')""",
+                (manifest["name"],tag,manifest["package_sha256"])).fetchone()
+    except sqlite3.Error:
+        raise ValueError("Mac release ledger unavailable") from None
+    check(manifest.get("maturity")=="verified" and approved,"unconfirmed or suspended Mac release")
+
 def sync(args):
     manifest, files, _ = snapshot(args.tag, args.name)
     name = args.name
     if args.hermes_home is not None:
         check(args.agent == "hermes", "--hermes-home requires --agent hermes")
     trial_home=getattr(args,"trial_home",None)
+    if trial_home is None:
+        check_distribution(manifest,args.tag)
     if trial_home is not None:
         from trial_rollout import target
         check(args.project is None and args.hermes_home is None and manifest.get("scope")=="private"
@@ -463,6 +490,9 @@ def remote_matches(uri, files):
 
 def publish(args):
     m, files, _ = snapshot(args.tag, args.name)
+    check_distribution(m,args.tag)
+    check(not (m.get("isolated_trial") and m.get("maturity")!="verified"),
+          "isolated trials are not publishable")
     check(m["scope"] != "project", "project-only release cannot be published to OpenViking")
     # Remote v1 deliberately omits package replacement. An explicit controlled next-version
     # migration is needed until the deployed API supports safe compare-and-replace.
@@ -533,6 +563,12 @@ def main():
     hub_v3.register(sub, sys.modules[__name__])
     import skill_governance
     skill_governance.register(sub, sys.modules[__name__])
+    if sys.argv[1:2] and sys.argv[1].startswith("task-"):
+        import task_assist
+        task_assist.register(sub,sys.modules[__name__])
+    if sys.argv[1:2]==["host-check"]:
+        import host_policy
+        host_policy.register(sub,sys.modules[__name__])
     if sys.argv[1:2] and sys.argv[1].startswith("ov-"):
         import ov_hub
         ov_hub.register(sub, sys.modules[__name__])
@@ -578,6 +614,12 @@ def main():
         value["warnings"].extend(result("pipeline").get("alerts",[]))
         if result("queue").get("counts",{}).get("dead-letter"):
             value["warnings"].append("dead_letter")
+        if result("queue").get("counts",{}).get("retry"):
+            value["warnings"].append("retry_pending")
+        if result("native").get("blocked_hosts"):
+            value["warnings"].append("native_host_unavailable")
+        if result("publication").get("suspended_versions"):
+            value["warnings"].append("suspended_release_check_remote_and_caches")
         if result("native").get("exhausted"):
             value["warnings"].append("native_attempts_exhausted")
         if result("learning").get("issues",{}).get("budget_deferred"):

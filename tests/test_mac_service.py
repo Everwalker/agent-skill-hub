@@ -74,6 +74,31 @@ class MacCycle(unittest.TestCase):
             ov_roles.authorize_write(name,body)
             with self.assertRaises(ValueError):
                 ov_roles.authorize_write(name,dict(body,data=body["data"]+"other"))
+        (q.state(self.h)/"mac.lock").touch()
+        meta=self.h.snapshot(tag,name)[0]
+        self.h.check_distribution(meta,tag)
+        from types import SimpleNamespace
+        from pathlib import Path
+        home=self.h.ROOT.parent/"client-home"
+        options=SimpleNamespace(sync_native=["codex","antigravity"],sync_hermes_home=None)
+        with patch.object(Path,"home",return_value=home):
+            for agent in options.sync_native:
+                self.h.sync(SimpleNamespace(tag=tag,name=name,project=None,agent=agent,
+                                           hermes_home=None,replace=False,apply=True))
+        custom=home/self.h.TARGETS["antigravity"]/name/"SKILL.md"
+        custom.write_text("owner edit")
+        with trial.ledger(self.h) as c:
+            c.execute("UPDATE native_trials SET outcome='failed' WHERE skill=?",(name,))
+        with self.assertRaisesRegex(ValueError,"suspended"):
+            self.h.check_distribution(meta,tag)
+        with patch.object(learn,"registry",return_value=self.h),self.assertRaises(ValueError):
+            ov_roles.authorize_write(name,body)
+        with patch.object(Path,"home",return_value=home):
+            first=service.distribute(self.h,options,None)
+            repeat=service.distribute(self.h,options,None)
+        self.assertEqual((first["archived"],first["archive_conflicts"],repeat["archived"]),(1,1,0))
+        self.assertFalse((home/self.h.TARGETS["codex"]/name).exists())
+        self.assertEqual(custom.read_text(),"owner edit")
 
     def test_role_boundaries(self):
         api=Mock()

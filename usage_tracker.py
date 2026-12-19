@@ -897,7 +897,7 @@ def _bump(version):
     major,minor,patch=(int(part) for part in version.split("."))
     return f"{major}.{minor}.{patch + 1}"
 
-def apply_promotions(h,candidates,apply=False,now=None):
+def apply_promotions(h,candidates,apply=False,now=None,*,targets=None):
     """Raise an observed skill to verified as a new patch release of its package.
 
     A release tag must always point at the exact catalog metadata and package bytes it
@@ -934,7 +934,15 @@ def apply_promotions(h,candidates,apply=False,now=None):
             continue
         if meta.get("isolated_trial") is True:
             import trial_rollout
-            if not trial_rollout.verified_current(h,meta):
+            if (q.state(h)/"mac.lock").exists():
+                if not targets or len(targets)!=len(HOSTS) or {x[1] for x in targets}!=set(HOSTS):
+                    planned.append({"skill":name,"status":"Mac promotion requires all targets","total_loads":total})
+                    continue
+                with q.db(h) as c:
+                    tag=f"skill-{name}-{meta['version']}"
+                    q.must(c.execute("SELECT 1 FROM mac_checks WHERE tag=? AND digest=? AND passed=1",
+                                     (tag,meta["package_sha256"])).fetchone(),"missing independent comparison")
+            if not trial_rollout.verified_current(h,meta,targets):
                 planned.append({"skill":name,"status":"no verified outcome for this trial version","total_loads":total})
                 continue
         elif total<1:

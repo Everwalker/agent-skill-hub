@@ -1,6 +1,7 @@
 """Durable metadata discovery and retry scheduling for the private learner."""
 import hashlib
 import time
+from itertools import zip_longest
 from contextlib import contextmanager
 
 import hub_v3 as q
@@ -8,6 +9,25 @@ import hub_v3 as q
 PAGE=100
 TRANSIENT_LIMIT=8
 FORMAT_LIMIT=3
+PROBE_THRESHOLD=12  # 60 * 2**11 reaches the daily cap.
+FORMAT_REASONS=("review_contract","no_proposal")
+INFERENCE_REASONS=("inference_unavailable","gateway_timeout","gateway_unavailable",
+                   "route_changed","provider_rejected")
+
+def _reason(reason):
+    if isinstance(reason,str) and reason in FORMAT_REASONS+INFERENCE_REASONS:
+        return reason
+    return "inference_unavailable"
+
+def offline_reason(exc):
+    if isinstance(exc,TimeoutError) or isinstance(exc.__cause__,TimeoutError):
+        return "gateway_timeout"
+    return _reason(getattr(exc,"reason",None))
+
+def offline(reason):
+    exc=q.Offline(_reason(reason))
+    exc.reason=exc.args[0]
+    return exc
 
 def key(uri,stamp,source=""):
     payload=(source+"\0"+uri) if source else uri
@@ -57,8 +77,13 @@ def discover(h,stream,page,since,only=None,budget=8,source=""):
                                      VALUES (?,?,?,?)""",(event_id,uri,stamp,source))
                     staged+=cur.rowcount
                     # Only the exact source revision reappearing may reopen a missing job.
-                    c.execute("""UPDATE auto_jobs SET status='discovered',retry_at=0,error_code=''
-                              WHERE id=? AND status='source_missing' AND attempts<8""",(event_id,))
+                    reopened=c.execute("""UPDATE auto_jobs SET status='discovered',retry_at=0,error_code=''
+                              WHERE id=? AND status='source_missing' AND COALESCE(
+                                (SELECT n FROM retry_counts WHERE job=? AND reason='rediscovery'),0)<?""",
+                              (event_id,event_id,TRANSIENT_LIMIT-1))
+                    if reopened.rowcount:
+                        c.execute("""INSERT INTO retry_counts VALUES (?,'rediscovery',1)
+                                     ON CONFLICT(job,reason) DO UPDATE SET n=n+1""",(event_id,))
                     touched.add(uri)
                     latest[uri]=max(stamp,latest.get(uri,stamp))
             # Only this listing confirms a revision, even if it was already queued.
@@ -85,10 +110,19 @@ def discover(h,stream,page,since,only=None,budget=8,source=""):
 def due(h,since,only=None,now=None,limit=3,source=""):
     now=time.time() if now is None else now
     with store(h) as c:
-        return c.execute("""SELECT id,uri,stamp FROM auto_jobs
-            WHERE status IN ('discovered','retry') AND retry_at<=? AND (stamp>=? OR seeded=1)
-              AND source=? AND (? IS NULL OR uri=?)
-            ORDER BY (status='retry') DESC,retry_at,stamp,id LIMIT ?""",(now,since,source,only,only,limit)).fetchall()
+        def batch(status):
+            return c.execute("""SELECT id,uri,stamp,error_code FROM auto_jobs
+                WHERE status=? AND retry_at<=? AND (stamp>=? OR seeded=1)
+                  AND source=? AND (? IS NULL OR uri=?)
+                ORDER BY retry_at,stamp,id LIMIT ?""",(status,now,since,source,only,only,limit)).fetchall()
+        fresh,retries=batch("discovered"),batch("retry")
+    # A failed inference may end the worker cycle. Offer fresh work before that probe.
+    first,second=retries,fresh
+    if retries and retries[0][3] in INFERENCE_REASONS:
+        first,second=fresh,retries
+    rows=[row[:3] for pair in zip_longest(first,second) for row in pair if row is not None]
+    return rows[:limit] if limit>=0 else rows
+
 
 def previous_content(h,event_id,digest):
     with store(h) as c:
@@ -119,14 +153,27 @@ def retry(h,event_id,error_code,limit=TRANSIENT_LIMIT,now=None):
             return
         if row[0]==0:
             c.execute("DELETE FROM retry_counts WHERE job=?",(event_id,))
-        elif row[1]:
+        elif row[1] and not c.execute("SELECT 1 FROM retry_counts WHERE job=?",(event_id,)).fetchone():
             c.execute("INSERT OR IGNORE INTO retry_counts VALUES (?,?,?)",(event_id,row[1],row[0]))
-        c.execute("""INSERT INTO retry_counts VALUES (?,?,1) ON CONFLICT(job,reason)
-                     DO UPDATE SET n=n+1""",(event_id,error_code))
-        count=c.execute("SELECT n FROM retry_counts WHERE job=? AND reason=?",(event_id,error_code)).fetchone()[0]
+        # Changing transport or contract subtypes must not restart the budget.
+        reasons=(INFERENCE_REASONS if error_code in INFERENCE_REASONS else
+                 FORMAT_REASONS if error_code in FORMAT_REASONS else (error_code,))
+        count=sum(n for reason,n in c.execute("SELECT reason,n FROM retry_counts WHERE job=?",(event_id,))
+                  if reason in reasons)
+        probe=error_code in INFERENCE_REASONS and count>=PROBE_THRESHOLD
+        if not probe:
+            c.execute("""INSERT INTO retry_counts VALUES (?,?,1) ON CONFLICT(job,reason)
+                         DO UPDATE SET n=n+1""",(event_id,error_code))
+            count+=1
+        delay=min(3600,60*2**min(count-1,6))
+        if error_code in INFERENCE_REASONS:
+            limit=None
+            delay=min(86400,60*2**min(count-1,PROBE_THRESHOLD-1))
+        elif error_code in FORMAT_REASONS:
+            limit=min(limit or FORMAT_LIMIT,FORMAT_LIMIT)
         status="dead-letter" if limit is not None and count>=limit else "retry"
         c.execute("UPDATE auto_jobs SET attempts=?,status=?,retry_at=?,error_code=? WHERE id=?",
-                  (row[0]+1,status,now+min(3600,60*2**min(count-1,6)),error_code,event_id))
+                  (row[0]+int(not probe),status,now+delay,error_code,event_id))
         return status
 
 def summary(h):

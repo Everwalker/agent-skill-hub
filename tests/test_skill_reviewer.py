@@ -17,6 +17,7 @@ from unittest.mock import patch
 
 import hub_v3
 from hub_v3 import Offline
+from learner_state import offline_reason
 import model_gateway as gateway
 from model_gateway import GatewayFollow
 import native_review_protocol as proto
@@ -362,6 +363,17 @@ class GatewayBackendTest(unittest.TestCase):
         self.assertEqual(len(turns), 2)
         self.assertEqual(turns[1]["messages"][-1]["role"], "tool")
         self.assertIn("learned-audit-coverage", turns[1]["messages"][-1]["content"])
+
+    def test_review_failure_codes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for answer, reason in (({"message": {"role": "assistant", "content": "stop"}}, "no_proposal"),
+                                   ({"message": "private"}, "review_contract"),
+                                   ({"unavailable": True}, "gateway_unavailable")):
+                client = SimpleNamespace(route={"snapshot": "stable"}, call=lambda body: answer)
+                with self.assertRaises(Offline) as caught:
+                    reviewer.choose(HubStub(Path(folder)), PROJECTED, gateway_client=client)
+                self.assertEqual(offline_reason(caught.exception), reason)
+                self.assertNotIn("private", str(caught.exception))
 
     def test_offline_reply_does_not_fall_back(self):
         client = SimpleNamespace(model="fixture-planner", route={"snapshot": "stable"},

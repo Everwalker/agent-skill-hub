@@ -93,6 +93,8 @@ class Projection:
     route:str=""
     reason:str=""
     sanitized:bool=False
+    source_conflict:bool=False
+    structured_conflict:bool=False
 
 def project(raw,scrub_check):
     if HARD.search(raw):
@@ -104,8 +106,12 @@ def project(raw,scrub_check):
     # declares its own sections, so the same redaction is enough to learn from it.
     if path_only and not STRUCTURED.search(raw):
         return Projection((),"sanitize_pending","unstructured_private_context",True)
+    # Keep only a local veto bit for evidence omitted by filtering or size limits.
+    originals=raw.splitlines()
+    source_conflict=any(conflicts(line.strip()) for line in originals)
+    structured_conflict=source_conflict and any(conflicts(line.strip(),structured=True) for line in originals)
     output=[]
-    for original in raw.splitlines()[:240]:
+    for original in originals[:240]:
         if PRIVATE_LINE.search(original) or MUTATING.search(original):
             continue
         # Fence markers and inline code spans stay so a verified command remains legible, while
@@ -129,7 +135,8 @@ def project(raw,scrub_check):
         if length>14000:break
         selected.append(item)
     if len(selected)<2:return Projection((),"project_only","too_little_read_only_evidence",True)
-    return Projection(tuple(selected),sanitized=(path_only or out!=raw))
+    return Projection(tuple(selected),sanitized=(path_only or out!=raw),
+                      source_conflict=source_conflict,structured_conflict=structured_conflict)
 
 def has_observation(line):
     if NEGATIVE.search(line) or HYPOTHETICAL.search(line) or not MARKER.search(line):
@@ -143,6 +150,32 @@ def hypothetical(line):
     # hypothetical wording rather than counting as an outcome.
     return not has_observation(line) and bool(NEGATIVE.search(line) or HYPOTHETICAL.search(line)
                                              or MARKER_PREFIX.match(line))
+
+# Only explicit, standalone exclusions can separate an unrun check from the
+# observation. Never excuse an actual failure, unknown result or mixed line.
+OTHER_UNRUN=re.compile(
+    r"(?:other|separate|out[- ]of[- ]scope) (?:scope|platform|environment|checks?|tests?)"
+    r"\s*[:：]?\s*(?:not (?:run|tested|verified)|untested|unverified)|"
+    r"(?:其他|其它|另一|范围外)(?:范围|平台|环境|检查|测试)?\s*[:：]?\s*(?:尚未|未)(?:运行|执行|测试|验证)",
+    re.I)
+
+SCOPE_HINT=re.compile(r"^(?:Description|Applies when|Does not apply) \(not evidence\): ")
+
+def conflicts(line,*,structured=False):
+    line=SCOPE_HINT.sub("",line)
+    if has_observation(line) or OTHER_UNRUN.fullmatch(line.rstrip(".。")):
+        return False
+    # Remove the metric or zero count only, never a trailing failure clause.
+    line=re.sub(r"(?i)\b(?:relative error|0\s+(?:errors?|failures?|failed))\b","",line)
+    if re.search(r"不通过|未通过|超时|未(?:运行|执行|测试)|跳过|失败|错误|未知|不确定|"
+                 r"\b(?:failed|failures?|errors?|unknown|inconclusive|timed? out|timeout|incomplete|"
+                 r"not (?:run|executed|tested|verified|passed)|did not (?:run|pass)|unexecuted|untested|skipped|blocked)\b",line,re.I):
+        return True
+    # Structured accounts can include hypotheses alongside recorded actions.
+    if structured:
+        return False
+    line=re.sub(r"(?i)\bdo not rely on\b","",line)
+    return bool(MARKER.search(line) or CONFLICT.search(line) or hypothetical(line))
 
 def validate_verdict(verdict,evidence_count):
     if not isinstance(verdict,dict) or set(verdict)!={"route","reason","evidence_lines","procedure"}:
@@ -181,17 +214,18 @@ def choose(curator,projection,catalog,owner_guidance=None):
     if route=="candidate":
         if procedure is None:
             raise ValueError("missing candidate procedure")
-        quoted=[projection.lines[n-1] for n in selected]
+        quoted=[projection.lines[n-1] for n in selected if not SCOPE_HINT.match(projection.lines[n-1])]
         if reason=="verified_observations":
-            positives=[has_observation(line) for line in quoted]
-            observed=any(positives) and not any(
-                not ok and (MARKER.search(line) or CONFLICT.search(line) or hypothetical(line))
-                for line,ok in zip(quoted,positives))
+            observed=(any(map(has_observation,quoted))
+                      and not projection.source_conflict
+                      and not any(map(conflicts,projection.lines)))
         else:
             # A section heading names a part of the document, it does not record work. A cited
             # structured line must state something an agent actually did, at real length.
-            observed=any(not hypothetical(line) and not line.lstrip().startswith("#")
+            observed=any(not hypothetical(line) and not CONFLICT.search(line) and not line.lstrip().startswith("#")
                          and len(line.strip())>=12 for line in quoted)
+            if projection.structured_conflict or any(conflicts(line,structured=True) for line in projection.lines):
+                observed=False
         if not observed:
             route,reason="needs_evidence","no_observed_outcome"
     return route,reason,procedure

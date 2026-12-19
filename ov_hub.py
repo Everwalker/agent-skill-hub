@@ -207,6 +207,8 @@ def curator_model(endpoint, model, timeout=45):
 def package(h, tag, name, root):
     """Every text file of a tagged release, keyed by path: SKILL.md plus references/*.md."""
     meta, files, _ = h.snapshot(tag, name)
+    hub.must(not (meta.get("scope")=="private" and meta.get("isolated_trial")
+                  and meta.get("maturity")!="verified"), "isolated trials are not publishable")
     hub.must(meta["scope"] in ("private","shared") and
              root == (h.SHARED if meta["scope"]=="shared" else h.PRIVATE),
              "release scope does not match the OpenViking root")
@@ -295,6 +297,8 @@ def private_publish(h,a,api,base,uri,distribute):
               state["verified"] or getattr(a,"expect_previous",None))
     a=argparse.Namespace(**dict(vars(a),tag=intent["tag"] if intent else a.tag,expect_previous=previous))
     expect=package(h,a.tag,a.name,h.PRIVATE)
+    if os.path.lexists(base/"mac.lock"):
+        h.check_distribution(h.snapshot(a.tag,a.name)[0],a.tag)
 
     def save(**updates):
         changed=dict(state,**updates)

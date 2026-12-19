@@ -116,6 +116,70 @@ class NativeTest(unittest.TestCase):
             self.assertTrue(marker.exists())
             self.assertFalse(lease.exists())
 
+    def test_launch_budget_boundary(self):
+        home = self.prepare("antigravity")
+        hooks = home/".agents/hooks.json"
+        hooks.write_text("keep")
+        calls = []
+        def launch():
+            return native.run(self.h, home, home.name, "demo", "v1", "Compute",
+                              '{"n": 2}\n', {"answer":4}, before_launch=lambda: calls.append("budget"))
+        with patch.object(native, "_invoke", side_effect=TimeoutError) as invoke:
+            with self.assertRaises(ValueError):
+                launch()
+            self.assertEqual(calls, [])
+            hooks.unlink()
+            with self.assertRaises(TimeoutError):
+                launch()
+            invoke.assert_called_once()
+            self.assertEqual(calls, ["budget"])
+
+    def test_legacy_single_host_waits_for_mac_receipt(self):
+        home = self.prepare("codex")
+        self.invoke(home)
+        args = self.h, home, home.name
+        meta = dict(name="demo", version="2", maturity="verified", package_sha256="new")
+        catalog = self.h.ROOT/"catalog"
+        catalog.mkdir()
+        (catalog/"demo.json").write_text(json.dumps(meta))
+        (trial.q.state(self.h)/"mac.lock").touch()
+        with patch.object(self.h, "snapshot", return_value=(meta, {}, None)):
+            self.assertEqual(trial.reconcile(*args), [])
+            with trial.ledger(self.h) as db:
+                db.execute("CREATE TABLE mac_verified(skill,tag,trial_tag,digest,verified)")
+                db.execute("INSERT INTO mac_verified VALUES ('demo','skill-demo-2','v1','new',1)")
+            self.assertEqual(trial.reconcile(*args)[0]["status"], "promoted")
+
+    def test_host_expiry_preserves_manual_changes(self):
+        home = self.prepare("codex")
+        args = self.h, home, home.name
+        skill = trial.target(*args)/"demo/SKILL.md"
+        skill.write_text("manual edit")
+        rows = trial.reconcile(*args, now=11, ttl_seconds=10, per_host=True)
+        self.assertIn("blocked", rows[0]["status"])
+        self.assertEqual(skill.read_text(), "manual edit")
+
+    def test_partial_expiry_releases_legacy_slots(self):
+        homes = [self.prepare(host) for host in trial.HOSTS]
+        for home in homes[:2]:
+            self.invoke(home)
+        for home in reversed(homes):
+            rows = trial.reconcile(self.h, home, home.name, now=11, ttl_seconds=10)
+            self.assertEqual([r["status"] for r in rows], ["expired"])
+
+    def test_host_failure_preserves_verified_and_expires_unknown(self):
+        good, bad, unknown = [self.prepare(host) for host in trial.HOSTS]
+        self.invoke(good)
+        result = native.run(self.h, bad, bad.name, "demo", "v1", "Compute", '{"n": 2}\n', {"answer":5})
+        self.assertEqual(result["status"], "withdrawn")
+        self.assertEqual(trial.stage(self.h, good, good.name, per_host=True), [])
+        self.assertTrue((trial.target(self.h,good,good.name)/"demo/SKILL.md").exists())
+        rows = trial.reconcile(self.h, unknown, unknown.name, now=11, ttl_seconds=10, per_host=True)
+        self.assertEqual(rows[0]["status"], "expired")
+        with trial.ledger(self.h) as db:
+            self.assertEqual(db.execute("SELECT status FROM native_trials WHERE outcome='verified'").fetchone()[0],
+                             "installed")
+
     def test_three_native_receipts(self):
         for host in trial.HOSTS:
             with self.subTest(host=host):

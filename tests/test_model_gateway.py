@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from hub_v3 import Offline
+from learner_state import offline_reason
 from model_gateway import GatewayFollow, Handler, operation, policy_at, reviewed, serve
 
 
@@ -28,6 +29,20 @@ class ModelGateway(unittest.TestCase):
     def perform(self, request):
         return operation("one-account", self.allowed, request, self.resolver, self.complete)
 
+    def test_timeout_and_sanitized_legacy_failure(self):
+        with patch("model_gateway.socket.socket"), patch("model_gateway.read_message") as read:
+            read.return_value = {"model": "fixture", "snapshot": "a"}
+            client = GatewayFollow("/tmp/unused.sock")
+            for response, reason in ((TimeoutError("private"), "gateway_timeout"),
+                                     ({"unavailable": True}, "gateway_unavailable"),
+                                     ({"unavailable": True, "reason": "private"}, "inference_unavailable")):
+                read.side_effect = [response]
+                with self.assertRaises(Offline) as caught:
+                    client.factory(None, None, 2, "system", 32)({})
+                self.assertEqual(read.call_args.args[1], 2)
+                self.assertEqual(offline_reason(caught.exception), reason)
+                self.assertNotIn("private", str(caught.exception))
+
     def test_worker_has_scoped_contract_and_inherits_new_model_next_cycle(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as folder:
             path = os.path.join(folder, "local.sock")
@@ -41,8 +56,9 @@ class ModelGateway(unittest.TestCase):
                     self.assertEqual(old.factory(None, None, 30, "system", 32)({}), {"ok": True})
                     self.active.model = "second"
                     self.snapshot = "revision-b"
-                    with self.assertRaises(Offline):
+                    with self.assertRaises(Offline) as changed:
                         old.factory(None, None, 30, "system", 32)({})
+                    self.assertEqual(offline_reason(changed.exception), "route_changed")
                     new = GatewayFollow(path)
                     self.assertEqual(new.model, "second")
                     self.assertEqual(new.factory(None, None, 30, "system", 32)({}), {"ok": True})

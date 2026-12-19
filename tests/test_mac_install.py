@@ -1,5 +1,6 @@
 import json
 import os
+import runpy
 import shlex
 from pathlib import Path
 import subprocess
@@ -38,6 +39,40 @@ class MacInstallTest(unittest.TestCase):
             'print(json.dumps([__file__, sys.argv[1:], os.environ["SKILLHUB_HANDSFREE"], '
             'os.environ["SKILLHUB_CAPTURE_ROOTS"]]))\n')
         self.roots = ["/tmp/a b", "/tmp/c'd"]
+
+    def test_release_adapters(self):
+        for tag in ("v1.2.0", "v1.3.0"):
+            with self.subTest(tag=tag):
+                blob = subprocess.run(["git", "show", tag + ":daily.py"],
+                                      cwd=Path(install.__file__).resolve().parents[1],
+                                      capture_output=True)
+                if blob.returncode:
+                    self.skipTest("release tags unavailable")
+                target = self.base / tag
+                target.mkdir()
+                entry = target / "daily.py"
+                entry.write_bytes(blob.stdout)
+                result = install.stage_daily(self.source, target, [])
+                backup = Path(result["backup"])
+                self.assertEqual(backup.read_bytes(), blob.stdout)
+                self.assertEqual(result["original_sha256"], install._digest(blob.stdout))
+                install.stage_daily(self.source, target, self.roots)
+                backup.write_bytes(self.original)
+                with self.assertRaises(ValueError):
+                    install.stage_daily(self.source, target, [])
+
+    def test_installer_wrapper(self):
+        runtime = self.base.resolve() / "OpenViking/registry/daily.py"
+        runtime.parent.mkdir(parents=True)
+        runtime.write_bytes(self.source.read_bytes())
+        wrapper = install._wrapper(str(runtime), self.roots)
+        self.entry.write_bytes(wrapper + b"# manual")
+        with self.assertRaises(ValueError):
+            install.stage_daily(runtime, self.target, [])
+        self.entry.write_bytes(wrapper)
+        result = install.stage_daily(runtime, self.target, [])
+        self.assertEqual(Path(result["backup"]).read_bytes(), wrapper)
+        self.assertTrue(install.stage_daily(runtime, self.target, self.roots)["changed"])
 
     def test_launch_and_reconfigure(self):
         result = install.stage_daily(self.source.parent, self.target, self.roots)
@@ -130,8 +165,70 @@ class InstallerAntigravityLayoutTest(unittest.TestCase):
     def run_installer(self, home, apply):
         script = Path(install.__file__).resolve().parents[1] / "tooling" / "install_macos_daily.py"
         return subprocess.run([sys.executable, str(script), *(["--apply"] if apply else [])],
-                              env={"HOME": str(home), "PATH": os.environ.get("PATH", "")},
+                              env={"PYTHONDONTWRITEBYTECODE":"1", "HOME": str(home), "PATH": os.environ.get("PATH", "")},
                               capture_output=True, text=True)
+
+    def test_failed_install_can_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            config = home / ".codex/config.toml"
+            config.parent.mkdir()
+            config.write_bytes(b"# original\r\n")
+            blocker = home / ".gemini"
+            blocker.write_text("keep")
+            self.assertNotEqual(self.run_installer(home, True).returncode, 0)
+            self.assertEqual(blocker.read_text(), "keep")
+            blocker.unlink()
+            result = self.run_installer(home, True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            backup = home / "Library/Application Support/AgentSkillHub/daily-preinstall-config"
+            self.assertEqual((backup / "0-config.toml").read_bytes(), b"# original\r\n")
+
+    def test_backup_edit_and_post_replace_interrupt(self):
+        for edit in (True, False):
+            with self.subTest(edit=edit), tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp).resolve()
+                config = home / ".codex/config.toml"
+                config.parent.mkdir()
+                config.write_text("# original")
+                saved = home / "Library/Application Support/AgentSkillHub/daily-preinstall-config/0-config.toml"
+                script = Path(install.__file__).with_name("install_macos_daily.py")
+                replace = os.replace
+                def interrupt(src, dst):
+                    replace(src, dst)
+                    if edit and dst == saved:
+                        config.write_text("# manual")
+                    if not edit and dst == config and "skillhub_local" in config.read_text():
+                        raise KeyboardInterrupt
+                with patch.object(Path, "home", return_value=home), patch.object(
+                        sys, "argv", [str(script), "--apply"]), patch.object(
+                        os, "replace", side_effect=interrupt), self.assertRaises(
+                            RuntimeError if edit else KeyboardInterrupt):
+                    runpy.run_path(str(script))
+                self.assertEqual(config.read_text(), "# manual" if edit else "# original")
+                if edit:
+                    self.assertEqual(saved.read_text(), "# original")
+
+    def test_rollback_keeps_concurrent_edit_and_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            config = home / ".codex/config.toml"
+            config.parent.mkdir()
+            config.write_text("# original")
+            script = Path(install.__file__).with_name("install_macos_daily.py")
+            replace = os.replace
+            def interrupt(src, dst):
+                if dst == config.with_name("hooks.json"):
+                    config.write_text("# manual")
+                    raise OSError("interrupted")
+                replace(src, dst)
+            with patch.object(Path, "home", return_value=home), patch.object(
+                    sys, "argv", [str(script), "--apply"]), patch.object(
+                    os, "replace", side_effect=interrupt), self.assertRaisesRegex(OSError, "interrupted"):
+                runpy.run_path(str(script))
+            self.assertEqual(config.read_text(), "# manual")
+            backup = home / "Library/Application Support/AgentSkillHub/daily-preinstall-config"
+            self.assertEqual((backup / "0-config.toml").read_text(), "# original")
 
     def test_new_install_writes_named_group(self):
         with tempfile.TemporaryDirectory() as tmp:

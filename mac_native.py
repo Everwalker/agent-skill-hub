@@ -61,12 +61,20 @@ def hermes_window(home,timeout=50):
         wait_for(False)
 
 
+class NotStarted(OSError):
+    """The OS did not start the child, so an execution reservation is refundable."""
+
+
 def _invoke(argv, cwd, env):
     deadline = time.monotonic() + _TIMEOUT
     data = bytearray()
-    with selectors.DefaultSelector() as events, subprocess.Popen(
+    try:
+        process=subprocess.Popen(
             argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, start_new_session=True, umask=0o077) as child:
+            stderr=subprocess.DEVNULL, start_new_session=True, umask=0o077)
+    except OSError as exc:
+        raise NotStarted("native executable unavailable") from exc
+    with process as child, selectors.DefaultSelector() as events:
         try:
             events.register(child.stdout, selectors.EVENT_READ)
             while True:
@@ -95,7 +103,7 @@ def _create(stack, path, data, mode=0o600):
 
 
 def run(h, home: Path, host: str, name: str, tag: str, prompt: str,
-        input_text: str, expected: dict):
+        input_text: str, expected: dict, *, before_launch=None):
     root = trial.target(h, home, host)
     name = h.skill_name(name)
     raw = input_text.encode("utf-8")
@@ -162,7 +170,13 @@ def run(h, home: Path, host: str, name: str, tag: str, prompt: str,
             stack.callback(result.unlink, missing_ok=True)
             argv = [client, "--output-format", "stream-json", "--sandbox", "--print",
                     prompt + "\nAlso write the identical JSON to result.json using write_file. Use read_file for every read."]
-        output = _invoke(argv, work, env)
+        undo=before_launch() if before_launch is not None else None
+        try:
+            output = _invoke(argv, work, env)
+        except NotStarted:
+            if undo is not None:
+                undo()
+            raise
         if host == "antigravity":
             first=next((line for line in output.splitlines() if line.strip()),b"{}")
             session=json.loads(first).get("conversation_id")

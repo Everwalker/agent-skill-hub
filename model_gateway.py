@@ -16,6 +16,8 @@ import time
 import urllib.parse
 
 from hub_v3 import Offline
+from learner_state import offline, offline_reason
+import urllib.error
 
 LIMIT = 262144
 TIMEOUT = 110
@@ -114,6 +116,14 @@ def encode_message(value):
     return data
 
 
+class RouteChanged(ValueError):
+    pass
+
+
+class ProviderRejected(ValueError):
+    pass
+
+
 def operation(account, allowed, request, resolver=None, completion=None, tool_completion=None):
     if request == {"action": "resolve"}:
         action = "resolve"
@@ -136,20 +146,23 @@ def operation(account, allowed, request, resolver=None, completion=None, tool_co
     else:
         cfg, snapshot = resolver(account)
     if (cfg.provider, cfg.api_base) not in allowed:
-        raise ValueError("active provider is outside the gateway policy")
+        raise ProviderRejected("active provider is outside the gateway policy")
     if not isinstance(cfg.model, str) or not cfg.model:
         raise ValueError("active model unavailable")
     if action == "resolve":
         return {"model": cfg.model, "snapshot": snapshot}
     if request["snapshot"] != snapshot:
-        raise ValueError("OpenViking VLM changed")
+        raise RouteChanged("OpenViking VLM changed")
     if action=="review_complete":
         from native_review_protocol import validate_request
         args=validate_request(request,snapshot)
         if tool_completion is None:
             from ov_vlm_bridge import complete_review
             tool_completion=complete_review
-        return {"message":tool_completion(cfg,args)}
+        try:
+            return {"message":tool_completion(cfg,args)}
+        except (json.JSONDecodeError,KeyError,IndexError):
+            raise offline("review_contract") from None
     if completion is None:
         from ov_vlm_bridge import complete
         completion = complete
@@ -163,8 +176,15 @@ class Handler(BaseRequestHandler):
             with redirect_stdout(sys.stderr):
                 reply = self.server.perform(request)
             data = encode_message(reply)
-        except Exception:
-            data = b'{"unavailable":true}'
+        except Exception as exc:
+            reason = "gateway_unavailable"
+            if isinstance(exc, RouteChanged):
+                reason = "route_changed"
+            elif isinstance(exc, (ProviderRejected, urllib.error.HTTPError)):
+                reason = "provider_rejected"
+            elif isinstance(exc, (TimeoutError, Offline)):
+                reason = offline_reason(exc)
+            data = encode_message({"unavailable": True, "reason": reason})
         try:
             self.request.settimeout(5)
             self.request.sendall(data)
@@ -179,29 +199,31 @@ class GatewayFollow:
         self.route = self.call({"action": "resolve"})
         self.model = self.route.get("model")
         if not isinstance(self.model, str) or not self.model or not isinstance(self.route.get("snapshot"), str):
-            raise Offline("OpenViking VLM gateway reply invalid")
+            raise offline("gateway_unavailable")
 
-    def call(self, body):
+    def call(self, body, timeout=TIMEOUT):
         try:
             wire = encode_message(body)
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-                sock.settimeout(5)
+                sock.settimeout(min(5, timeout))
                 sock.connect(os.fspath(self.path))
                 sock.sendall(wire)
                 sock.shutdown(socket.SHUT_WR)
-                answer = read_message(sock, TIMEOUT)
+                answer = read_message(sock, timeout)
             if answer.get("unavailable"):
-                raise ValueError("gateway unavailable")
+                raise offline(answer.get("reason", "gateway_unavailable"))
             return answer
-        except (OSError, ValueError) as e:
-            raise Offline("OpenViking VLM gateway unavailable; no automatic fallback") from e
+        except TimeoutError:
+            raise offline("gateway_timeout") from None
+        except (OSError, ValueError):
+            raise offline("gateway_unavailable") from None
 
     def factory(self, endpoint, model, timeout, system, max_tokens):
         def complete(prompt):
             answer = self.call(dict(action="complete", snapshot=self.route["snapshot"], system=system,
-                                    tokens=max_tokens, input=prompt))
+                                    tokens=max_tokens, input=prompt), timeout=timeout)
             if not isinstance(answer.get("value"), dict):
-                raise Offline("OpenViking VLM gateway reply invalid")
+                raise offline("gateway_unavailable")
             return answer["value"]
         return complete
 

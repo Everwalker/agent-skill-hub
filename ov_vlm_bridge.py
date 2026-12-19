@@ -75,8 +75,12 @@ def complete_review(cfg,args):
         raise ValueError("selected provider does not expose the OpenAI tool-call API")
     # The adapter, not this bridge, maps Chat tools onto the provider's native tool API.
     response=completions.create(model=cfg.model,stream=False,**args)
-    choice=response.choices[0]
-    return sdk_message(choice.message,{t["function"]["name"] for t in args["tools"]})
+    try:
+        choice=response.choices[0]
+        return sdk_message(choice.message,{t["function"]["name"] for t in args["tools"]})
+    except (ValueError,TypeError,KeyError,AttributeError,IndexError):
+        from learner_state import offline
+        raise offline("review_contract") from None
 
 def main():
     wire=sys.stdin.buffer.read(262145)

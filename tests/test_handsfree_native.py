@@ -22,6 +22,19 @@ class HandsFree(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"verified private"):
             dispatch.command(Path("/tmp/registry"),cfg)
 
+    def test_mac_preview_matches_service(self):
+        cfg=dict(version=1,workflow="automatic",since="2020-01-01T00:00:00Z",
+                 mac_since="2021-01-01T00:00:00Z",model=dict(type="gateway",socket="/tmp/g"),
+                 targets=[dict(type="openviking-private"),dict(type="codex"),
+                          dict(type="antigravity"),dict(type="hermes",home="/tmp/h")])
+        root=Path("/tmp/registry")
+        self.assertIn("--mac-since",dispatch.command(root,cfg))
+        for change in (dict(targets=cfg["targets"][:-1]),dict(reviewer="single-shot"),
+                       dict(gate_mode="replay"),dict(mac_since="2019-01-01T00:00:00Z"),
+                       dict(mac_since="2999-01-01T00:00:00Z"),dict(mac_since="2021-01-01")):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                dispatch.command(root,cfg|change)
+
     def test_verified_readback_distributes_real_files_and_isolates_collision(self):
         name="learned-test-inspection"
         tag=f"skill-{name}-1.0.0"
@@ -77,12 +90,13 @@ class HandsFree(unittest.TestCase):
                   tool("tool_result","1",name="skill_view",is_error=False,
                        output=json.dumps(dict(success=True,name=name,skill_dir=str(skill),content=body)))]
             read=[tool("tool_use","2",name="read_file",input={"path":str(fixture)}),
-                  tool("tool_result","2",name="read_file",is_error=False)]
+                  tool("tool_result","2",name="read_file",is_error=False,output=fixture.read_text())]
             result=dict(type="result",exit_code=0,text=json.dumps(answer))
             def run(records):
                 (root/"trace.jsonl").write_text("\n".join(map(json.dumps,[*records,result])))
                 return verify_hermes_trace(root,"trace.jsonl",name,answer)["passed"]
             self.assertTrue(run(view+read))
+            self.assertFalse(run(view+[read[0],tool("tool_result","2",name="read_file",is_error=False)]))
             self.assertFalse(run(read+view))
             self.assertFalse(run([view[0],dict(view[1],output="truncated")]+read))
             self.assertFalse(run(read))

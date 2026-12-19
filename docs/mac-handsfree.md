@@ -1,5 +1,7 @@
 # 本机三端自动学习
 
+下文描述 v1.3.0。开发版新增[任务级检索、分端使用资格和状态统计](task-learning.md)，保留独立的全局分发门槛。
+
 此模式用于已经拥有 OpenViking、受管网关以及 Codex、Hermes 和 Antigravity 的 Mac。用 `skillhub mac-status` 读取最近的心跳、各阶段错误和队列统计。普通 `queue-status` 仍属于项目试点。
 
 ## 配置和边界

@@ -43,6 +43,8 @@ class AcceptanceTests(unittest.TestCase):
         write(valid)
         expected={"ready":20,"paused":1}
         self.assertTrue(checks.verify_codex_trace(self.root,trace.name,skill,expected)["passed"])
+        write([*valid[:-1],event({"type":"agent_message","text":"撤回此前答案"}),valid[-1]])
+        self.assertFalse(checks.verify_codex_trace(self.root,trace.name,skill,expected)["passed"])
         write([valid[0],*valid[2:]])
         self.assertFalse(checks.verify_codex_trace(self.root,trace.name,skill,expected)["passed"])
         write(valid)
@@ -53,11 +55,12 @@ class AcceptanceTests(unittest.TestCase):
         skill=self.root/"native/learned-kite/SKILL.md"; skill.parent.mkdir(parents=True)
         skill.write_text("specific native release")
         document=self.root/"rows.csv"
-        digest=hashlib.sha256(document.read_bytes()).hexdigest()
+        original=document.read_bytes()
+        digest=hashlib.sha256(original).hexdigest()
         evidence=[{"kind":"sha256","file":"rows.csv","expected":digest}]
         oracle={"ready":20}
         view={"success":True,"name":"learned-kite","skill_dir":str(skill.parent),"content":skill.read_text()}
-        def report(output,failed):
+        def report(output,failed,read=False):
             rows=[
               {"type":"system","subtype":"init","session_id":"fixture"},
               {"type":"tool_use","name":"skill_view","input":{"name":"learned-kite"},"tool_call_id":"view"},
@@ -65,6 +68,9 @@ class AcceptanceTests(unittest.TestCase):
               {"type":"tool_use","name":"terminal","input":{"command":f"cd {self.root} && shasum -a 256 rows.csv"},"tool_call_id":"check"},
               {"type":"tool_result","name":"terminal","output":json.dumps(output),"is_error":failed,"tool_call_id":"check"},
               {"type":"result","session_id":"fixture","exit_code":0,"text":json.dumps(oracle)}]
+            if read:
+                rows[3].update(name="read_file",input={"path":str(document)})
+                rows[4].update(name="read_file")
             (self.root/"hermes.jsonl").write_text("\n".join(map(json.dumps,rows)))
             return checks.verify_hermes_trace(self.root,"hermes.jsonl","learned-kite",oracle,
                        installed=skill,artifact_checks=evidence)["passed"]
@@ -72,6 +78,16 @@ class AcceptanceTests(unittest.TestCase):
         self.assertTrue(report(digested,False))
         self.assertFalse(report(digested,True))
         self.assertFalse(report(dict(digested,output="a count alone"),False))
+        numbered="1|signature,state,quantity\n2|KITE,ready,7\n3|KITE,pause,50\n4|KITE,ready,13\n5|OTHER,ready,90"
+        self.assertTrue(report(dict(content=numbered,truncated=False),False,True))
+        for bad in (dict(success=False,content=numbered),dict(error="denied",content=numbered),
+                    dict(content=numbered.replace("2|","3|")),dict(content="denied"),{}):
+            with self.subTest(bad=bad):
+                self.assertFalse(report(bad,False,True))
+        document.write_text("changed")
+        self.assertFalse(report(digested,False))
+        self.assertFalse(report(dict(content="changed"),False,True))
+        document.write_bytes(original)
         view["content"]="another release"
         self.assertFalse(report(digested,False))
 

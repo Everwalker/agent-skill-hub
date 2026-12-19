@@ -1,4 +1,5 @@
 """Upgrade an existing macOS DailyAdapter without editing host configuration."""
+import ast
 import copy
 import hashlib
 import json
@@ -7,6 +8,10 @@ from pathlib import Path
 import tempfile
 
 LEGACY_SHA256 = "80810476b35900fab60db5ef0250d86c5e5866b76a4cbeb0c308e79927c49517"
+STANDALONE_SHA256 = {
+    "0cb30ceb4fb32050baf20642dc287ba186f7b452c2afca9be12a197a0ad9839b",  # v1.2.0
+    "bba6283d5680f843a1568ddc955400dc6b6e7406ffd90e1811aae35e2811703d",  # v1.3.0
+}
 ANTIGRAVITY_GROUP = "agent-skill-hub"
 
 
@@ -64,6 +69,21 @@ os.execv(sys.executable, [sys.executable, {source!r}, *sys.argv[1:]])
 """.encode()
 
 
+def _installer_wrapper(data, target):
+    # Direct --handsfree installs have no staging manifest. Only the roots vary.
+    prefix = b'os.environ["SKILLHUB_CAPTURE_ROOTS"] = '
+    try:
+        value = ast.literal_eval(data.splitlines()[3].removeprefix(prefix).decode())
+    except (IndexError, ValueError, SyntaxError):
+        return False
+    if not isinstance(value, str):
+        return False
+    roots = value.split(os.pathsep) if value else []
+    runtime = target.parent.resolve() / "OpenViking/registry/daily.py"
+    return (all(Path(root).is_absolute() and "\0" not in root for root in roots)
+            and data == _wrapper(str(runtime), roots))
+
+
 def _read(path):
     if path.is_symlink() or not path.is_file():
         raise ValueError(f"Missing or unsafe adapter file: {path}")
@@ -108,22 +128,25 @@ def stage_daily(source: Path, target: Path, roots: list[str]) -> dict:
     backup = state / "daily.py.original"
     if state.is_symlink():
         raise ValueError("Unsafe adapter state directory")
-    if old != LEGACY_SHA256:
-        record = json.loads(_read(state / f"{old}.json"))
+    known = STANDALONE_SHA256 | {LEGACY_SHA256}
+    previous = state / f"{old}.json"
+    if old in known or (not previous.exists() and _installer_wrapper(current, target)):
+        original = current
+    else:
+        record = json.loads(_read(previous))
         if (record.get("sha256") != old or
                 _wrapper(record["source"], record["roots"]) != current):
             raise ValueError("Unrecognized or modified daily.py")
         original = _read(backup)
-        if _digest(original) != LEGACY_SHA256:
+        if (_digest(original) != record.get("original_sha256") or
+                (_digest(original) not in known and not _installer_wrapper(original, target))):
             raise ValueError("Invalid original backup")
-    else:
-        original = current
 
     data = _wrapper(str(source), roots)
     digest = _digest(data)
     manifest = state / f"{digest}.json"
     summary = dict(source=str(source), roots=roots, sha256=digest,
-                   original_sha256=LEGACY_SHA256)
+                   original_sha256=_digest(original))
     state.mkdir(mode=0o700, exist_ok=True)
     if state.stat().st_mode & 0o077:
         raise ValueError("Adapter state directory must be private")

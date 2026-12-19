@@ -1,0 +1,5 @@
+name: hermes-skillhub
+version: "0.1.0"
+description: 本机按需检索技能并反馈任务结果
+provides_hooks:
+  - pre_llm_call

@@ -61,7 +61,7 @@ def eligible(h,name,meta):
 
 DEFAULT_TTL=7*86400
 
-def reconcile(h,home,host,*,ttl_seconds=DEFAULT_TTL,now=None):
+def reconcile(h,home,host,*,ttl_seconds=DEFAULT_TTL,now=None,per_host=False):
     """Retire promoted, explicitly failed or unverified overdue trials on this target."""
     root=target(h,home,host)
     ident=key(root,host)
@@ -89,11 +89,19 @@ def reconcile(h,home,host,*,ttl_seconds=DEFAULT_TTL,now=None):
                 if not row:
                     continue
                 digest,result,started=row
-                failed=db.execute("SELECT 1 FROM native_trials WHERE skill=? AND tag=? AND outcome='failed'",
-                                  (name,tag)).fetchone()
-                if failed:
+                if result=="failed" or (not per_host and db.execute(
+                        "SELECT 1 FROM native_trials WHERE skill=? AND tag=? AND outcome='failed'",
+                        (name,tag)).fetchone()):
                     status="withdrawn"
-                elif result is None and now-started>=ttl_seconds:
+                elif result!="verified" and now-started>=ttl_seconds:
+                    status="expired"
+                elif per_host:
+                    # The caller retires a verified copy only after recording host acceptance.
+                    continue
+                elif db.execute("""SELECT 1 FROM native_trials WHERE skill=? AND tag=? AND
+                                  (status='expired' OR (status='installed' AND outcome IS NOT 'verified'
+                                   AND started<=?))""",(name,tag,now-ttl_seconds)).fetchone():
+                    # Legacy all-host acceptance is impossible once a peer times out.
                     status="expired"
                 else:
                     catalog=h.ROOT/"catalog"/(name+".json")
@@ -103,6 +111,13 @@ def reconcile(h,home,host,*,ttl_seconds=DEFAULT_TTL,now=None):
                         continue
                     current=f"skill-{name}-{meta['version']}"
                     q.must(current!=tag and h.snapshot(current,name)[0]==meta,"unconfirmed promotion")
+                    if os.path.lexists(q.state(h)/"mac.lock"):
+                        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mac_verified'").fetchone():
+                            continue
+                        if not db.execute("""SELECT 1 FROM mac_verified WHERE skill=? AND tag=?
+                                           AND trial_tag=? AND digest=?""",
+                                          (name,current,tag,meta["package_sha256"])).fetchone():
+                            continue
                     status="promoted"
                 live=root/name
                 sidecar=root/(".hub-"+name+".json")
@@ -116,11 +131,11 @@ def reconcile(h,home,host,*,ttl_seconds=DEFAULT_TTL,now=None):
         rows.append({"skill":name,"tag":tag,"host":host,"status":status,"job":"isolated-trial"})
     return rows
 
-def stage(h,home,host,limit=3,*,ttl_seconds=DEFAULT_TTL,now=None,approved=None):
+def stage(h,home,host,limit=3,*,ttl_seconds=DEFAULT_TTL,now=None,approved=None,per_host=False):
     root=target(h,home,host)
     q.must(type(limit) is int and 1<=limit<=5,"invalid pilot limit")
     now=int(time.time()) if now is None else now
-    rows=reconcile(h,home,host,ttl_seconds=ttl_seconds,now=now)
+    rows=reconcile(h,home,host,ttl_seconds=ttl_seconds,now=now,per_host=per_host)
     blocked={r["skill"] for r in rows if r["status"].startswith("archive blocked")}
     for path in sorted((h.ROOT/"catalog").glob("*.json")):
         name=h.skill_name(path.stem)
@@ -136,13 +151,20 @@ def stage(h,home,host,limit=3,*,ttl_seconds=DEFAULT_TTL,now=None,approved=None):
                 continue
             with ledger(h) as db:
                 db.execute("BEGIN IMMEDIATE")
-                known=db.execute("SELECT status FROM native_trials WHERE target=? AND skill=? AND tag=?",
+                known=db.execute("SELECT status,outcome FROM native_trials WHERE target=? AND skill=? AND tag=?",
                                 (key(root,host),name,tag)).fetchone()
-                if (known and known[0]!="installed") or db.execute(
+                if known and (known[0]!="installed" or known[1]=="failed"):
+                    continue
+                if not per_host and db.execute(
                     "SELECT 1 FROM native_trials WHERE skill=? AND tag=? AND outcome='failed'",(name,tag)).fetchone():
                     continue
-                active=db.execute("SELECT count(DISTINCT skill) FROM native_trials WHERE target=? AND status='installed' AND skill!=?",
-                                  (key(root,host),name)).fetchone()[0]
+                count="""SELECT count(DISTINCT skill) FROM native_trials t
+                         WHERE target=? AND status='installed' AND skill!=?"""
+                if per_host and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mac_host_runs'").fetchone():
+                    count+=""" AND (t.outcome IS NOT 'verified' OR NOT EXISTS (
+                        SELECT 1 FROM mac_host_runs r WHERE r.target=t.target AND r.skill=t.skill
+                        AND r.tag=t.tag AND r.digest=t.digest AND r.state='verified'))"""
+                active=db.execute(count,(key(root,host),name)).fetchone()[0]
                 if active>=limit:
                     continue
                 previous=db.execute("""SELECT tag,digest FROM native_trials
@@ -229,7 +251,8 @@ def outcome(h,home,host,name,tag,fixture,contract):
             validation_error=True
             evidence=[]
         # Missing usage is not task failure: a random or incomplete trace must not revoke.
-        q.must(result["skill_read_observed"] and result["local_tool_observed"] and result["turn_completed"],
+        q.must(result["skill_read_observed"] and result["local_tool_observed"] and result["turn_completed"]
+               and (host!="codex" or result["final_answer_observed"]),
                "native trace did not prove a complete skill-backed run")
         if validation_error or not result["structured_answer_matched"]:
             # Commit the veto before touching the filesystem. A blocked archive

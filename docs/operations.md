@@ -30,7 +30,7 @@
 - `auto_learn.py` 的默认闸门是 `--gate-mode quality`：先做确定性的格式、触发条件与安全红线检查（`SKILL.md` 包格式、描述长度、`applies_when` 与 `does_not_apply` 条件、具体步骤、验收，外加 `scrub_check` 与 `AUTO_HOLD`/`HARD` 红线），再由 `auto_learn.py` 接入的一次独立模型调用复核触发条件与步骤是否连贯，该模式不生成盲测集。`hub_v3.evaluate_quality` 自身的模型复核回调是可缺省的可选参数，因此 `skillctl drain` 仍默认 `--gate-mode replay`。显式改用 `--gate-mode replay` 时才做闭卷对照：用正向、边界和负向用例比较无技能、旧版和候选，用例由另一轮调用只从经验生成，测试生成器不读取候选，更新时保留核心正向、边界和全部负向用例，其余回归用例按最近使用的窗口滚动，旧用例仍留在 Git 历史。在 `auto_learn.py` 下，带实测观测（`verified_observations`）、负责人确认的偏好修正（`owner_confirmed_preference`）或由使用遥测晋升的版本记为 `verified`（注：适用范围反馈本身不是执行证据，手工 `skillctl approve` 也不会写入 `maturity: "verified"`）；结构化经验草稿（`structured_experience`）与 Hermes 原生回流一律从 `auto-draft` 开始；其余没有显式指定成熟度的自动发布新版本记为 `trial`（评测等级 L1）。评测通过不代表已通过真实工具执行或宿主任务验收。安全和质量检查不等于完整隐私保证。
 - 经验正文不进运行库 Git，也不写入日志。运行库会保存产出的技能和合成测试用例；不要把运行库自动推送到源码仓库。跟随模式使用云 VLM 时，模型调用不是离线的。
 - 自动发布只面向 `learned-*` 私有技能。远端版本与本机记录不符时不覆盖。OpenViking 不提供原子的比对后替换；同一技能只保留一个发布进程。
-- GitHub Actions 只有[模板](../tooling/validate-workflow.yml)，仓库未启用自动发布。
+- 开发版包含[只读离线 CI](../.github/workflows/validate.yml)，在推送和拉取请求时运行校验与回归，未启用自动发布。
 
 ## 怎么排查
 

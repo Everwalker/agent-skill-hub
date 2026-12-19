@@ -82,13 +82,18 @@ def expire(d):
     for agent,count in d.execute("SELECT agent,count(*) FROM queue WHERE state='handoff' AND created<? GROUP BY agent",(cutoff,)).fetchall():
         track(d,agent,"expired",count)
     d.execute("DELETE FROM queue WHERE state='handoff' AND created<?",(cutoff,))
-def scoped(event,agent):
+def primary_session(event,agent):
     if event.get("agent_type") or event.get("is_subagent") or event.get("subagentType"):
         return None
     raw=event.get("session_id") if agent=="codex" else event.get("conversationId")
     if agent=="antigravity" and event.get("rootConversationId") not in (None,"",raw):
         return None
     if not isinstance(raw,str) or not re.fullmatch(r"[\w.-]{8,160}",raw): return None
+    return digest(agent+":"+raw)
+
+def scoped(event,agent):
+    sid=primary_session(event,agent)
+    if not sid: return None
     cwd=event.get("cwd")
     if "SKILLHUB_CAPTURE_ROOTS" in os.environ:
         paths=event.get("workspacePaths",[])
@@ -97,7 +102,7 @@ def scoped(event,agent):
         if not paths and not event.get("project_root") and (
             (agent=="antigravity" and event.get("workspacePaths")==[] and cwd=="")
             or cwd==str(HOME)):
-            return digest(agent+":"+raw)
+            return sid
         paths=[cwd,*paths]
         if event.get("project_root"):
             paths.append(event["project_root"])
@@ -112,20 +117,20 @@ def scoped(event,agent):
                     return None
         except (OSError,RuntimeError,ValueError):
             return None
-        return digest(agent+":"+raw)
+        return sid
     if agent=="antigravity" and event.get("workspacePaths")==[] and cwd=="":
-        return digest(agent+":"+raw)
+        return sid
     if not isinstance(cwd,str) or not Path(cwd).is_absolute(): return None
     if agent=="antigravity" and event.get("workspacePaths")!=[]:
-        return digest(agent+":"+raw) if project_capture() else None
+        return sid if project_capture() else None
     if agent=="codex" and (event.get("workspacePaths") or event.get("project_root")):
-        return digest(agent+":"+raw) if project_capture() else None
+        return sid if project_capture() else None
     # Unknown working roots never fall back to standalone. This does not inspect the workspace.
     allowed={HOME}
     if agent=="antigravity":
         allowed.add(HOME/".gemini/config")
     if Path(cwd).resolve() not in allowed: return None
-    return digest(agent+":"+raw)
+    return sid
 
 def grant(agent,sid):
     with db() as d:
@@ -160,7 +165,8 @@ def stage(agent,token,note):
         check(verified,"no active standalone grant; project context or session is not enrolled")
         sid=verified[0]
         if turn_review.handsfree():
-            steps=turn_review.method_lines([r["goal"],*r["steps"]])
+            steps=turn_review.method_note(dict(steps=[r["goal"],*r["steps"]],description=r["description"],
+                                               applies_when=r["applies_when"],does_not_apply=r["does_not_apply"]))
             check(steps,"need a sanitized method without result claims")
             expire(d)
             if d.execute("DELETE FROM queue WHERE state='handoff' AND agent=? AND session=?",(agent,sid)).rowcount:
@@ -262,6 +268,42 @@ def promote(agent,sid):
             results.append((state,result))
         return results
 
+def handoff(d,agent,event,row):
+    """Return a classification and, only for retries, hashed bindings without renewing expiry."""
+    note,created,detail,_=row
+    if turn_review.interrupted(event):
+        return "interrupted",None
+    binding=json.loads(detail or "{}")
+    turn=event.get("turn_id",event.get("turnId"))
+    terminal=hub_v3.terminal_stop(event,agent)
+    if agent=="codex" and turn is None and (not terminal or binding.get("turn")):
+        rows=turn_review.raw_events(event.get("transcript_path"),event.get("session_id"),HOME)
+        turn=next((p.get("turn_id") for kind,p in reversed(rows)
+                   if kind=="event_msg" and p.get("type")=="task_started"),None)
+    if turn is not None:
+        if not isinstance(turn,str) or not turn_review.SAFE_ID.fullmatch(turn):
+            return "unsupported_or_mismatched",None
+        if binding.setdefault("turn",digest(turn))!=digest(turn):
+            return "unsupported_or_mismatched",None
+        event["turn_id"]=turn
+    elif binding.get("turn") and terminal:
+        return "unsupported_or_mismatched",None
+    if not terminal:
+        return "nonterminal",binding
+    report={}
+    accepted=turn_review.capture(dict(event,_method_created=created),agent,HOME,
+        json.loads(note),report=report,retry_signal=binding.get("signal"))
+    if accepted:
+        track(d,agent,"handed_off")
+        return report["topic"],None
+    if report.get("duplicate"):
+        return "duplicate",None
+    if report.get("topic")=="unsupported_or_mismatched":
+        return report["topic"],None
+    if report.get("signal"):
+        binding["signal"]=report["signal"]
+    return "storage_error",binding
+
 def hook(agent):
     b=sys.stdin.buffer.read(65_537)
     if len(b)>65_536: return {}
@@ -269,30 +311,31 @@ def hook(agent):
     key=event.get("hook_event_name") if agent=="codex" else event.get("hookEventName")
     if key not in ("SessionStart","Stop"): return {}
     sid=scoped(event,agent)
-    if not sid: return {}
+    if not sid:
+        # A resumed primary session can move outside its original grant scope.
+        denied=primary_session(event,agent)
+        if key=="SessionStart" and denied:
+            with db() as d:
+                d.execute("DELETE FROM grants WHERE agent=? AND session=?",(agent,denied))
+                d.execute("DELETE FROM queue WHERE agent=? AND session=? AND state IN ('handoff','staged')",
+                          (agent,denied))
+        return {}
     if turn_review.handsfree():
         # The host transaction closes only after capture or a classified rejection.
         with db() as d:
             d.execute("BEGIN IMMEDIATE")
             expire(d)
-            row=d.execute("SELECT note,created FROM queue WHERE agent=? AND session=? AND state='handoff'",
+            row=d.execute("SELECT note,created,detail,id FROM queue WHERE agent=? AND session=? AND state='handoff'",
                           (agent,sid)).fetchone()
             if key=="Stop":
                 track(d,agent,"stopped")
             if row:
-                reason="interrupted"
-                if (key=="Stop" and hub_v3.terminal_stop(event,agent)
-                        and not event.get("cancelled") and not event.get("aborted")):
-                    report={}
-                    accepted=turn_review.capture(dict(event,_method_created=row[1]),agent,HOME,
-                                                 json.loads(row[0]),report=report)
-                    reason=report.get("topic","storage_error")
-                    if accepted:
-                        track(d,agent,"handed_off")
-                    elif reason in ("verified-procedure","host-method"):
-                        reason="duplicate_or_unavailable"
+                reason,retry=handoff(d,agent,event,row) if key=="Stop" else ("interrupted",None)
                 track(d,agent,reason)
-                d.execute("DELETE FROM queue WHERE agent=? AND session=? AND state='handoff'",(agent,sid))
+                if retry is None:
+                    d.execute("DELETE FROM queue WHERE id=?",(row[3],))
+                else:
+                    d.execute("UPDATE queue SET detail=? WHERE id=?",(H.dump(retry),row[3]))
         if key=="Stop":
             return {}
     if key=="Stop":
@@ -320,7 +363,18 @@ def hook(agent):
         "Use this session grant as the grant argument: "+token+
         ". Do not print it. Learn only what was actually verified. Normal final answer remains unchanged.")
     if turn_review.handsfree():
-        instruction+=" Only the sanitized method is handed to the learner. Keep result claims out of goals and steps."
+        instruction+=" Only the sanitized method is handed to the learner. Keep result claims out of goals, steps, description and scope."
+        instruction+=(" At the start of every new task call skillhub_find with this grant, a short sanitized task "
+            "description, a stable category and a unique task_id for this task. "
+            "Optional skillhub_find selection is automatic, named or synthetic. Client selection does not imply use. "
+            "Check personal memory, applicability "
+            "and exclusions before use. If they conflict, pause and ask the user first. Keep personal preferences "
+            "and corrections only in external memory, never in skillhub_save. At task end call skillhub_outcome "
+            "with the same grant and task_id, reminded and outcome before any skillhub_save. "
+            "For skillhub_outcome, set used to boolean true or false for actual use. Omit used if unknown. "
+            "Never send personal information to any of these tools. "
+            "Skip these tools for sensitive or opted-out tasks. Never claim unverified success. "
+            "Do not collect additional private information.")
     if agent=="codex":
         return {"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":instruction}}
     return {"injectSteps":[{"systemMessage":{"systemMessage":instruction}}]}
@@ -347,6 +401,32 @@ def mcp(agent):
             elif method=="tools/list":
                 result={"tools":[{"name":"skillhub_save","description":("Stage a sanitized method for private learner review." if turn_review.handsfree() else "Stage one verified sanitized low-risk procedure for a standalone session using its locally issued grant. Never send conversation text. A successful Stop activates the private skill."),
                     "inputSchema":schema(),"annotations":{"readOnlyHint":False,"destructiveHint":False,"openWorldHint":False}}]}
+                if turn_review.handsfree():
+                    try:
+                        import task_assist
+                    except ImportError:
+                        pass
+                    else:
+                        result["tools"].extend(task_assist.tools())
+            elif (method=="tools/call" and turn_review.handsfree()
+                  and params.get("name") in ("skillhub_find","skillhub_outcome")):
+                try:
+                    args=params.get("arguments")
+                    check(isinstance(args,dict),"invalid arguments")
+                    args=args.copy()
+                    token=args.pop("grant",None)
+                    check(isinstance(token,str) and re.fullmatch(r"[A-Za-z0-9_-]{32}",token),"invalid grant")
+                    with db() as d:
+                        row=d.execute("SELECT session FROM grants WHERE token=? AND agent=? AND expiry>=?",
+                                      (token,agent,stamp())).fetchone()
+                    check(row,"invalid grant")
+                    import task_assist
+                    output=task_assist.call(H,agent,row[0],params["name"],args)
+                    error=False
+                except (ValueError,TypeError,KeyError,OSError,sqlite3.Error,ImportError):
+                    output={"state":"unavailable","reason":"invalid request or unavailable task assistance"}
+                    error=True
+                result={"content":[{"type":"text","text":json.dumps(output,ensure_ascii=False)}],"isError":error}
             elif method=="tools/call" and params.get("name")=="skillhub_save":
                 a=params["arguments"]
                 try:

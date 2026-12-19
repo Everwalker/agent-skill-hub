@@ -144,7 +144,8 @@ class TurnTest(unittest.TestCase):
     def test_handsfree_requires_method_and_success(self):
         event={"session_id":"session123","turn_id":"turn1234"}
         rows=[("event_msg",{"type":"task_started","turn_id":"turn1234"}),
-              ("response_item",{"type":"function_call","name":"exec_command","call_id":"test"}),
+              ("response_item",{"type":"function_call","name":"exec_command","call_id":"test",
+                                "arguments":json.dumps({"cmd":"python3 -m unittest"})}),
               ("response_item",{"type":"function_call_output","call_id":"test",
                                 "output":"Exit code: 0\nRan 3 tests in 0.1s\n\nOK"})]
         method=["Compare the saved checkpoint with the new output."]
@@ -153,6 +154,18 @@ class TurnTest(unittest.TestCase):
             self.assertIsNone(turn.collect(event,"codex",None,["Observed result: 200 tests passed."]))
             result=turn.collect(event,"codex",None,method)
             self.assertTrue(triage.has_observation(result[2].splitlines()[-1]))
+            staged=dict(event,_method_created=100)
+            for args in ("{}", "invalid", json.dumps({"cmd":"cat previous.log"}),
+                         json.dumps({"cmd":"echo pytest && cat old.txt"})):
+                with self.subTest(args=args):
+                    rows[1][1]["arguments"]=args
+                    self.assertEqual(turn.collect(staged,"codex",None,method)[1],"host-method")
+            rows[1][1]["arguments"]=json.dumps({"cmd":"pytest -q"})
+            rows.extend([("response_item",dict(rows[1][1],call_id="retry")),
+                         ("response_item",dict(rows[2][1],call_id="retry",output="Exit code: 1\n1 failed"))])
+            with self.subTest(retry=True):
+                self.assertEqual(turn.collect(staged,"codex",None,method)[1],"host-method")
+            del rows[-2:]
             rows[0][1]["_started"]="2026-12-01T00:00:00Z"
             self.assertIsNone(turn.collect(dict(event,_method_created=100),"codex",None,method))
             rows[-1][1]["output"]+="\nExit code: 1"
@@ -160,6 +173,28 @@ class TurnTest(unittest.TestCase):
             rows[-1][1]["output"]="Exit code: 0\nRan 3 tests in 0.1s\n\nOK"
             rows.append(("event_msg",{"type":"turn_aborted"}))
             self.assertIsNone(turn.collect(event,"codex",None,method))
+
+    @patch.dict(os.environ,{"SKILLHUB_HANDSFREE":"1"})
+    def test_method_context_is_not_evidence(self):
+        event={"conversationId":"conversation123"}
+        note=dict(steps=["Compare both inventories by key."],
+                  description="Check inventory differences at /Users/example/private.",
+                  applies_when=["Stable keys exist."],does_not_apply=["Keys are ambiguous."],
+                  verification="Observed result: 999 tests passed.")
+        _,topic,summary=turn.collect(event,"antigravity",None,note)
+        self.assertEqual(topic,"host-method")
+        self.assertNotRegex(summary,"999|example|private")
+        for text in ("Check inventory differences","Stable keys exist","Keys are ambiguous"):
+            self.assertIn(text,summary)
+        self.assertFalse(any(map(triage.has_observation,summary.splitlines())))
+        for field in ("description","applies_when","does_not_apply"):
+            claim=note["verification"]
+            self.assertIsNone(turn.collect(event,"antigravity",None,
+                dict(note,**{field:claim if field=="description" else [claim]})))
+        rule,_=turn.canonical("以后遇到批量任务都先做最小复现")
+        raw="## Approach\n"+rule+"\n"+turn.OWNED_NOTE
+        self.assertIsNone(turn.existing_correction(raw,{"learned-workflow-preference":"Example"}))
+        self.assertIsNone(turn.method_lines([rule]))
 
     def test_handsfree_replays_private_missing_and_busy(self):
         from types import SimpleNamespace
@@ -180,6 +215,11 @@ class TurnTest(unittest.TestCase):
                 with closing(turn.pending_db(state)) as pending:
                     self.assertEqual(pending.execute("SELECT count(*) FROM turn_signals").fetchone()[0],2)
                     self.assertNotIn("999",str(pending.execute("SELECT summary FROM turn_signals").fetchall()))
+                with ls.store(h) as c:
+                    c.execute(turn.SCHEMA)
+                    c.execute(turn.INSERT,("a"*64,1,"codex","workflow-preference",turn.OWNED_NOTE))
+                with self.assertRaises(ValueError):
+                    turn.Reader(h,SimpleNamespace(db=ls.store)).experience("a"*64)
                 for _ in range(2):
                     turn.discover(ls,h,0)
                 with ls.store(h) as c:

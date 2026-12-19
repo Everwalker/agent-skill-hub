@@ -14,6 +14,54 @@ import hub_v3 as q
 import auto_learn as a
 
 class Selection(unittest.TestCase):
+    def test_observation_provenance_is_revision_local(self):
+        for enabled,reviewed,reason,family in (
+                                        (False,True,"verified_observations","reconcile"),
+                                        (True,True,"verified_observations",None),
+                                        (False,True,"verified_observations",None),
+                                        (True,False,"verified_observations",None),
+                                        (True,True,"structured_experience",None)):
+            with self.subTest(enabled=enabled,reviewed=reviewed,reason=reason), tempfile.TemporaryDirectory() as root:
+                fixture=LearningRoute()
+                if family:
+                    fixture.draft=lambda req:dict(LearningRoute.draft(fixture,req),steps=[
+                        "Identify missing receipts.", "Compare export identifiers to receipt identifiers."])
+                fixture.h=h=a.registry()
+                fixture.hub=h.ROOT=Path(root)
+                (h.ROOT/"catalog").mkdir()
+                (h.ROOT/"skills").mkdir()
+                h.git=Mock(side_effect=lambda cmd,*args,**kwargs: {
+                    "symbolic-ref":"main","status":""}.get(cmd,SimpleNamespace(returncode=1)))
+                h.snapshot=Mock()
+                fixture.args=SimpleNamespace(mac_since=1,model="fixture",endpoint="http://127.0.0.1:9",
+                    model_factory=lambda *_:lambda payload:None,
+                    quality_reviewer=(lambda _:{"passed":True}) if reviewed else None)
+                with patch.dict(sys.modules,host_policy=SimpleNamespace(enabled=lambda _:enabled)):
+                    result=fixture.learned(reason,lambda text:"Observed result" in text)
+                self.assertEqual(result["status"],"released")
+                meta=h.read_json(next((h.ROOT/"catalog").glob("*.json")))
+                verified=reason=="verified_observations"
+                self.assertEqual(meta.get("observed_method",False),verified and reviewed)
+                trial=verified and (enabled or bool(family))
+                self.assertEqual(meta.get("isolated_trial",False),trial)
+                self.assertEqual(meta["maturity"],"trial" if trial else "auto-draft")
+                self.assertEqual(meta.get("task_family"),family)
+                with q.db(h) as c:
+                    note=json.loads(c.execute("SELECT note FROM q").fetchone()[0])
+                for key in ("observed_method","task_family"):
+                    with self.assertRaises(ValueError):
+                        q.normalize(h,dict(note,**{key:True}))
+                if family:
+                    h.snapshot.return_value=(meta,{"SKILL.md":(h.ROOT/"skills"/note["skill"]/"SKILL.md").read_bytes()},"v1")
+                    q.enqueue(h,dict(note,id="new-note",steps=["Compare the receipts in original order."]))
+                    with q.db(h) as c:
+                        row=c.execute("SELECT id,hash,note,project FROM q WHERE id='new-note'").fetchone()
+                    fixture.args.apply=True
+                    fixture.args.gate_mode="quality"
+                    self.assertEqual(q.process(h,row,fixture.args,None)[0],"released")
+                    updated=h.read_json(next((h.ROOT/"catalog").glob("*.json")))
+                    self.assertTrue({"observed_method","task_family"}.isdisjoint(updated))
+
     def test_forward_watermark_and_identity(self):
         api=Mock(user="owner")
         def e(name,stamp,owner="owner"):
@@ -125,7 +173,7 @@ The frozen totals agreed for every batch written after the freeze.
         git("commit","--no-gpg-sign","-m","Register the fixture hub")
         self.args=SimpleNamespace(endpoint="http://127.0.0.1:4321/v1/chat/completions",
             model="omlx/Any-Model",gate_mode="quality",update_mode="rewrite",
-            model_factory=lambda *_:lambda payload:None,quality_reviewer=None,duplicate_reviewer=None)
+            model_factory=lambda *_:lambda payload:None,quality_reviewer=lambda _:{"passed":True},duplicate_reviewer=None)
         self.name="learned-receipt-count-check"
 
     def draft(self,request):
@@ -289,7 +337,7 @@ The frozen totals agreed for every batch written after the freeze.
             waiting=[json.loads(note) for status,note in
                      c.execute("SELECT status,note FROM q WHERE status='waiting'").fetchall()]
         self.assertTrue(waiting and all(note.get("_update_mode")=="append" for note in waiting))
-        self.args.quality_reviewer=None
+        self.args.quality_reviewer=lambda _:{"passed":True}
         second,second_job=self.cycle(event,uri,ts,api)
         self.assertEqual((second["skill"],second["status"],second_job),
                          (self.name,"released","released"))

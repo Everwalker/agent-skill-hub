@@ -13,6 +13,26 @@ class DurableDiscoveryTests(unittest.TestCase):
         self.addCleanup(t.cleanup)
         self.h=SimpleNamespace(ROOT=Path(t.name))
 
+    def test_inference_probe_and_fresh_work_share_batch(self):
+        page=lambda _: ([(str(i),i) for i in range(4)],False)
+        ls.discover(self.h,"s",page,0)
+        for i in range(3):
+            for reason in ("gateway_timeout","gateway_unavailable")*7:
+                self.assertEqual(ls.retry(self.h,ls.key(str(i),i),reason,now=0),"retry")
+        self.assertEqual([r[1] for r in ls.due(self.h,0,now=86399)],["3"])
+        self.assertEqual([r[1] for r in ls.due(self.h,0,now=86400)],["3","0","1"])
+        with ls.store(self.h) as c:
+            self.assertEqual(c.execute("SELECT max(attempts) FROM auto_jobs").fetchone()[0],ls.PROBE_THRESHOLD)
+            c.execute("UPDATE auto_jobs SET status='source_missing',error_code='not_found' WHERE uri='0'")
+        ls.discover(self.h,"s",page,0)
+        self.assertTrue(ls.due(self.h,0,only="0",now=1))
+
+    def test_format_subtypes_share_a_bounded_budget(self):
+        ls.discover(self.h,"s",lambda _: ([("a",1)],False),0)
+        for reason,status in zip(("review_contract","no_proposal","review_contract"),
+                                 ("retry","retry","dead-letter")):
+            self.assertEqual(ls.retry(self.h,ls.key("a",1),reason,None),status)
+
     def test_large_recursive_listing_wrap_and_restart(self):
         calls=[]
         def page(offset):

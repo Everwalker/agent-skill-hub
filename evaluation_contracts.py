@@ -64,6 +64,16 @@ def verify_artifact(root,check):
         raise ValueError("unsupported deterministic verifier")
     return {"passed":True,"verifier":check["kind"],"sha256":hashlib.sha256(p.read_bytes()).hexdigest()}
 
+def answer_matches(value,expected):
+    """Compare structured answers including nested JSON types."""
+    if isinstance(value,(str,bytes)):
+        try:
+            value=json.loads(value)
+        except ValueError:
+            return False
+    return (isinstance(value,dict) and isinstance(expected,dict)
+            and json.dumps(value,sort_keys=True)==json.dumps(expected,sort_keys=True))
+
 def verify_codex_trace(root,trace_path,skill,answer,*,installed=None,task_file=None,task_digest=None):
     """Validate an isolated Codex exec JSON trace, not exported regular chat history."""
     require(re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*",skill),"invalid skill")
@@ -73,7 +83,7 @@ def verify_codex_trace(root,trace_path,skill,answer,*,installed=None,task_file=N
     tool=False
     started=completed=False
     start_count=end_count=0
-    exact=False
+    answered=exact=False
     for raw in p.read_text().splitlines():
         try:
             event=json.loads(raw)
@@ -130,20 +140,37 @@ def verify_codex_trace(root,trace_path,skill,answer,*,installed=None,task_file=N
         elif kind=="agent_message":
             if installed is not None and not (read and tool):
                 continue
-            text=(item.get("text") or "").strip()
+            # A later retraction or malformed answer supersedes earlier JSON.
+            answered=exact=False
+            if not isinstance(item.get("text"),str):
+                continue
+            text=item["text"].strip()
+            answered=bool(text)
             fence=chr(96)*3
             if text.startswith(fence) and text.endswith(fence) and "\n" in text:
                 text=text.split("\n",1)[1][:-3].strip()
-            try:
-                out=json.loads(text)
-            except ValueError:
-                continue
-            exact=isinstance(out,dict) and set(out)==set(answer) and all(
-                type(out[k]) is type(answer[k]) and out[k]==answer[k] for k in answer)
+            exact=answer_matches(text,answer)
     completed=completed and (installed is None or (start_count,end_count)==(1,1))
     return {"passed":bool(started and completed and read and tool and exact),
-            "host":"codex","skill_read_observed":read,"local_tool_observed":tool,
+            "host":"codex","final_answer_observed":answered,"skill_read_observed":read,"local_tool_observed":tool,
             "structured_answer_matched":exact,"turn_completed":completed}
+
+def _hermes_read_matches(output,file,digests):
+    data=file.read_bytes()
+    if not data or not isinstance(output,str) or not output.strip():
+        return False
+    if any(hashlib.sha256(data).hexdigest()!=digest for digest in digests):
+        return False
+    if output.encode()==data:
+        return True
+    result=json.loads(output)
+    if (not isinstance(result,dict) or result.get("success",True) is not True
+            or result.get("error") or result.get("truncated") or result.get("truncated_lines")):
+        return False
+    text=data.decode()
+    # Hermes file_operations drops one final LF and prefixes each line with N|.
+    numbered="\n".join(f"{i}|{line}" for i,line in enumerate(text.removesuffix("\n").split("\n"),1))
+    return result.get("content") in (text,numbered)
 
 def verify_hermes_trace(root,trace_path,skill,answer,*,installed=None,artifact_checks=()):
     require(re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*",skill),"invalid skill")
@@ -198,9 +225,11 @@ def verify_hermes_trace(root,trace_path,skill,answer,*,installed=None,artifact_c
                     if not source.is_absolute():
                         source=root/source
                     source=source.resolve().relative_to(root.resolve())
-                    within(root,str(source))
-                    if installed is None or str(source) in {c["file"] for c in artifact_checks}:
-                        artifact_read=True
+                    file=within(root,str(source))
+                    matching=[c for c in artifact_checks if c["file"]==str(source)]
+                    if installed is None or matching:
+                        digests=[c["expected"] for c in matching if c["kind"]=="sha256"]
+                        artifact_read |= _hermes_read_matches(event.get("output"),file,digests)
                 except (KeyError,OSError,TypeError,ValueError):
                     pass
             if installed is not None and name=="terminal" and event.get("name")==name and skill_read:
@@ -214,13 +243,16 @@ def verify_hermes_trace(root,trace_path,skill,answer,*,installed=None,artifact_c
                     parts=u._shell_segments(cmd)
                     eligible={c["expected"]:within(root,c["file"]) for c in artifact_checks
                               if c.get("kind")=="sha256"}
-                    if observed.get("exit_code")==0 and not observed.get("error") and parts:
+                    if (observed.get("exit_code")==0 and not observed.get("error")
+                            and observed.get("success",True) is True and parts):
                         for group in parts:
                             for segment in group:
                                 words=shlex.split(segment,comments=True)
                                 if not words or Path(words[0]).name not in ("shasum","sha256sum"):
                                     continue
                                 for digest,file in eligible.items():
+                                    if hashlib.sha256(file.read_bytes()).hexdigest()!=digest:
+                                        continue
                                     # Relative paths are only allowed when the command positively
                                     # anchors the working directory, not an unrelated same-named file.
                                     anchored=any(
@@ -234,11 +266,7 @@ def verify_hermes_trace(root,trace_path,skill,answer,*,installed=None,artifact_c
         elif kind=="result":
             ends+=1
             completed=event.get("exit_code")==0
-            try:
-                value=json.loads(event.get("text",""))
-                exact=isinstance(value,dict) and value==answer and all(type(value[k]) is type(v) for k,v in answer.items())
-            except (TypeError,ValueError):
-                exact=False
+            exact=answer_matches(event.get("text"),answer)
     completed=completed and (installed is None or (started and ends==1 and len(session_ids)==1))
     return {"passed":bool(completed and skill_read and artifact_read and exact),
             "host":"hermes","skill_read_observed":skill_read,"local_tool_observed":artifact_read,

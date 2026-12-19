@@ -105,7 +105,7 @@ def fingerprint(h,r,correction_base=None):
         data["_correction_base"]=correction_base
     return sha(h.dump(data).encode())
 
-def enqueue(h,r,agent=None,project=None,correction_base=None,update_mode=None):
+def enqueue(h,r,agent=None,project=None,correction_base=None,update_mode=None,*,observed_method=False,task_family=None):
     r=normalize(h,r)
     must(agent is None or r["agent"]==agent,"producer mismatch")
     if r["result"]!="verified":
@@ -140,6 +140,13 @@ def enqueue(h,r,agent=None,project=None,correction_base=None,update_mode=None):
         if found:
             return {"status":"duplicate technique","id":found[0]}
         c.execute("INSERT INTO q(id,hash,note,project) VALUES (?,?,?,?)",(r["id"],fp,raw,project_id))
+        # Trusted learner provenance is separate from the untrusted note. Bind
+        # it to the exact queue payload (including goal) across worker retries.
+        if observed_method is True:
+            c.execute("""CREATE TABLE IF NOT EXISTS observed_queue (
+                id TEXT PRIMARY KEY, digest TEXT NOT NULL, family TEXT)""")
+            c.execute("INSERT OR REPLACE INTO observed_queue VALUES (?,?,?)",
+                      (r["id"],sha(raw.encode()),task_family))
     return {"status":"queued","id":r["id"]}
 
 def terminal_stop(event, agent):
@@ -357,11 +364,20 @@ def evaluate_quality(h,files,name,record,old_text=None,quality_reviewer=None):
         checks["procedure_changed"]=combined!=old_text
         if not checks["procedure_changed"]:
             reasons.append("procedure is unchanged from the released version")
+        if quality_reviewer is None and record.get("scope")=="private":
+            checks["model_review"]=False
+            reasons.append("an update requires independent review")
     passed=all(checks.values())
     if passed and quality_reviewer is not None:
-        verdict=quality_reviewer({"skill":name,"description":phrase("description"),
+        payload={"skill":name,"description":phrase("description"),
             "applies_when":conditions("applies_when"),"does_not_apply":conditions("does_not_apply"),
-            "steps":conditions("steps"),"verification":phrase("verification")})
+            "steps":conditions("steps"),"verification":phrase("verification")}
+        if old_text is not None:
+            h.scrub_check(old_text)
+            must(not any(pattern.search(old_text) for pattern in (h.AUTO_HOLD,redline())),
+                 "previous skill outside review policy")
+            payload.update(previous_skill=old_text,proposed_skill=combined)
+        verdict=quality_reviewer(payload)
         checks["model_review"]=isinstance(verdict,dict) and verdict.get("passed") is True
         if not checks["model_review"]:
             detail=verdict.get("reason") if isinstance(verdict,dict) else None
@@ -459,6 +475,18 @@ def process(h,row,a,run):
     meta["maturity"]=maturity or "trial"
     if maturity=="trial":
         meta["isolated_trial"]=True
+    if r["scope"]=="private" and (gate=="replay" or report["checks"].get("model_review") is True):
+        with db(h) as c:
+            if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='observed_queue'").fetchone():
+                observation=c.execute("SELECT family FROM observed_queue WHERE id=? AND digest=?",
+                                      (eid,sha(raw.encode()))).fetchone()
+                if observation:
+                    meta["observed_method"]=True
+                    if observation[0]:
+                        import mac_checks
+                        final_kind=mac_checks.family({"description":description,"steps":draft})
+                        if final_kind==observation[0]:
+                            meta["task_family"]=final_kind
     meta["evaluation_level"]="L1"
     tag=f"skill-{name}-{v}"
     must(h.git("show-ref","--verify","--quiet",f"refs/tags/{tag}",allow_fail=True).returncode==1,"release tag collision")
