@@ -66,7 +66,7 @@ def private_drafts(h,*,details=False):
         if not c.execute("SELECT 1 FROM sqlite_master WHERE name='auto_draft'").fetchone():
             return {"count":0}
         rows=c.execute("""SELECT d.family,d.proposal,d.stamp,
-              CASE WHEN EXISTS (SELECT 1 FROM auto_jobs n WHERE n.source=j.source
+              CASE WHEN j.status='released' OR EXISTS (SELECT 1 FROM auto_jobs n WHERE n.source=j.source
                    AND n.uri=j.uri AND n.stamp>j.stamp AND n.status NOT IN ('retry','discovered','dead-letter'))
                    THEN 'superseded' WHEN s.state='missing' THEN 'source_missing' ELSE 'active' END
               FROM auto_draft d LEFT JOIN auto_jobs j ON j.id=d.job_id

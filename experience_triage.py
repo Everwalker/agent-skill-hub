@@ -162,6 +162,7 @@ OTHER_UNRUN=re.compile(
 SCOPE_HINT=re.compile(r"^(?:Description|Applies when|Does not apply) \(not evidence\): ")
 
 def conflicts(line,*,structured=False):
+    scope=bool(SCOPE_HINT.match(line))
     line=SCOPE_HINT.sub("",line)
     if has_observation(line) or OTHER_UNRUN.fullmatch(line.rstrip(".。")):
         return False
@@ -174,6 +175,10 @@ def conflicts(line,*,structured=False):
     # Structured accounts can include hypotheses alongside recorded actions.
     if structured:
         return False
+    # Prerequisites in an adapter's scope label describe applicability. Keep
+    # checking negative results and all explicit evidence markers on that line.
+    if scope:
+        line=re.sub(r"(?i)\brequire(?:s|d|ments?)?\b","",line)
     line=re.sub(r"(?i)\bdo not rely on\b","",line)
     return bool(MARKER.search(line) or CONFLICT.search(line) or hypothetical(line))
 

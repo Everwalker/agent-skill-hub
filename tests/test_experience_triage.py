@@ -58,11 +58,13 @@ class Triage(unittest.TestCase):
             return dict(route="candidate",reason="verified_observations",evidence_lines=[1,2],procedure=skill())
         good="Observed result: 3 tests passed."
         for line in ("Do not rely on total row counts","Compare the relative error","0 errors",
-                     "Other platform: not tested"):
+                     "Other platform: not tested",
+                     "Does not apply (not evidence): Weighted windows require different accounting."):
             with self.subTest(line=line):
                 self.assertEqual(choose(answer,Projection((good,line)),{})[0],"candidate")
         for tail in ("step\n"*88+"1 failed","x"*500+" not run","Description (not evidence): 1 failed",
-                     "Compare the relative error, 1 failed","0 errors, tests not run"):
+                     "Compare the relative error, 1 failed","0 errors, tests not run",
+                     "Does not apply (not evidence): Required tests failed."):
             with self.subTest(tail=tail[-40:]):
                 projection=project(good+"\nCompare both exports by key.\n"+tail,scrub)
                 self.assertEqual(choose(answer,projection,{})[0],"needs_evidence")
