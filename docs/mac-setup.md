@@ -1,4 +1,4 @@
-# macOS 三端无人值守安装 · v1.3.0
+# macOS 三端无人值守安装 · v1.4.0
 
 已有部署请直接阅读[旧版升级](#旧版升级)。首次安装请从已克隆、含发布标签的源码根目录开始，在同一个 macOS 用户的 zsh 中按顺序执行。每段如有报错，先停下排查。运行库会自动提交技能、创建标签、发布到 OpenViking 私有库并同步到三端。先备份现有宿主配置和技能目录，只接入获准交给指定模型处理的数据。原生试用会使用各客户端的登录和模型配额。
 
@@ -19,7 +19,7 @@ for c in codex hermes agy; do test -x "$HOME/.local/bin/$c" || echo "缺少 $c";
 test -d "$HOME/.hermes" || echo "请初始化 Hermes"
 ```
 
-前两条应分别无输出、显示 `v1.3.0`。若当前分支不同，在干净源码中执行 `git switch --detach v1.3.0`。以下路径应尚未使用，不要复用已有服务的目录。
+前两条应分别无输出、显示 `v1.4.0`。若当前分支不同，在干净源码中执行 `git switch --detach v1.4.0`。以下路径应尚未使用，不要复用已有服务的目录。
 
 ## 2. 建立独立运行库
 
@@ -30,7 +30,7 @@ D="$(dirname "$R")"
 G="$HOME/.skillhub-gateway"
 # 已按 README 建库时只复核，不覆盖已有目录
 if [ ! -e "$R" ]; then
-  python3 provision_runtime.py init "$R" --ref v1.3.0 --apply
+  python3 provision_runtime.py init "$R" --ref v1.4.0 --apply
 fi
 python3 -B "$R/skillctl" validate
 git -C "$R" remote
@@ -91,7 +91,7 @@ python3 tooling/install_macos_daily.py --handsfree
 python3 tooling/install_macos_daily.py --handsfree --apply
 ```
 
-安装器为 Codex 和 Antigravity 添加全局 MCP 及 SessionStart/Stop 钩子。需要额外工作区时，在预检和安装命令中都追加 `--capture-root "/绝对路径/已有目录"`，可重复。已有 DailyAdapter、备份或同名 MCP 时先核对旧部署，勿直接覆盖。重开宿主会话并完成信任确认。Hermes 由学习器直接处理，预留 `~/.hermes/profiles/skillhub-pilot` 给隔离试用。
+安装器为 Codex 和 Antigravity 添加全局 MCP 及 SessionStart/Stop 钩子。需要额外工作区时，在预检和安装命令中都追加 `--capture-root "/绝对路径/已有目录"`，可重复。已有 DailyAdapter、备份或同名 MCP 时先核对旧部署，勿直接覆盖。重开宿主会话并完成信任确认。Hermes 的后台回流由学习器处理。任务工具需用户另行[安装 Hermes 插件](../tooling/hermes-skillhub/README.md)，仅开放给本机 CLI。Antigravity 无界面调用见[会话权限](task-learning.md#antigravity-无界面调用)。预留 `~/.hermes/profiles/skillhub-pilot` 给隔离试用。
 
 ## 5. 启动和常驻
 
@@ -172,7 +172,9 @@ tmux -L skillhub send-keys -t gateway C-c
 
 ## 旧版升级
 
-以下步骤适用于已经按 v1.2.0 指南部署的三端自动模式。先等待正在进行的试用结束，按第 7 节停写并备份，再从源码目录执行 [README 中的运行库更新命令](../README.md#5-升级暂停与卸载)。保留原来的 `since`、`mac_since`、采集目录和身份。程序更新会带上 `ov_roles.py`，不会重写其他应用的配置。不要再次运行首次安装器。
+从 v1.2.0 或 v1.3.0 升级到 v1.4.0 时，先等待正在进行的试用结束，按第 7 节停写并备份，再从源码目录执行 [README 中的运行库更新命令](../README.md#5-升级暂停与卸载)。保留原来的 `since`、`mac_since`、采集目录和身份。不要再次运行首次安装器。
+
+同步更新 Mac 模型网关。第 5 节直接运行 `$R/model_gateway.py`，更新运行库后重启即可。若网关使用独立代码目录，先按[模型网关指南](model-gateway.md)更新该目录。从 v1.3.0 升级且已完成以下两项迁移时，直接进入第 3 步。
 
 ### 1. 迁移 Antigravity
 
@@ -204,7 +206,7 @@ if (not all(isinstance(v, dict) for v in new.values())
         or any(new["agent-skill-hub"].get(key) != start for key in keys)
         or any(new.get(k) != v for k, v in config.items() if k not in keys)):
     raise SystemExit("配置含其他需要单独处理的条目")
-backup = path.with_name("hooks.before-skillhub-1.3.0.json")
+backup = path.with_name("hooks.before-skillhub-1.4.0.json")
 _private_write(backup, old)
 _private_write(path, (json.dumps(new, ensure_ascii=False, indent=2) + "\n").encode(), expected=old)
 print("已迁移，原文件备份在", backup)

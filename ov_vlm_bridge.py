@@ -140,7 +140,13 @@ def complete_review(cfg,args):
         if getattr(choice,"finish_reason",None) in ("length","max_tokens","incomplete","failed","cancelled","in_progress"):
             raise offline("inference_unavailable")
         return sdk_message(choice.message,{t["function"]["name"] for t in args["tools"]})
-    except (ValueError,TypeError,KeyError,AttributeError,IndexError):
+    except (ValueError,TypeError,KeyError,AttributeError,IndexError) as exc:
+        # Log fixed diagnostic codes only. SDK errors can include private arguments.
+        codes={"unsupported review calls":"batch_size","unexpected review function":"unknown_tool",
+               "invalid review call":"call_shape","invalid review call arguments":"arguments",
+               "invalid review content":"content","empty review response":"empty"}
+        code="json" if isinstance(exc,json.JSONDecodeError) else codes.get(str(exc),"message")
+        print("review_contract:"+code,file=sys.stderr,flush=True)
         raise offline("review_contract") from None
 
 def main():

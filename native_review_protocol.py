@@ -3,6 +3,7 @@ import json
 import re
 
 NAMES={"skills_list","skill_view","skillhub_propose"}
+MAX_CALLS=3
 MAX_BODY=200_000
 ID=re.compile(r"[A-Za-z0-9_-]{1,120}\Z")
 TEXT_FIELDS=("description","goal","verification")
@@ -26,7 +27,8 @@ TOOLS={
       "route":{"type":"string","enum":["candidate","needs_evidence","project_only","not_reusable"]},
       "reason":{"type":"string","enum":["verified_observations","structured_experience","no_observed_outcome","mixed_scope","insufficient_evidence",
                          "unconfirmed_boundary","environment_specific","permission_bound","one_off_fact","no_transferable_procedure"]},
-      "evidence_lines":{"type":"array","items":{"type":"integer"},"maxItems":5},
+      "evidence_lines":{"type":"array","items":{"type":"integer","minimum":1},"maxItems":5,
+                        "description":"Use experience_lines line IDs for actual results. Leave empty for no_observed_outcome or skip."},
       "procedure":{"anyOf":[PROC,{"type":"null"}]},
     },("route","reason","evidence_lines","procedure")),
 }
@@ -34,7 +36,7 @@ TOOLS={
 def calls(items,allow):
     if items is None:
         return []
-    if not isinstance(items,list) or len(items)>3:
+    if not isinstance(items,list) or len(items)>MAX_CALLS:
         raise ValueError("unsupported review calls")
     output=[]
     for row in items:

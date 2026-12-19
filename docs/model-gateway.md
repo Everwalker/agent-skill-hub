@@ -6,7 +6,7 @@
 
 ## 生产部署
 
-开发版的独立网关目录需要同一版本的六个程序文件，包括 `model_gateway.py`、`learner_state.py`、`hub_v3.py`、`ov_vlm_bridge.py`、`ov_hub.py` 和 `native_review_protocol.py`。升级时保留原策略和账号配置。在该目录使用网关解释器运行 `python -B -c 'import model_gateway, learner_state, hub_v3, ov_vlm_bridge, ov_hub, native_review_protocol'` 检查依赖，再恢复服务。导入成功不能证明推理成功。
+升级到 v1.4.0 时，Mac 模型网关与学习器须同时更新并重启。独立网关目录需要同一版本的六个程序文件，包括 `model_gateway.py`、`learner_state.py`、`hub_v3.py`、`ov_vlm_bridge.py`、`ov_hub.py` 和 `native_review_protocol.py`。升级时保留原策略和账号配置。在该目录使用网关解释器运行 `python -B -c 'import model_gateway, learner_state, hub_v3, ov_vlm_bridge, ov_hub, native_review_protocol'` 检查依赖，再恢复服务。导入成功不能证明推理成功。
 
 1. 为网关和学习器使用不同系统账号。网关账号是现有 OpenViking 配置和模型凭据的持有者。学习器账号只持有其自己的 OpenViking 读/发布凭据，不得读取或修改网关代码、配置或启动文件；网关解释器、依赖和 Python 导入路径也不得被学习器修改。不要把网关直接指向学习器可写的 Git 工作区。
 2. 建立只包含网关和学习器的专用组，由网关拥有一个短、实际路径（不能通过软链接）的 socket 目录，目录模式 `2750`（组可读和穿越，不可写）。确保 macOS ACL 等不授予其他账号写权限。网关创建模式 `0660` 的 socket。

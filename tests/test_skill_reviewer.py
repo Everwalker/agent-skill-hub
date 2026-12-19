@@ -109,6 +109,28 @@ class ToolLoopTest(unittest.TestCase):
                       json.loads(complete.seen[2][-1]["content"])["content"])
         self.assertEqual(len(complete.seen), 3)
 
+    def test_call_limit_and_numbered_outcome(self):
+        calls = [call(str(i), "skills_list", {}) for i in range(4)]
+        self.assertEqual(len(proto.calls(calls[:3], proto.NAMES)), 3)
+        with self.assertRaises(ValueError):
+            proto.sdk_message({"tool_calls": calls}, proto.NAMES)
+        lines = ("Read the saved output and quote the test count.", "Observed result: 41 tests passed.")
+        for ids, expected in [([2], "candidate"), ([1], "needs_evidence")]:
+            complete = scripted({"tool_calls": [call("proposal", "skillhub_propose",
+                                                    dict(CANDIDATE, evidence_lines=ids))]})
+            route, _, procedure = reviewer.triage.choose(
+                lambda data: reviewer.run_tool_loop(complete, data, self.reader),
+                reviewer.triage.Projection(lines), {})
+            self.assertEqual((route, procedure), (expected, PROPOSAL))
+            self.assertIn("never more than 3", complete.seen[0][0]["content"])
+
+    def test_method_without_outcome_keeps_draft(self):
+        draft = dict(CANDIDATE, route="needs_evidence", reason="no_observed_outcome", evidence_lines=[])
+        complete = scripted({"tool_calls": [call("draft", "skillhub_propose", draft)]})
+        data = {"experience_lines": [{"line": 1, "text": "Read saved output and quote its test count."}]}
+        self.assertEqual(reviewer.run_tool_loop(complete, data, self.reader), draft)
+        self.assertIn("needs_evidence / no_observed_outcome", complete.seen[0][0]["content"])
+
     def test_rejects_unadvertised_tool_names(self):
         complete = scripted({"role": "assistant", "content": None,
                              "tool_calls": [call("call_one", "read_file", {"path": "SKILL.md"})]})
@@ -447,21 +469,17 @@ class DirectHTTPEndpointTest(unittest.TestCase):
                 reviewer.http_backend(endpoint, "local-planner")
 
     def test_review_transport_refuses_proxies_and_redirects(self):
-        built = []
-        real_build = urllib.request.build_opener
-
-        def spy(*handlers):
-            opener = real_build(*handlers)
-            built.append(handlers)
-            return opener
-
-        with patch("urllib.request.build_opener", spy), patch("urllib.request.urlopen") as urlopen:
+        refusal = urllib.error.HTTPError("http://localhost/", 401, "Unauthorized", {}, None)
+        self.addCleanup(refusal.close)
+        with patch("urllib.request.build_opener") as build, patch("urllib.request.urlopen") as urlopen:
+            build.return_value.open.side_effect = refusal
             complete = reviewer.http_backend("http://127.0.0.1:8000/v1/chat/completions", "local-planner")
             with self.assertRaises(Offline):
                 complete([{"role": "user", "content": "Disposable fictional example."}],
                          [proto.TOOLS["skills_list"]])
-        self.assertEqual(len(built), 1)
-        proxy_handler, redirect_handler = built[0]
+        build.assert_called_once()
+        self.assertTrue(refusal.closed)
+        proxy_handler, redirect_handler = build.call_args.args
         self.assertIs(type(proxy_handler), urllib.request.ProxyHandler)
         self.assertEqual(proxy_handler.proxies, {})
         self.assertIs(type(redirect_handler), hub_v3.NoRedirect)

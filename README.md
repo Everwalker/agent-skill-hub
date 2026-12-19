@@ -4,15 +4,13 @@
 
 项目首先要让用户在同类任务中少做重复指导和纠错。我们希望三个客户端能主动找到同一份方法，各自依据工具条件和验证结果使用它。详见[项目目标、使用边界与成效衡量](docs/project-goals.md)。
 
-**开发版**　已增加[任务检索、按端试用与纠错反馈](docs/task-learning.md)。同一个版本可以在一个客户端正式使用、另一个客户端只读试用。OpenViking 全局自动发布仍要求独立对照和三端验证。
-
-**正式版**　下文的下载和安装步骤对应 v1.3.0。该标签不含开发版功能。
+**v1.4.0**　新增[任务检索、按端试用与纠错反馈](docs/task-learning.md)。同一个版本可以在一个客户端正式使用、另一个客户端只读试用。OpenViking 全局自动发布仍要求独立对照和三端验证。
 
 Agent Skill Hub 是一个在本机运行的 Python 工具。它从 OpenViking 经验、会话结束时提交的方法和 Hermes 新增技能中整理可复用步骤，生成带适用条件、排除项和验收方法的 `SKILL.md`。本地 Git 保存每个版本，SQLite 记录处理进度，OpenViking 负责私有检索与分发。
 
-[下载 v1.3.0](https://github.com/Everwalker/agent-skill-hub/releases/tag/v1.3.0) · [首次安装](docs/mac-setup.md) · [旧版升级](docs/mac-setup.md#旧版升级) · [验收规则](docs/mac-handsfree.md) · [故障与回退](docs/operations.md)
+[下载 v1.4.0](https://github.com/Everwalker/agent-skill-hub/releases/tag/v1.4.0) · [首次安装](docs/mac-setup.md) · [旧版升级](docs/mac-setup.md#旧版升级) · [验收规则](docs/mac-handsfree.md) · [故障与回退](docs/operations.md)
 
-**从 v1.2.0 升级**请在更新运行库后检查 Antigravity 钩子和 Hermes 试用档案。更新程序会保留旧配置，已有安装无需重跑首次安装器。
+**升级到 v1.4.0** 时同步更新运行库和 Mac 模型网关。从 v1.2.0 升级还需检查 Antigravity 钩子和 Hermes 试用档案。更新程序会保留旧配置，已有安装无需重跑首次安装器。
 
 ## 它能帮你做什么
 
@@ -26,13 +24,7 @@ Agent Skill Hub 是一个在本机运行的 Python 工具。它从 OpenViking �
 | 试用 | 在三个独立环境中检查实际读取、工具操作和结果，按标签与包摘要核验 |
 | 分发 | 三端均通过后才自动晋升。私有库回读成功后同步原生目录，遇到手改文件保留原件 |
 
-**适用范围**　v1.3.0 的三端自动模式面向 macOS，实测环境为 Apple Silicon。内置五类独立评估，覆盖导出清单对账、回归测试统计、功率守恒、分域温度标记核对和任务状态与回执核对。温度题只核对给定数据与标记，不能证明仿真求解正确。其他方法可以保留为草案。真实工作中的命中率与长期收益仍需观察。Linux 和 Windows 的完整服务流程尚未验证。
-
-### v1.3.0 有哪些变化
-
-- Codex 能识别嵌套工具调用的宿主完成记录。只有方法、缺少可靠结果时，评审不能直接将其晋升为已验证技能。
-- Antigravity 改用具名钩子组，使用统计跳过工作副本。Hermes 仅在试用期间临时接入专用档案。
-- `mac-status` 分端显示交接、试用和加载记录，并把需要处理的故障与草案提示分开。支持单用户 OpenViking 的[可选读写代理](docs/mac-handsfree.md#同用户单密钥部署)。
+**适用范围**　v1.4.0 的三端自动模式面向 macOS。内置五类独立评估，覆盖导出清单对账、回归测试统计、功率守恒、分域温度标记核对和任务状态与回执核对。温度题只核对给定数据与标记，不能证明仿真求解正确。其他方法可以保留为草案。真实工作中的命中率与长期收益仍需观察。Linux 和 Windows 的完整服务流程尚未验证。
 
 ## 1. 下载和离线检查
 
@@ -41,21 +33,21 @@ Agent Skill Hub 是一个在本机运行的 Python 工具。它从 OpenViking �
 ```sh
 git --version
 python3 --version
-git clone --branch v1.3.0 https://github.com/Everwalker/agent-skill-hub.git
+git clone --branch v1.4.0 https://github.com/Everwalker/agent-skill-hub.git
 cd agent-skill-hub
 git describe --tags --exact-match
 python3 skillctl validate
 python3 skillctl doctor
 ```
 
-正常情况下会看到 `v1.3.0` 和 `registry validated`。`doctor` 显示各端目录及 OpenViking CLI 的发现情况。此时没有后台服务，也不会调用模型或发布技能。
+正常情况下会看到 `v1.4.0` 和 `registry validated`。`doctor` 显示各端目录及 OpenViking CLI 的发现情况。此时没有后台服务，也不会调用模型或发布技能。
 
-也可以从 [Release 页面](https://github.com/Everwalker/agent-skill-hub/releases/tag/v1.3.0) 下载 `agent-skill-hub-1.3.0.zip` 和 `SHA256SUMS`，放在同一目录后执行以下命令。ZIP 适合阅读和离线检查。**部署和升级请使用上面的 Git 克隆**，它保留了版本标签和历史。
+也可以从 [Release 页面](https://github.com/Everwalker/agent-skill-hub/releases/tag/v1.4.0) 下载 `agent-skill-hub-1.4.0.zip` 和 `SHA256SUMS`，放在同一目录后执行以下命令。ZIP 适合阅读和离线检查。**部署和升级请使用上面的 Git 克隆**，它保留了版本标签和历史。
 
 ```sh
 shasum -a 256 -c SHA256SUMS
-unzip agent-skill-hub-1.3.0.zip
-cd agent-skill-hub-1.3.0
+unzip agent-skill-hub-1.4.0.zip
+cd agent-skill-hub-1.4.0
 python3 skillctl validate
 ```
 
@@ -67,8 +59,8 @@ python3 skillctl validate
 
 ```sh
 R="$HOME/Library/Application Support/AgentSkillHub/OpenViking/registry"
-python3 provision_runtime.py init "$R" --ref v1.3.0
-python3 provision_runtime.py init "$R" --ref v1.3.0 --apply
+python3 provision_runtime.py init "$R" --ref v1.4.0
+python3 provision_runtime.py init "$R" --ref v1.4.0 --apply
 python3 "$R/skillctl" validate
 git -C "$R" remote
 ```
@@ -90,7 +82,7 @@ python3 tooling/install_macos_daily.py --handsfree
 python3 tooling/install_macos_daily.py --handsfree --apply
 ```
 
-默认只允许符合规则的独立会话。若要接入项目，请在**首次执行上述两条命令时**都追加 `--capture-root "$HOME/Projects/example"`，替换为真实存在的目录。可重复指定。此范围只限制直接收尾适配器，OpenViking 的经验范围由其自身集成和账号决定。Hermes 的技能回流与使用统计由后台处理。
+默认只允许符合规则的独立会话。若要接入项目，请在**首次执行上述两条命令时**都追加 `--capture-root "$HOME/Projects/example"`，替换为真实存在的目录。可重复指定。此范围只限制直接收尾适配器，OpenViking 的经验范围由其自身集成和账号决定。Hermes 的技能回流与使用统计由后台处理。如需本机 CLI 参与任务检索、反馈与保存，请主动[安装并限制 Hermes 插件](tooling/hermes-skillhub/README.md)，不要向消息端开放。
 
 已有适配器时安装器会拒绝覆盖。省略 `--handsfree` 会使用旧的独立会话直接安装流程，不具备本页描述的三端晋升要求。
 
@@ -122,14 +114,14 @@ git -C "$R" tag --list 'skill-learned-*'
 
 1. 先停止学习器和网关。备份运行库、隐藏的 `.git` 和 `.skillhub-state`、运行配置以及客户端原配置。记录当前程序版本。
 2. 在干净源码目录执行下方命令。升级只同步程序清单，保留私有技能和已有工作记录。
-3. 按[旧版升级指南](docs/mac-setup.md#旧版升级)迁移钩子、确认试用档案暂停状态，再恢复服务。保留已有 `since`、`mac_since` 和采集范围。尚未启用三端模式的用户需先完成三端配置。
+3. 按[旧版升级指南](docs/mac-setup.md#旧版升级)同步更新 Mac 模型网关、按需迁移钩子并确认试用档案暂停状态，再恢复服务。保留已有 `since`、`mac_since` 和采集范围。尚未启用三端模式的用户需先完成三端配置。
 
 ```sh
 R="$HOME/Library/Application Support/AgentSkillHub/OpenViking/registry"
 git fetch origin --tags
-git switch --detach v1.3.0
-python3 provision_runtime.py update "$R" --ref v1.3.0
-python3 provision_runtime.py update "$R" --ref v1.3.0 --apply
+git switch --detach v1.4.0
+python3 provision_runtime.py update "$R" --ref v1.4.0
+python3 provision_runtime.py update "$R" --ref v1.4.0 --apply
 python3 "$R/skillctl" validate
 ```
 
