@@ -234,3 +234,57 @@ class TaskFlow(unittest.TestCase):
         with q.db(self.h) as c:
             self.assertEqual(c.execute("SELECT consumed FROM mac_budget WHERE kind='native'").fetchone(),(1,))
             self.assertEqual(c.execute("SELECT count(*) FROM mac_verified").fetchone(),(0,))
+
+    def test_blind_draft_replay_requires_independent_answers_and_review(self):
+        import experience_triage as triage
+        import turn_review
+        name="learned-sort-window-spans"
+        source="## Approach\nSort the time windows by their starting times.\nMethod only. No independently confirmed test result."
+        record=dict(self.f.draft(None),skill=name,id="auto-synthetic",scope="private",result="unverified",
+                    agent="other",_maturity="auto-draft")
+        del record["name"]
+        record.update(description="Count time windows with strictly increasing integer endpoints.",
+                      steps=["Check the endpoints and count valid windows."],
+                      applies_when=["A list of time windows is available."],
+                      does_not_apply=["Weighted windows."],verification="Compare against an independent count.")
+        with q.db(self.h) as c:
+            c.execute(turn_review.SCHEMA)
+            c.execute("INSERT INTO turn_signals VALUES ('signal',1,'hermes','host-method',?)",(source,))
+            c.execute("""INSERT INTO auto_jobs(id,uri,source,status,stamp,content_sha)
+                  VALUES('draft','signal','native-turn','needs_evidence',1,?)""",(q.sha(source.encode()),))
+            triage.remember(c,"draft","native-turn","signal",1,"needs_evidence","no_observed_outcome",
+                            triage.project(source,self.h.scrub_check),record)
+            raw=c.execute("SELECT proposal FROM auto_draft WHERE job_id='draft'").fetchone()[0]
+        cfg={"mac_since":"start","model":{"type":"gateway","socket":"/tmp/test.socket"}}
+        (self.h.ROOT.parent/"runtime.json").write_text(json.dumps(cfg))
+        rows=[dict(task="Count valid windows",input={"windows":x},expected={"total":len(x)})
+              for x in ([[1,2]],[[1,3],[2,4]])]
+        case=dict(skill=name,proposal_sha256=q.sha(raw.encode()),cases=rows)
+        with patch("model_gateway.GatewayFollow") as route:
+            self.assertEqual(policy.check_method(self.h,case)["action"],"preview")
+            for bad in (dict(case,cases=rows[:1]*2),dict(case,proposal_sha256="a"*64)):
+                with self.assertRaises(ValueError):
+                    policy.check_method(self.h,bad,True)
+            route.assert_not_called()
+            client=route.return_value
+            client.model="local-test"
+            client.factory.return_value=lambda payload:{"total":True}
+            with self.assertRaisesRegex(ValueError,"mismatch"):
+                policy.check_method(self.h,case,True)
+            self.assertFalse((self.h.ROOT/"catalog"/(name+".json")).exists())
+            def ask(payload):
+                if "reference" in payload:
+                    self.assertNotIn("expected",payload)
+                    return dict(total=len(payload["input"]["windows"]))
+                self.assertEqual(payload["skill"],name)
+                return {"passed":True}
+            client.factory.return_value=ask
+            result=policy.check_method(self.h,case,True)
+            self.assertEqual(result["status"],"released")
+            self.assertFalse(result["host_verified"])
+            meta=self.h.read_json(self.h.ROOT/"catalog"/(name+".json"))
+            self.assertTrue(meta["observed_method"])
+            self.assertEqual(policy.decision(self.h,"hermes",meta),("trial",False))
+            self.assertEqual(policy.summary(self.h)["verified"],0)
+            with self.assertRaises(ValueError):
+                policy.check_method(self.h,case,True)

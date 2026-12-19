@@ -566,7 +566,7 @@ def main():
     if sys.argv[1:2] and sys.argv[1].startswith("task-"):
         import task_assist
         task_assist.register(sub,sys.modules[__name__])
-    if sys.argv[1:2]==["host-check"]:
+    if sys.argv[1:2] and sys.argv[1] in ("host-check","method-check"):
         import host_policy
         host_policy.register(sub,sys.modules[__name__])
     if sys.argv[1:2] and sys.argv[1].startswith("ov-"):

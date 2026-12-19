@@ -65,12 +65,14 @@ def private_drafts(h,*,details=False):
     with q.db(h) as c:
         if not c.execute("SELECT 1 FROM sqlite_master WHERE name='auto_draft'").fetchone():
             return {"count":0}
+        c.execute("CREATE TABLE IF NOT EXISTS method_replays(job TEXT PRIMARY KEY, evidence TEXT NOT NULL)")
         rows=c.execute("""SELECT d.family,d.proposal,d.stamp,
               CASE WHEN j.status='released' OR EXISTS (SELECT 1 FROM auto_jobs n WHERE n.source=j.source
                    AND n.uri=j.uri AND n.stamp>j.stamp AND n.status NOT IN ('retry','discovered','dead-letter'))
                    THEN 'superseded' WHEN s.state='missing' THEN 'source_missing' ELSE 'active' END
               FROM auto_draft d LEFT JOIN auto_jobs j ON j.id=d.job_id
-              LEFT JOIN mac_source_checks s ON s.job=d.job_id""").fetchall()
+              LEFT JOIN mac_source_checks s ON s.job=d.job_id
+              WHERE NOT EXISTS (SELECT 1 FROM method_replays r WHERE r.job=d.job_id)""").fetchall()
     saved=blocked=0
     flags=collections.Counter()
     for family,raw,stamp,disposition in rows:

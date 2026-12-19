@@ -92,7 +92,7 @@ def finish(h, agent, sid, task_id, reminded, outcome, used=None):
 def _counts():
     return dict(tasks=0, finished=0, reminded=0, eligible=0, unknown=0, not_applicable=0,
                 success=0, failure=0, skipped=0, outcome_unknown=0,
-                used=0, unused=0, usage_unknown=0)
+                used=0, unused=0, usage_unknown=0, usage_inconsistent=0)
 
 
 def _rates(counts):
@@ -116,6 +116,12 @@ def summary(h):
             SELECT agent, category_hash, skill_hash, version, mode, selection, used, reminded, outcome,
                    count(*), min(started_at), max(coalesce(finished_at, started_at))
             FROM task_metrics GROUP BY 1,2,3,4,5,6,7,8,9 ORDER BY 1,2,3,4,5,6,7,8,9"""):
+            # Clients occasionally report "used" for their own method even
+            # when no skill was returned. Keep the raw row, flag it, and do
+            # not count it as Skill Hub reuse in any breakdown.
+            impossible = bool(used and (mode not in {"trial", "verified"} or not skill or not version))
+            if impossible:
+                used = None
             buckets = [groups["by_selection"].setdefault(selection, _counts())]
             version_counts = None
             if selection != "synthetic":
@@ -128,6 +134,8 @@ def summary(h):
                                 groups["by_mode"].setdefault(mode, _counts())])
             for counts in buckets:
                 counts["tasks"] += n
+                if impossible:
+                    counts["usage_inconsistent"] += n
                 counts[{None: "usage_unknown", 0: "unused", 1: "used"}[used]] += n
                 if outcome is not None:
                     counts["finished"] += n

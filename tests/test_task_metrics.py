@@ -83,6 +83,15 @@ class TaskMetricsTests(unittest.TestCase):
                 metrics.finish(*self.key, *report)
         self.assertEqual(metrics.summary(self.h)["finished"], 0)
 
+    def test_unmatched_success_is_not_reuse(self):
+        metrics.begin(*self.key,"audit",mode="none")
+        metrics.finish(*self.key,"no","success",True)
+        summary=metrics.summary(self.h)
+        self.assertEqual((summary["success"],summary["used"],summary["usage_inconsistent"]),(1,0,1))
+        self.assertIsNone(summary["usage_rate"])
+        self.assertEqual(summary["by_version"][0]["success"],0)
+        self.assertEqual(summary["by_agent"]["codex"]["usage_unknown"],1)
+
     def test_selection_and_version_attribution(self):
         for i, (selection, used) in enumerate([
             ("automatic", True), ("named", False), ("named", None), ("synthetic", True)
