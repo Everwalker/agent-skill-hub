@@ -77,6 +77,19 @@ def track(d,agent,event,n=1):
         (now//86400,agent,event,n,now))
     d.execute("DELETE FROM handoff_stats WHERE day<?",(now//86400-30,))
 
+def reject_class(exc):
+    if isinstance(exc,(OSError,sqlite3.Error)):
+        return "reject_internal"
+    message=str(exc).lower()
+    if any(word in message for word in ("grant","enrolled")):
+        return "reject_grant"
+    if any(word in message for word in ("policy","scope","private","sanitized","result claims","unsafe")):
+        return "reject_policy"
+    if isinstance(exc,(TypeError,KeyError)) or any(word in message for word in
+            ("schema","length","vague","name","need","invalid")):
+        return "reject_schema"
+    return "reject_internal"
+
 def expire(d):
     cutoff=stamp()-180
     for agent,count in d.execute("SELECT agent,count(*) FROM queue WHERE state='handoff' AND created<? GROUP BY agent",(cutoff,)).fetchall():
@@ -435,6 +448,7 @@ def mcp(agent):
                         result["tools"].extend(task_assist.tools())
             elif (method=="tools/call" and turn_review.handsfree()
                   and params.get("name") in ("skillhub_find","skillhub_outcome")):
+                row=None
                 try:
                     args=params.get("arguments")
                     check(isinstance(args,dict),"invalid arguments")
@@ -447,10 +461,22 @@ def mcp(agent):
                     check(row,"invalid grant")
                     import task_assist
                     output=task_assist.call(H,agent,row[0],params["name"],args)
+                    # Scoped anonymous aggregate only: no task text, IDs or raw exceptions.
+                    try:
+                        with db() as d:
+                            track(d,agent,"find_called" if params["name"]=="skillhub_find" else "outcome_called")
+                    except (ValueError,OSError,sqlite3.Error):
+                        pass
                     error=False
                 except (ValueError,TypeError,KeyError,OSError,sqlite3.Error,ImportError):
                     output={"state":"unavailable","reason":"invalid request or unavailable task assistance"}
                     error=True
+                    if "row" in locals() and row:
+                        try:
+                            with db() as d:
+                                track(d,agent,"find_rejected" if params["name"]=="skillhub_find" else "outcome_rejected")
+                        except (ValueError,OSError,sqlite3.Error):
+                            pass
                 result={"content":[{"type":"text","text":json.dumps(output,ensure_ascii=False)}],"isError":error}
             elif method=="tools/call" and params.get("name")=="skillhub_save":
                 a=params["arguments"]
@@ -462,6 +488,7 @@ def mcp(agent):
                         try:
                             with db() as d:
                                 track(d,agent,"rejected")
+                                track(d,agent,reject_class(ex))
                         except (ValueError,OSError,sqlite3.Error):
                             pass
                 result={"content":[{"type":"text","text":json.dumps(output,ensure_ascii=False)}],"isError":error}

@@ -135,12 +135,16 @@ def previous_content(h,event_id,digest):
         # Only completed decisions count. Pending evidence and transient failures stay open.
         return c.execute("""SELECT 1 FROM auto_jobs WHERE content_sha=? AND id<>?
                           AND source=(SELECT source FROM auto_jobs WHERE id=?)
-                          AND status IN ('released','duplicate','duplicate input','skipped','done',
+                          AND status IN ('released','duplicate','duplicate input','duplicate_input','skipped','done',
                               'not reusable','not_reusable','project_only','blocked','held',
                               'held by the benchmark review')
                           LIMIT 1""",(digest,event_id,event_id)).fetchone() is not None
 
+STATUS_ALIASES={"not reusable":"not_reusable","duplicate input":"duplicate_input",
+                "skipped sensitive input":"skipped_sensitive_input"}
+
 def mark(h,event_id,status):
+    status=STATUS_ALIASES.get(status,status)
     with store(h) as c:
         c.execute("UPDATE auto_jobs SET status=?,retry_at=0,error_code='' WHERE id=?",(status,event_id))
 

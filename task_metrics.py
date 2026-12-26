@@ -92,7 +92,9 @@ def finish(h, agent, sid, task_id, reminded, outcome, used=None):
 def _counts():
     return dict(tasks=0, finished=0, reminded=0, eligible=0, unknown=0, not_applicable=0,
                 success=0, failure=0, skipped=0, outcome_unknown=0,
-                used=0, unused=0, usage_unknown=0, usage_inconsistent=0)
+                used=0, unused=0, usage_unknown=0, usage_inconsistent=0,
+                matched=0, matched_used=0, matched_unused=0, matched_unknown=0,
+                no_match=0, hint_only=0, blocked_match=0, selection_unknown=0, stale_open=0)
 
 
 def _rates(counts):
@@ -102,6 +104,8 @@ def _rates(counts):
     counts["coverage"] = eligible / applicable if applicable else None
     known = counts["used"] + counts["unused"]
     counts["usage_rate"] = counts["used"] / known if known else None
+    known_matched=counts["matched_used"]+counts["matched_unused"]
+    counts["matched_usage_rate"]=counts["matched_used"]/known_matched if known_matched else None
     return counts
 
 
@@ -112,9 +116,10 @@ def summary(h):
     first = last = None
     with db(h) as c:
         _ensure(c)
-        for agent, category, skill, version, mode, selection, used, reminder, outcome, n, start, end in c.execute("""
+        for agent, category, skill, version, mode, selection, used, reminder, outcome, n, start, end, stale in c.execute("""
             SELECT agent, category_hash, skill_hash, version, mode, selection, used, reminded, outcome,
-                   count(*), min(started_at), max(coalesce(finished_at, started_at))
+                   count(*), min(started_at), max(coalesce(finished_at, started_at)),
+                   sum(CASE WHEN finished_at IS NULL AND started_at<datetime('now', '-2 days') THEN 1 ELSE 0 END)
             FROM task_metrics GROUP BY 1,2,3,4,5,6,7,8,9 ORDER BY 1,2,3,4,5,6,7,8,9"""):
             # Clients occasionally report "used" for their own method even
             # when no skill was returned. Keep the raw row, flag it, and do
@@ -134,6 +139,18 @@ def summary(h):
                                 groups["by_mode"].setdefault(mode, _counts())])
             for counts in buckets:
                 counts["tasks"] += n
+                counts["stale_open"] += stale or 0
+                if mode in ("trial","verified") and skill and version:
+                    counts["matched"] += n
+                    counts[{None:"matched_unknown",0:"matched_unused",1:"matched_used"}[used]] += n
+                elif mode=="none":
+                    counts["no_match"] += n
+                elif mode=="hint":
+                    counts["hint_only"] += n
+                elif mode in ("blocked","conflict"):
+                    counts["blocked_match"] += n
+                else:
+                    counts["selection_unknown"] += n
                 if impossible:
                     counts["usage_inconsistent"] += n
                 counts[{None: "usage_unknown", 0: "unused", 1: "used"}[used]] += n
@@ -153,6 +170,8 @@ def summary(h):
     return {**_rates(total), "source": "client_report", "independent_evidence": False,
             "first_start_utc": first, "last_event_utc": last,
             "usage_basis": "used / (used + unused)",
+            "matched_usage_basis": "matched_used / (matched_used + matched_unused)",
+            "stale_open_basis": "unfinished for 2 days, observational only; late reports remain accepted",
             "coverage_basis": "eligible / (eligible + unknown)",
             "by_version": [dict(_rates(v), skill_hash=s, version=r)
                            for (s, r), v in versions.items()],

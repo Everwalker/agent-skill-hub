@@ -134,7 +134,7 @@ def process(h,api,uri,ts,chooser,bench,review,a,event_id=None):
         raw=(api.memory(uri) if hasattr(api,"memory") else api.experience(uri))
         if ls.previous_content(h,key,hashlib.sha256(raw.encode()).hexdigest()):
             finish(h,key,"duplicate",None)
-            return {"status":"duplicate input"}
+            return {"status":"duplicate_input"}
         projection=triage.project(raw,h.scrub_check)
         info=catalog(h)
         with q.db(h) as c:

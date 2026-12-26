@@ -77,13 +77,17 @@ def reserve(h, home, host, meta, basis):
               AND t.status='installed' AND t.outcome IS NULL""",(host,target,name,tag,digest)).fetchone()
         q.must(active,"trial is not pending on this target")
         row=c.execute("SELECT attempts,resume FROM mac_attempts WHERE tag=? AND host=?",(tag,host)).fetchone()
-        q.must(not row or (row[0]<3 and row[1]<=now),"trial attempt not due")
+        transient=c.execute("SELECT kind FROM mac_native_failures WHERE tag=? AND host=?",(tag,host)).fetchone() if c.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='mac_native_failures'").fetchone() else None
+        q.must(not row or ((row[0]<3 or transient==("transient_timeout",)) and row[1]<=now),"trial attempt not due")
+        q.must(not c.execute("SELECT 1 FROM mac_host_runs WHERE target=? AND tag=? AND state='pending'",(target,tag)).fetchone(),
+               "previous native run lacks terminal evidence")
         n=1+row[0] if row else 1
         day=time.strftime("%Y-%m-%d")
         c.execute("INSERT OR IGNORE INTO mac_budget VALUES(?,?,0)",(day,"native"))
         q.must(c.execute("""UPDATE mac_budget SET consumed=consumed+1
             WHERE day=? AND kind='native' AND consumed<9""",(day,)).rowcount,"native budget deferred")
-        c.execute("INSERT OR REPLACE INTO mac_attempts VALUES(?,?,?,?)",(tag,host,n,now+600*2**(n-1)))
+        c.execute("INSERT OR REPLACE INTO mac_attempts VALUES(?,?,?,?)",(tag,host,n,now+min(86400,600*2**min(n-1,8))))
         previous=c.execute("SELECT * FROM mac_host_runs WHERE target=? AND tag=?",(target,tag)).fetchone()
         c.execute("INSERT OR REPLACE INTO mac_host_runs VALUES(?,?,?,?,?,'pending',?,?)",
                   (target,name,tag,digest,basis,now,run_id))
@@ -93,7 +97,7 @@ def reserve(h, home, host, meta, basis):
             if not c.execute("SELECT 1 FROM mac_host_runs WHERE run_id=? AND state='pending'",(run_id,)).fetchone():
                 return
             if not c.execute("DELETE FROM mac_attempts WHERE tag=? AND host=? AND attempts=? AND resume=?",
-                             (tag,host,n,now+600*2**(n-1))).rowcount:
+                             (tag,host,n,now+min(86400,600*2**min(n-1,8)))).rowcount:
                 return
             if row:
                 c.execute("INSERT INTO mac_attempts VALUES(?,?,?,?)",(tag,host,*row))
@@ -114,8 +118,23 @@ def contract_digest(prompt, data, answer):
 
 def bank_digest(c,tag,digest):
     import mac_checks
-    row=c.execute("SELECT family FROM mac_checks WHERE tag=? AND digest=?",(tag,digest)).fetchone()
-    return contract_digest(*mac_checks.fixture(row[0])) if row else None
+    row=c.execute("SELECT family,scores FROM mac_checks WHERE tag=? AND digest=?",(tag,digest)).fetchone()
+    if not row:
+        return None
+    kind,raw=row
+    if kind.startswith("suite-"):
+        import re
+        scores=json.loads(raw)
+        if (scores.get("suite_sha256")!=kind[6:] or
+            not re.fullmatch(r"[a-f0-9]{64}",str(scores.get("native_contract_sha256","")))):
+            return None
+        return scores["native_contract_sha256"]
+    fixed_contract=contract_digest(*mac_checks.fixture(kind))
+    scores=json.loads(raw)
+    if "suite_sha256" in scores and (scores["suite_sha256"]!=mac_checks.bank_signature(kind) or
+        scores.get("native_contract_sha256")!=fixed_contract):
+        return None
+    return fixed_contract
 
 
 def accepted(c,target,name,tag,digest,*,fixed=False,state="verified",legacy_case=False):

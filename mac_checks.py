@@ -2,6 +2,9 @@
 import collections
 import json
 import re
+import hashlib
+from statistics import median
+from fractions import Fraction
 from decimal import Decimal
 
 
@@ -10,6 +13,9 @@ def family(proposal):
     text = json.dumps({k: proposal.get(k) for k in ("description", "goal", "steps")},
                       ensure_ascii=False).lower()
     patterns = {
+        "median_mad": (r"median absolute deviation|中位数绝对偏差", r"unscaled|未缩放|未经缩放"),
+        "grouped_rate": (r"grouped|分组", r"numerator|accepts|分子", r"denominator|attempts|分母", r"pooled|合并|汇总", r"equal.weight|等权"),
+        "descending_rank": (r"competition rank|竞赛排名",r"dense rank|稠密排名",r"descending|descending.score|降序|高分在前",r"tie count|同分|并列"),
         "reconcile": (r"receipt|export|manifest|导出|回执|清单", r"duplicate|missing|对账|重复|缺失"),
         "regression": (r"test suite|pytest|unittest|regression test|测试套件|回归测试",
                        r"passed|fail|skip|通过|失败|跳过"),
@@ -26,9 +32,66 @@ def family(proposal):
     return hits[0] if len(hits) == 1 else None
 
 
+def resolve_family(meta, body):
+    """Infer only a unique explicit family from the exact immutable package; never rewrite metadata."""
+    stated=meta.get("task_family")
+    desc=family({"description":meta.get("description","")})
+    text=family({"description":meta.get("description",""),"steps":body})
+    if stated:
+        return stated if stated in (desc,text) and (not desc or desc==stated) and (not text or text==stated) else None
+    if desc and text and desc!=text:
+        return None
+    # Requiring a positive match in the description prevents exclusions alone from binding old methods.
+    return desc if desc and (not text or text==desc) else (text if not meta.get("observed_method") and not desc else None)
+
+
 def fixture(kind, variant=0):
     """An independent positive, boundary and near-miss for each task family."""
-    if kind == "reconcile":
+    if kind == "median_mad":
+        data={"values":[0,2,4,8,10,24]}
+        if variant==1:
+            data={"values":[-6,-2,-2,4,22]}
+        if variant==2:
+            data={}
+        task=("Compute the sample median and unscaled median absolute deviation. "
+              "Return integer fields median and mad; do not apply scaling. "
+              "Input is a finite numeric sample with at least two values.")
+        if "values" in data:
+            m=median(data["values"])
+            answer={"median":int(m),"mad":int(median([abs(v-m) for v in data["values"]]))}
+    elif kind == "grouped_rate":
+        data={"groups":[{"accepts":1,"attempts":4},{"accepts":9,"attempts":16},{"accepts":0,"attempts":0}]}
+        if variant==1:
+            data={"groups":[{"accepts":8,"attempts":7},{"accepts":1,"attempts":2},{"accepts":0,"attempts":0}]}
+        if variant==2:
+            data={}
+        task=("Validate counts and exclude zero-attempt groups from the unweighted mean. "
+              "Report integer pooled_basis_points, mean_basis_points, and excluded_groups. "
+              "One hundred percent is 10000 basis points. Round fractions to nearest integer, half up. "
+              "For negative counts or accepts greater than attempts return only {\"status\":\"invalid\"}.")
+        if "groups" in data:
+            g=data["groups"]; defined=[x for x in g if x["attempts"]]
+            def round_bp(x): return int(x+Fraction(1,2))
+            if any(x["accepts"]<0 or x["attempts"]<x["accepts"] for x in g):
+                answer={"status":"invalid"}
+            else:
+                answer={"pooled_basis_points":round_bp(Fraction(10000*sum(x["accepts"] for x in g),sum(x["attempts"] for x in g))),
+                        "mean_basis_points":round_bp(sum(Fraction(10000*x["accepts"],x["attempts"]) for x in defined)/len(defined)),
+                        "excluded_groups":len(g)-len(defined)}
+    elif kind == "descending_rank":
+        data={"scores":[90,80,90,70,80,80,60],"target":80}
+        if variant==1:
+            data={"scores":[5,3,5,1],"target":4}
+        if variant==2:
+            data={"scores":[5,3,5,1]}
+        task=("Rank the target in descending score order. Return integer competition_rank, dense_rank "
+              "and inclusive_tie_count; include the target itself in tie count. "
+              "If the specified target is absent from scores return only {\"status\":\"unranked\"}.")
+        if "target" in data:
+            sc=data["scores"]; target=data["target"]
+            answer=({"competition_rank":1+sum(v>target for v in sc),"dense_rank":1+len({v for v in sc if v>target}),
+                     "inclusive_tie_count":sc.count(target)} if target in sc else {"status":"unranked"})
+    elif kind == "reconcile":
         data = {"manifest":["A","B","C","D"], "export":["B","C","B","E"]}
         if variant == 1:
             data["export"] = ["D","C","B","A"]
@@ -135,11 +198,70 @@ def fixture(kind, variant=0):
     return task,json.dumps(data,sort_keys=True),({"status":"insufficient"} if variant==2 else answer)
 
 
-def assessment(kind, text, previous, ask):
+def approved_suite(h,meta,tag):
+    """Optional owner-reviewed, committed, exact-version data-only suite for other task families.
+
+    This worker cannot generate or approve suites. Files must be installed by the owner
+    or an explicitly authorized reviewer using an independent oracle, never candidate output.
+    """
+    import experience_triage as triage
+    import host_policy
+    name=h.skill_name(meta["name"])
+    rel="evaluations/qualification/"+name+".json"
+    path=h.ROOT/rel
+    if not path.is_file():
+        return None
+    if any(x.is_symlink() for x in (path,*path.parents)):
+        raise ValueError("redirected independent suite")
+    raw=path.read_text(encoding="utf-8")
+    committed=h.git("show","HEAD:"+rel)
+    if raw.strip()!=committed.strip():
+        raise ValueError("independent suite must be committed exactly")
+    obj=json.loads(raw)
+    if not isinstance(obj,dict) or set(obj)!={"tag","package_sha256","suite_version","approved_by_owner","cases","native_case"}:
+        raise ValueError("invalid independent suite schema")
+    if (obj["tag"]!=tag or obj["package_sha256"]!=meta["package_sha256"] or
+        obj["approved_by_owner"] is not True or type(obj["suite_version"]) is not int or obj["suite_version"]<1):
+        raise ValueError("independent suite not approved for this exact package")
+    cases=obj["cases"]
+    if not isinstance(cases,list) or len(cases)!=3:
+        raise ValueError("require three comparison cases plus separate host case")
+    rows=cases+[obj["native_case"]]
+    serialized=json.dumps(obj,sort_keys=True,ensure_ascii=False,allow_nan=False)
+    if len(serialized.encode())>16000 or any(p.search(serialized) for p in
+            (triage.HARD,triage.PRIVATE_LINE,triage.PATH,triage.MUTATING,h.AUTO_HOLD)):
+        raise ValueError("unsafe independent suite")
+    h.scrub_check(serialized)
+    inputs=set()
+    for row in rows:
+        if (not isinstance(row,dict) or set(row)!={"task","input","expected"} or
+            not isinstance(row["task"],str) or not row["task"].strip() or len(row["task"])>1500 or
+            not isinstance(row["input"],dict) or not row["input"] or
+            not isinstance(row["expected"],dict) or not row["expected"] or
+            any(type(v) not in (int,str,bool) for v in row["expected"].values())):
+            raise ValueError("invalid case")
+        host_policy.independent_prompt(row)
+        inputs.add(json.dumps(row["input"],sort_keys=True))
+    if len(inputs)!=4:
+        raise ValueError("duplicate independent case inputs")
+    digest=hashlib.sha256(serialized.encode()).hexdigest()
+    def convert(row):
+        return row["task"]+" Read task.json. Return one flat JSON object only.",json.dumps(row["input"],sort_keys=True),row["expected"]
+    return {"family":"suite-"+digest,"cases":[convert(row) for row in cases],
+            "native":convert(obj["native_case"]),"suite_sha256":digest}
+
+
+def bank_signature(kind):
+    return hashlib.sha256(json.dumps([fixture(kind,i) for i in range(3)],sort_keys=True,
+                                     allow_nan=False).encode()).hexdigest()
+
+
+def assessment(kind, text, previous, ask, *, cases=None):
     """Blind against fixed answers. Missing inference never counts as a weak baseline."""
     scores=collections.Counter()
-    for i in range(3):
-        task,data,expected=fixture(kind,i)
+    inputs=cases if cases is not None else [fixture(kind,i) for i in range(3)]
+    if len(inputs)!=3: raise ValueError("require three independent comparisons")
+    for task,data,expected in inputs:
         for label,reference in (("baseline",""),("previous",previous),("candidate",text)):
             if reference is None:
                 continue

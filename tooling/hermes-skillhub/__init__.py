@@ -11,8 +11,8 @@ from threading import Lock
 
 from hermes_constants import get_hermes_home
 
-PROMPT = ("新任务开始时按需用 skillhub_task_find 查技能，只传脱敏方法短语、通用类别和匿名编号，"
-          "勿复制原文或标题。结束用同编号调用 skillhub_task_outcome，提醒不确定填 unknown，是否使用不确定时省略 used。"
+PROMPT = ("每个已授权、非敏感、可复用的独立新任务开始时调用 skillhub_task_find 查技能；简单闲聊或无关任务跳过，失败不重复调用，只传脱敏方法短语、通用类别和匿名编号，"
+          "勿复制原文或标题。无匹配也要如实记录；结束用同编号调用 skillhub_task_outcome，提醒不确定填 unknown，是否使用不确定时省略 used。"
           "成功验证新颖可复用的低风险纯文本方法后，在最终答复前主动调用 skillhub_task_save 一次，"
           "只提交脱敏方法和验证依据，不含对话、路径、身份、凭据或私有数据。暂存不代表已保存或发布。")
 SAVE = {key: {"type": "string"} for key in ("name", "description", "goal", "verification")}

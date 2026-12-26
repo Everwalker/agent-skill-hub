@@ -190,12 +190,22 @@ class MacCycle(unittest.TestCase):
             job=c.execute("SELECT job_id FROM auto_draft").fetchone()[0]
             c.execute("INSERT INTO auto_jobs(id,uri,stamp,status,source) VALUES (?,?,1,'needs_evidence',?)",
                       (job,uri,reader.identity))
+        self.assertEqual(service.private_drafts(self.h)["count"],1)
+        draft,=(q.state(self.h)/"drafts").glob("*/*/SKILL.md")
+        original=draft.read_bytes()
         service.reconcile_sources(self.h,reader,set())
         service.reconcile_sources(self.h,reader,set())
         self.assertEqual(reader.read.call_count,1)
-        self.assertEqual(service.private_drafts(self.h)["source_missing"],1)
+        summary=service.private_drafts(self.h)
+        self.assertEqual(summary["source_missing"],1)
+        self.assertEqual(summary["archived"],1)
+        self.assertFalse(draft.exists())
+        archived,=(q.state(self.h)/"draft-archive").glob("*/*/SKILL.md")
+        self.assertEqual(archived.read_bytes(),original)
         service.reconcile_sources(self.h,reader,{uri})
         self.assertEqual(service.private_drafts(self.h)["count"],1)
+        self.assertEqual(draft.read_bytes(),original)
+        self.assertFalse(archived.exists())
         with service.state.store(self.h) as c:
             c.execute("INSERT INTO auto_jobs(id,uri,stamp,status,source) VALUES ('later',?,2,'not_reusable',?)",
                       (uri,reader.identity))
@@ -228,7 +238,7 @@ class MacCycle(unittest.TestCase):
 
     def test_unknown_outcomes_remain_unregistered(self):
         self.f.learned("verified_observations",lambda s:"export batch" in s)
-        self.assertEqual(service.private_drafts(self.h),{"count":1,"blocked":0})
+        self.assertEqual(service.private_drafts(self.h),{"count":1,"blocked":0,"archived":0})
         draft,=(q.state(self.h)/"drafts").glob("*/*/SKILL.md")
         self.assertEqual(self.h.skill_maturity(draft.read_bytes()),"auto-draft")
         self.assertEqual(learn.catalog(self.h),{})
